@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         B站 粉丝团表情(UP_系列） + 充电表情（UPOWER_系列)增强
-// @version      2.3.1
+// @version      2.4.0
 // @description  动态~详情页~使用粉丝团表情和充电表情，直播间使用充电表情。哦对了,关注犬绒mofu你会一直顺
 // @author       大D老师
 // @match        https://www.bilibili.com/*
@@ -465,9 +465,200 @@
         window.addEventListener('popstate', schedule);
     }
 
+    // 动态首页：每个编辑框独立保存来源，避免不同动态串包。
+    function setupFeedEditors() {
+        const sources = new WeakMap();
+        const packages = new Map();
+        let active = null, range = null, revision = 0;
+        const host = document.createElement('div');
+        host.style.cssText = 'position:fixed;right:24px;bottom:32px;z-index:2147483646';
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = `<style>
+            :host{font:14px/1.5 sans-serif;color:#222}button,input,select{font:inherit}
+            button{cursor:pointer;border:1px solid #ddd;background:white;border-radius:7px;padding:6px 10px}
+            #toggle{background:#fb7299;color:white;border:0;box-shadow:0 2px 10px #0002}
+            #panel{width:340px;max-width:85vw;background:white;border:1px solid #ddd;border-radius:12px;padding:14px;box-shadow:0 8px 30px #0003;margin-bottom:8px}
+            [hidden]{display:none!important}header{display:flex;justify-content:space-between;align-items:center;font-weight:bold}
+            input,select{box-sizing:border-box;max-width:100%;border:1px solid #ccc;border-radius:5px;padding:6px}input{width:235px}
+            select{width:100%;margin:8px 0}.row{display:flex;gap:5px;margin:8px 0}
+            #status,#target{font-size:12px;color:#666;margin:8px 0;overflow-wrap:anywhere}
+            #grid{max-height:280px;overflow:auto;display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
+            #grid button{padding:3px;font-size:10px;overflow:hidden}img{width:44px;height:44px;object-fit:contain;display:block;margin:auto}
+            button:disabled{opacity:.45;cursor:not-allowed}#copy{width:100%;margin-top:8px}
+        </style><section id="panel" hidden><header>UP / 充电表情<button id="close" type="button">关闭</button></header>
+        <div id="target">先点击评论框或发布动态的输入区域</div>
+        <select id="authors" aria-label="当前页面的 UP 主"><option value="">选择页面中的 UP 主</option></select>
+        <div class="row"><input id="uid" placeholder="UP 主 UID 或空间网址" aria-label="UP 主 UID 或空间网址"><button id="load" type="button">加载</button></div>
+        <div id="status">评论框会尝试识别作者；发布动态时请选择表情来源。</div><div id="grid"></div>
+        <input id="copy" readonly hidden aria-label="手动复制表情代码"></section><button id="toggle" type="button">UP/充电表情</button>`;
+        document.body.append(host);
+        const $ = id => root.getElementById(id);
+        const status = message => { $('status').textContent = message; };
+        const parseUid = value => {
+            const text = String(value || '').trim();
+            if (/^\d+$/.test(text)) return text;
+            try { const u = new URL(text.startsWith('//') ? 'https:' + text : text);
+                return u.hostname === 'space.bilibili.com' ? u.pathname.match(/^\/(\d+)(?:\/|$)/)?.[1] || null : null;
+            } catch { return null; }
+        };
+        function editorIn(path) {
+            for (const el of path) {
+                if (!(el instanceof Element)) continue;
+                if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) return el;
+                if (el.matches('[contenteditable="true"],[contenteditable="plaintext-only"]')) return el;
+            }
+            return null;
+        }
+        function cardIn(path) {
+            // composedPath 支持新版评论组件的开放 Shadow DOM。
+            return path.find(el => el instanceof Element && el.matches('.bili-dyn-list__item,.bili-dyn-item,[data-dynamic-id]'));
+        }
+        function inferAuthor(card) {
+            if (!card) return null;
+            const header = card.querySelector('.bili-dyn-title,.bili-dyn-item__header,.bili-dyn-item__avatar');
+            const links = (header || card).querySelectorAll('a[href]');
+            for (const link of links) {
+                if (link.closest('.bili-dyn-item__orig,.bili-dyn-content__orig,.bili-dyn-item__comment')) continue;
+                const uid = parseUid(link.href);
+                if (uid) return uid;
+            }
+            return null;
+        }
+        function listAuthors() {
+            const selected = $('authors').value;
+            $('authors').replaceChildren(new Option('选择页面中的 UP 主', ''));
+            const seen = new Set();
+            for (const link of document.querySelectorAll('a[href*="space.bilibili.com/"]')) {
+                const uid = parseUid(link.href);
+                if (!uid || seen.has(uid)) continue;
+                seen.add(uid);
+                $('authors').add(new Option((link.textContent.trim() || link.title || 'UP 主') + ' · ' + uid, uid));
+            }
+            $('authors').value = selected;
+        }
+        async function getPackages(mid) {
+            const existing = packages.get(mid);
+            if (existing && Date.now() - existing.time < 60000) return existing.promise;
+            const promise = (async () => {
+                const csrf = getCsrf();
+                const [up, guard, power] = await Promise.all([
+                    requestJson(`${UP_EMOTE_API}?business=reply&up_mid=${mid}&build=6501000&mobi_app=android`),
+                    queryGuardInfo(mid),
+                    csrf ? requestJson(`${UPOWER_API}?csrf=${encodeURIComponent(csrf)}&up_mid=${mid}`) : null
+                ]);
+                const result = [];
+                const upPackage = await buildUpPackage(up, mid, guard);
+                if (upPackage) result.push(upPackage);
+                const parsed = parseUpower(power);
+                if (parsed) {
+                    const powerPackage = await buildUpowerPackage(parsed.rawEmojis, mid, parsed.isLocked);
+                    if (powerPackage) result.push(powerPackage);
+                }
+                if (!result.length) packages.delete(mid);
+                return result;
+            })();
+            packages.set(mid, { time: Date.now(), promise });
+            try { return await promise; } catch (err) { packages.delete(mid); throw err; }
+        }
+        function saveRange() {
+            if (!active || active instanceof HTMLTextAreaElement) return;
+            const sel = active.getRootNode().getSelection?.() || window.getSelection();
+            if (sel?.rangeCount && active.contains(sel.getRangeAt(0).commonAncestorContainer)) range = sel.getRangeAt(0).cloneRange();
+        }
+        function insertEmote(emote) {
+            if (!active?.isConnected) { status('原输入框已关闭，请重新点击要使用的输入框。'); return; }
+            active.focus();
+            if (active instanceof HTMLTextAreaElement) {
+                const start = active.selectionStart, end = active.selectionEnd;
+                const value = active.value.slice(0, start) + emote.text + active.value.slice(end);
+                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(active, value);
+                active.setSelectionRange(start + emote.text.length, start + emote.text.length);
+                active.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: emote.text }));
+                status('已插入表情代码，请在输入框中检查后手动发送。');
+            } else {
+                const sel = active.getRootNode().getSelection?.() || window.getSelection();
+                const position = range && active.contains(range.commonAncestorContainer) ? range : document.createRange();
+                if (position !== range) { position.selectNodeContents(active); position.collapse(false); }
+                sel.removeAllRanges(); sel.addRange(position);
+                // 使用编辑命令保留富文本编辑器的 input 事件和撤销记录。
+                const ok = document.execCommand('insertText', false, emote.text);
+                saveRange();
+                if (!ok) {
+                    $('copy').hidden = false; $('copy').value = emote.text; $('copy').focus(); $('copy').select();
+                    status('此编辑器不接受自动插入，请复制下方代码，粘贴到输入框。');
+                } else status('已插入表情代码，请在输入框中检查后手动发送。');
+            }
+        }
+        async function showPackages(mid) {
+            const ticket = ++revision;
+            $('grid').replaceChildren(); $('copy').hidden = true;
+            if (!mid) { status('请选择 UP 主或输入 UID，然后点击加载。'); return; }
+            status('正在加载 UID ' + mid + ' 的表情…');
+            try {
+                const all = await getPackages(mid);
+                if (ticket !== revision) return;
+                let total = 0, unlocked = 0;
+                for (const pkg of all) for (const emote of pkg.emote || []) {
+                    total++; if (emote.flags?.unlocked) unlocked++;
+                    const button = document.createElement('button'); button.type = 'button';
+                    button.disabled = !emote.flags?.unlocked;
+                    const label = emote.meta?.alias || emote.text;
+                    button.title = pkg.text + '：' + label + (button.disabled ? '（未解锁）' : '');
+                    const img = document.createElement('img'); img.src = emote.url; img.alt = label; img.loading = 'lazy';
+                    button.append(img, document.createTextNode(label));
+                    button.addEventListener('mousedown', e => e.preventDefault());
+                    button.addEventListener('click', () => insertEmote(emote));
+                    $('grid').append(button);
+                }
+                status(total ? `${total} 个表情，${unlocked} 个可用。点击插入；发送结果以 B 站权限为准。` : '未获取到表情。请检查登录、UID，或该 UP 是否提供表情；可再次点击加载重试。');
+            } catch { if (ticket === revision) status('加载失败，请稍后重试。'); }
+        }
+        function selectSource(mid) {
+            if (!active?.isConnected) { status('请先点击要填写的评论框或发布动态输入框。'); return; }
+            sources.set(active, mid); $('uid').value = mid;
+            showPackages(mid);
+        }
+        document.addEventListener('focusin', event => {
+            const path = event.composedPath();
+            if (path.includes(host)) return;
+            const editor = editorIn(path);
+            if (!editor || editor === active) return;
+            active = editor; range = null; ++revision;
+            const card = cardIn(path);
+            const mid = sources.get(editor) || inferAuthor(card);
+            if (mid) sources.set(editor, mid);
+            $('uid').value = mid || '';
+            $('target').textContent = card ? '目标：当前动态的评论框（请核对表情来源 UID）' : '目标：当前编辑框；发布动态时请选择表情来源';
+            $('grid').replaceChildren(); $('copy').hidden = true;
+            status(mid ? '已识别来源 UID ' + mid + '，打开面板即可加载。' : '未自动确定来源，请选择 UP 主或输入其 UID。');
+            if (!$('panel').hidden) showPackages(mid);
+        }, true);
+        document.addEventListener('selectionchange', saveRange, true);
+        document.addEventListener('keyup', saveRange, true);
+        document.addEventListener('mouseup', saveRange, true);
+        $('toggle').addEventListener('mousedown', event => { saveRange(); event.preventDefault(); });
+        $('toggle').onclick = () => {
+            $('panel').hidden = !$('panel').hidden;
+            if (!$('panel').hidden) { listAuthors(); showPackages(active && sources.get(active)); }
+        };
+        $('close').onclick = () => { $('panel').hidden = true; };
+        $('load').onclick = () => {
+            const mid = parseUid($('uid').value);
+            if (mid) selectSource(mid); else status('请输入纯数字 UID 或 https://space.bilibili.com/UID。');
+        };
+        $('authors').onchange = () => { if ($('authors').value) selectSource($('authors').value); };
+        $('uid').onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); $('load').click(); } };
+        // 独立面板负责首页插入，不复用详情页的全局包或修改发送请求。
+    }
+
+
     function boot() {
         const host = window.location.hostname;
 
+        if (host === 't.bilibili.com' && !/^\/\d+\/?$/.test(window.location.pathname)) {
+            setupFeedEditors();
+            return;
+        }
         if (host === 'live.bilibili.com') {
             setupLiveInterceptor();
             let lastMid = null;
