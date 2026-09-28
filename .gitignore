@@ -1,0 +1,26 @@
+# Dependencies & build caches
+node_modules/
+src-tauri/target/
+src-tauri/target-*/
+src-tauri/binaries/*.exe
+dist/
+outputs/
+runtime-base/
+
+# Local validation logs, screenshots & runtime data
+validation/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.enc
+sync-token
+
+# Packaging & OS files
+*.zip
+*.exe
+*.dll
+*.lnk
+.DS_Store
+Thumbs.db
