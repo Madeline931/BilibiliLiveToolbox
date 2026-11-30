@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         B站 粉丝团表情(UP_系列） + 充电表情（UPOWER_系列)增强
-// @version      2.4.0
+// @version      2.3.3
 // @description  动态~详情页~使用粉丝团表情和充电表情，直播间使用充电表情。哦对了,关注犬绒mofu你会一直顺
 // @author       大D老师
 // @match        https://www.bilibili.com/*
@@ -8,6 +8,8 @@
 // @match        https://live.bilibili.com/*
 // @match        https://t.bilibili.com/*
 // @run-at       document-start
+// @early-start
+// @inject-into  page
 // @grant        none
 // ==/UserScript==
 
@@ -27,17 +29,29 @@
     // 1=总督 2=提督 3=舰长 4=粉丝勋章
     const TIER_NAMES = { 1: '总督', 2: '提督', 3: '舰长', 4: '粉丝勋章' };
 
-    const originalFetch = window.fetch;
+    const originalFetch = window.fetch.bind(window);
     let cachedPackages = [];      // 评论区注入包
-    let livePreloadPkg = null;    // 直播间注入包
+    let commentLoad = null;
     let loadSeq = 0;              // 加载序号，防 SPA 快速切换时的竞态
 
-    const getUrlString = (r) => typeof r === 'string' ? r : (r instanceof Request ? r.url : (r instanceof URL ? r.href : String(r)));
+    function requestUrl(input) {
+        try {
+            return new URL(input instanceof Request ? input.url : input, window.location.href);
+        } catch {
+            return null;
+        }
+    }
+
+    function isEndpoint(input, endpoint) {
+        const url = requestUrl(input);
+        return !!url && url.hostname + url.pathname === endpoint;
+    }
+
     const getCsrf = () => document.cookie.match(/bili_jct=([^;]+)/)?.[1] || "";
 
-    async function requestJson(url) {
+    async function requestJson(url, signal) {
         try {
-            const resp = await originalFetch(url, { method: "GET", credentials: "include" });
+            const resp = await originalFetch(url, { method: "GET", credentials: "include", signal });
             if (!resp.ok) return null;
             const j = await resp.json();
             return j?.code === 0 ? j.data : null;
@@ -263,7 +277,7 @@
             pkg_name: "充电表情",
             pkg_perm: 1,
             pkg_type: 5,
-            pkg_id: 1,
+            pkg_id: 2_000_000_000,
             unlock_identity: 0,
             unlock_need_gift: 0,
             top_show: { top_left: { image: "", text: "" }, top_right: { image: "", text: "" } },
@@ -294,6 +308,7 @@
     async function loadCommentPackages(mid) {
         if (!mid) return;
         const seq = ++loadSeq;
+        cachedPackages = [];
         try {
             const csrf = getCsrf();
             const [upData, guard, upowerData] = await Promise.all([
@@ -321,102 +336,258 @@
         }
     }
 
-    async function loadLivePackage(mid) {
-        if (!mid) return;
-        try {
-            const csrf = getCsrf();
-            if (!csrf) { if (CONFIG.debug) console.log('[B站表情增强] 直播间：未登录，跳过充电表情'); return; }
-            const upowerData = await requestJson(`${UPOWER_API}?csrf=${csrf}&up_mid=${mid}`);
-            const parsed = parseUpower(upowerData);
-            livePreloadPkg = parsed ? buildLiveUpowerPackage(parsed.rawEmojis, mid, parsed.isLocked) : null;
-            if (CONFIG.debug) console.log('[B站表情增强] 直播间充电表情:', livePreloadPkg ? `已加载 ${livePreloadPkg.emoticons.length} 个${parsed.isLocked ? '(未充电,灰化锁定)' : ''}` : '无(该UP可能未开启充电表情)');
-        } catch (e) {
-            if (CONFIG.debug) console.warn('[B站表情增强] 直播间加载失败:', e);
+    async function loadLivePackage(roomId, csrf) {
+        const signal = AbortSignal.timeout(4500);
+        const initialRoom = window.__NEPTUNE_IS_MY_WAIFU__?.roomInfoRes?.data?.room_info;
+        const matchesRoom = [initialRoom?.room_id, initialRoom?.short_id].some(id => String(id) === roomId);
+        const room = matchesRoom && initialRoom.uid
+            ? initialRoom
+            : await requestJson(`https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomId}`, signal);
+
+        if (!room?.uid) {
+            if (CONFIG.debug) console.warn('[B站表情增强] 直播间：未取得主播 UID', roomId);
+            return null;
         }
+
+        const data = await requestJson(`${UPOWER_API}?csrf=${encodeURIComponent(csrf)}&up_mid=${room.uid}`, signal);
+        if (!data) {
+            if (CONFIG.debug) console.warn('[B站表情增强] 直播间：充电权益接口获取失败', roomId);
+            return null;
+        }
+
+        const parsed = parseUpower(data);
+        const pkg = parsed && buildLiveUpowerPackage(parsed.rawEmojis, room.uid, parsed.isLocked);
+        if (CONFIG.debug) {
+            console.log('[B站表情增强] 直播间充电表情:', pkg ? `已加载 ${pkg.emoticons.length} 个` : '权益接口未返回充电表情');
+        }
+        return { canonicalId: String(room.room_id || roomId), pkg };
     }
 
-    // ================= 拦截器1：评论区 panel/web (fetch) =================
+    // ================= 评论区表情面板（fetch） =================
     function setupCommentInterceptor() {
         window.fetch = async function (...args) {
-            const url = getUrlString(args[0]);
-            if (!url.includes(EMOTE_API_PATH)) return originalFetch.apply(this, args);
-            try {
-                const response = await originalFetch.apply(this, args);
-                if (cachedPackages.length === 0) return response;
+            const response = await originalFetch(...args);
+            if (!isEndpoint(args[0], EMOTE_API_PATH)) return response;
 
-                const ct = response.headers.get("content-type") || "";
-                if (!response.ok || !ct.includes("application/json")) return response;
+            const contentType = response.headers.get('content-type') || '';
+            if (!response.ok || !contentType.includes('application/json')) return response;
 
-                const cloned = response.clone();
-                let json;
-                try { json = await cloned.json(); } catch { return response; }
-
-                if (json?.data?.packages) {
-                    // 去掉已存在的（避免重复注入），一次性插到最前面，保持 UP 在前、UPOWER 在后
-                    const toInject = cachedPackages.filter(pkg => !json.data.packages.some(p => p.text === pkg.text));
-                    if (toInject.length) json.data.packages.unshift(...toInject);
+            const seq = loadSeq;
+            const pending = commentLoad;
+            if (pending) {
+                // 首次打开表情面板时给预加载留一点时间，超时照常显示原面板。
+                let timer;
+                try {
+                    await Promise.race([pending, new Promise(resolve => { timer = setTimeout(resolve, 1500); })]);
+                } finally {
+                    clearTimeout(timer);
                 }
+            }
+            if (seq !== loadSeq || cachedPackages.length === 0) return response;
 
-                const modifiedText = JSON.stringify(json);
+            try {
+                const json = await response.clone().json();
+                if (seq !== loadSeq || !Array.isArray(json?.data?.packages)) return response;
+
+                const packages = json.data.packages;
+                const toInject = cachedPackages.filter(pkg => !packages.some(p => p.text === pkg.text));
+                if (!toInject.length) return response;
+
+                packages.unshift(...toInject);
                 const headers = new Headers(response.headers);
-                headers.delete("content-length");
-                return new Response(modifiedText, { status: response.status, statusText: response.statusText, headers });
-            } catch (e) {
-                return originalFetch.apply(this, args);
+                headers.delete('content-length');
+                return new Response(JSON.stringify(json), {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers
+                });
+            } catch {
+                return response;
             }
         };
     }
 
-    // ================= 拦截器2：直播间 GetEmoticons (XHR) =================
+    // ================= 直播间表情面板（fetch / XHR） =================
     function setupLiveInterceptor() {
-        if (typeof XMLHttpRequest !== 'function') return;
-        const origOpen = XMLHttpRequest.prototype.open;
-        const origSend = XMLHttpRequest.prototype.send;
+        const panelWaitMs = 2000;
+        let scope = { pathname: null };
 
-        XMLHttpRequest.prototype.open = function (method, url) {
-            this.__emoteUrl = typeof url === 'string' ? url : String(url);
-            return origOpen.apply(this, arguments);
+        function roomScope() {
+            const { pathname } = window.location;
+            if (scope.pathname !== pathname) scope = { pathname, rooms: new Map() };
+            return scope;
+        }
+
+        function startLoad(url) {
+            const current = roomScope();
+            const routeId = current.pathname.match(/^\/(?:blanc\/)?(\d+)\/?$/)?.[1];
+            const roomId = url?.searchParams.get('room_id') || routeId;
+            if (!/^\d+$/.test(roomId || '')) return null;
+
+            const known = current.rooms.get(roomId);
+            if (known && (known.pending || known.finished || known.retryAt > Date.now())) return known;
+
+            const csrf = getCsrf();
+            if (!csrf) return null;
+
+            const entry = { scope: current, pkg: null };
+            current.rooms.set(roomId, entry);
+            entry.pending = loadLivePackage(roomId, csrf).then(result => {
+                if (!result) return;
+                entry.pkg = result.pkg;
+                entry.finished = true;
+                if (!current.rooms.has(result.canonicalId)) current.rooms.set(result.canonicalId, entry);
+            }).catch(error => {
+                if (CONFIG.debug) console.warn('[B站表情增强] 直播间表情加载失败', error);
+            }).finally(() => {
+                entry.pending = null;
+                entry.retryAt = Date.now() + 5000;
+            });
+            return entry;
+        }
+
+        function activePackage(entry) {
+            return entry?.scope === roomScope() ? entry.pkg : null;
+        }
+
+        async function waitForPackage(entry) {
+            if (!entry?.pending) return;
+            let timer;
+            try {
+                await Promise.race([entry.pending, new Promise(resolve => {
+                    timer = setTimeout(resolve, panelWaitMs);
+                })]);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function addPackage(json, pkg) {
+            const packages = json?.data?.data;
+            if (!Array.isArray(packages)) return false;
+            const firstEmote = pkg.emoticons[0].emoticon_unique;
+            if (packages.some(item => item?.pkg_name === pkg.pkg_name ||
+                item?.emoticons?.some(emote => emote?.emoticon_unique === firstEmote))) return false;
+
+            const ids = new Set(packages.map(item => Number(item?.pkg_id)));
+            let pkgId = pkg.pkg_id;
+            while (ids.has(pkgId)) pkgId--;
+            packages.splice(Math.min(3, packages.length), 0, { ...pkg, pkg_id: pkgId });
+            return true;
+        }
+
+        window.fetch = async function (...args) {
+            if (!isEndpoint(args[0], LIVE_EMOTE_API_PATH)) return originalFetch(...args);
+
+            const entry = startLoad(requestUrl(args[0]));
+            const response = await originalFetch(...args);
+            if (!entry || !response.ok) return response;
+
+            await waitForPackage(entry);
+            const pkg = activePackage(entry);
+            if (!pkg) return response;
+
+            try {
+                const json = await response.clone().json();
+                if (!activePackage(entry) || !addPackage(json, pkg)) return response;
+                const headers = new Headers(response.headers);
+                headers.delete('content-length');
+                return new Response(JSON.stringify(json), {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers
+                });
+            } catch (error) {
+                if (CONFIG.debug) console.warn('[B站表情增强] 直播间 fetch 响应解析失败', error);
+                return response;
+            }
         };
 
-        XMLHttpRequest.prototype.send = function (...args) {
-            const xhr = this;
-            const url = xhr.__emoteUrl;
-            if (!url || !url.includes(LIVE_EMOTE_API_PATH)) {
-                return origSend.apply(this, args);
-            }
+        if (typeof XMLHttpRequest === 'function') {
+            const proto = XMLHttpRequest.prototype;
+            const nativeOpen = proto.open;
+            const nativeSend = proto.send;
+            const nativeAbort = proto.abort;
+            const requests = new WeakMap();
+            const textCache = new WeakMap();
 
-            const origOnRSC = xhr.onreadystatechange;
-            xhr.onreadystatechange = function () {
-                if (xhr.readyState === 4) {
-                    try {
-                        if (!livePreloadPkg) return;
-                        const json = JSON.parse(xhr.responseText);
-                        if (!json?.data?.data) return;
-                        const hasAlready = json.data.data.some(p => p.pkg_name === livePreloadPkg.pkg_name);
-                        if (!hasAlready) {
-                            const idx = Math.min(3, json.data.data.length);
-                            json.data.data.splice(idx, 0, livePreloadPkg);
-                        }
-                        const modifiedText = JSON.stringify(json);
-                        Object.defineProperty(xhr, 'responseText', { get: () => modifiedText });
-                        try { Object.defineProperty(xhr, 'response', { get: () => modifiedText }); } catch (e) { /* response 可能只读 */ }
-                    } catch (e) {
-                        if (CONFIG.debug) console.warn('[B站表情增强] 直播间响应解析失败', e);
-                    }
+            proto.open = function (method, url, async) {
+                requests.delete(this);
+                textCache.delete(this);
+                const result = nativeOpen.apply(this, arguments);
+                if (String(method).toUpperCase() === 'GET' && isEndpoint(url, LIVE_EMOTE_API_PATH)) {
+                    requests.set(this, { url: requestUrl(url), async: async === undefined || Boolean(async) });
                 }
-                if (typeof origOnRSC === 'function') {
-                    return origOnRSC.apply(xhr, arguments);
-                }
+                return result;
             };
 
-            return origSend.apply(this, args);
-        };
+            proto.send = function (...args) {
+                const request = requests.get(this);
+                if (!request || this.readyState !== 1) return nativeSend.apply(this, args);
+                if (request.waiting) throw new DOMException('The request has already been sent.', 'InvalidStateError');
+                if (request.sent) return nativeSend.apply(this, args);
+
+                request.entry = startLoad(request.url);
+                request.sent = true;
+                if (!request.async || !request.entry?.pending) return nativeSend.apply(this, args);
+
+                // XHR 的响应 getter 是同步的，在发出这条面板请求前给权益加载留出窗口。
+                request.waiting = true;
+                void waitForPackage(request.entry).then(() => {
+                    if (requests.get(this) !== request || this.readyState !== 1) return;
+                    request.waiting = false;
+                    nativeSend.apply(this, args);
+                }).catch(error => {
+                    if (CONFIG.debug) console.warn('[B站表情增强] 直播间 XHR 请求失败', error);
+                });
+            };
+
+            proto.abort = function () {
+                requests.delete(this);
+                textCache.delete(this);
+                return nativeAbort.apply(this, arguments);
+            };
+
+            for (const key of ['responseText', 'response']) {
+                const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+                if (!descriptor?.get || !descriptor.configurable) continue;
+
+                Object.defineProperty(proto, key, {
+                    ...descriptor,
+                    get() {
+                        const original = descriptor.get.call(this);
+                        const pkg = activePackage(requests.get(this)?.entry);
+                        if (!pkg || this.readyState !== 4 || !isEndpoint(this.responseURL, LIVE_EMOTE_API_PATH)) {
+                            return original;
+                        }
+
+                        try {
+                            if (this.responseType === 'json' && key === 'response') {
+                                addPackage(original, pkg);
+                            } else if (typeof original === 'string') {
+                                const cached = textCache.get(this);
+                                if (cached?.original === original && cached.pkg === pkg) return cached.text;
+
+                                const json = JSON.parse(original);
+                                const text = addPackage(json, pkg) ? JSON.stringify(json) : original;
+                                textCache.set(this, { original, pkg, text });
+                                return text;
+                            }
+                        } catch (error) {
+                            if (CONFIG.debug) console.warn('[B站表情增强] 直播间 XHR 响应解析失败', error);
+                        }
+                        return original;
+                    }
+                });
+            }
+        }
+
+        startLoad();
+        onRouteChange(() => startLoad());
     }
 
     // ================= mid 探测 =================
     function detectMid() {
-        const midLive = window.__NEPTUNE_IS_MY_WAIFU__?.roomInfoRes?.data?.room_info?.uid;
-        if (midLive) return String(midLive);
         const mid1 = window.__INITIAL_STATE__?.upData?.mid;
         if (mid1) return String(mid1);
         if (window.location.hostname === 'space.bilibili.com') {
@@ -428,13 +599,19 @@
         return null;
     }
 
-    function waitLiveMid(cb) {
-        let tries = 0;
+    function waitForMid(load, maxChecks) {
+        const initial = detectMid();
+        if (initial) {
+            load(initial);
+            return;
+        }
+
+        let checks = 0;
         const timer = setInterval(() => {
-            const m = window.__NEPTUNE_IS_MY_WAIFU__?.roomInfoRes?.data?.room_info?.uid;
-            if (m) { clearInterval(timer); cb(String(m)); }
-            else if (++tries > 40) clearInterval(timer);
-        }, 500);
+            const mid = detectMid();
+            if (mid || ++checks >= maxChecks) clearInterval(timer);
+            if (mid) load(mid);
+        }, 100);
     }
 
     // 从 t.bilibili.com/{动态id} 或 www.bilibili.com/opus/{动态id} 提取作者 mid（异步，需请求 detail 接口）
@@ -465,241 +642,48 @@
         window.addEventListener('popstate', schedule);
     }
 
-    // 动态首页：每个编辑框独立保存来源，避免不同动态串包。
-    function setupFeedEditors() {
-        const sources = new WeakMap();
-        const packages = new Map();
-        let active = null, range = null, revision = 0;
-        const host = document.createElement('div');
-        host.style.cssText = 'position:fixed;right:24px;bottom:32px;z-index:2147483646';
-        const root = host.attachShadow({ mode: 'open' });
-        root.innerHTML = `<style>
-            :host{font:14px/1.5 sans-serif;color:#222}button,input,select{font:inherit}
-            button{cursor:pointer;border:1px solid #ddd;background:white;border-radius:7px;padding:6px 10px}
-            #toggle{background:#fb7299;color:white;border:0;box-shadow:0 2px 10px #0002}
-            #panel{width:340px;max-width:85vw;background:white;border:1px solid #ddd;border-radius:12px;padding:14px;box-shadow:0 8px 30px #0003;margin-bottom:8px}
-            [hidden]{display:none!important}header{display:flex;justify-content:space-between;align-items:center;font-weight:bold}
-            input,select{box-sizing:border-box;max-width:100%;border:1px solid #ccc;border-radius:5px;padding:6px}input{width:235px}
-            select{width:100%;margin:8px 0}.row{display:flex;gap:5px;margin:8px 0}
-            #status,#target{font-size:12px;color:#666;margin:8px 0;overflow-wrap:anywhere}
-            #grid{max-height:280px;overflow:auto;display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
-            #grid button{padding:3px;font-size:10px;overflow:hidden}img{width:44px;height:44px;object-fit:contain;display:block;margin:auto}
-            button:disabled{opacity:.45;cursor:not-allowed}#copy{width:100%;margin-top:8px}
-        </style><section id="panel" hidden><header>UP / 充电表情<button id="close" type="button">关闭</button></header>
-        <div id="target">先点击评论框或发布动态的输入区域</div>
-        <select id="authors" aria-label="当前页面的 UP 主"><option value="">选择页面中的 UP 主</option></select>
-        <div class="row"><input id="uid" placeholder="UP 主 UID 或空间网址" aria-label="UP 主 UID 或空间网址"><button id="load" type="button">加载</button></div>
-        <div id="status">评论框会尝试识别作者；发布动态时请选择表情来源。</div><div id="grid"></div>
-        <input id="copy" readonly hidden aria-label="手动复制表情代码"></section><button id="toggle" type="button">UP/充电表情</button>`;
-        document.body.append(host);
-        const $ = id => root.getElementById(id);
-        const status = message => { $('status').textContent = message; };
-        const parseUid = value => {
-            const text = String(value || '').trim();
-            if (/^\d+$/.test(text)) return text;
-            try { const u = new URL(text.startsWith('//') ? 'https:' + text : text);
-                return u.hostname === 'space.bilibili.com' ? u.pathname.match(/^\/(\d+)(?:\/|$)/)?.[1] || null : null;
-            } catch { return null; }
-        };
-        function editorIn(path) {
-            for (const el of path) {
-                if (!(el instanceof Element)) continue;
-                if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) return el;
-                if (el.matches('[contenteditable="true"],[contenteditable="plaintext-only"]')) return el;
-            }
-            return null;
-        }
-        function cardIn(path) {
-            // composedPath 支持新版评论组件的开放 Shadow DOM。
-            return path.find(el => el instanceof Element && el.matches('.bili-dyn-list__item,.bili-dyn-item,[data-dynamic-id]'));
-        }
-        function inferAuthor(card) {
-            if (!card) return null;
-            const header = card.querySelector('.bili-dyn-title,.bili-dyn-item__header,.bili-dyn-item__avatar');
-            const links = (header || card).querySelectorAll('a[href]');
-            for (const link of links) {
-                if (link.closest('.bili-dyn-item__orig,.bili-dyn-content__orig,.bili-dyn-item__comment')) continue;
-                const uid = parseUid(link.href);
-                if (uid) return uid;
-            }
-            return null;
-        }
-        function listAuthors() {
-            const selected = $('authors').value;
-            $('authors').replaceChildren(new Option('选择页面中的 UP 主', ''));
-            const seen = new Set();
-            for (const link of document.querySelectorAll('a[href*="space.bilibili.com/"]')) {
-                const uid = parseUid(link.href);
-                if (!uid || seen.has(uid)) continue;
-                seen.add(uid);
-                $('authors').add(new Option((link.textContent.trim() || link.title || 'UP 主') + ' · ' + uid, uid));
-            }
-            $('authors').value = selected;
-        }
-        async function getPackages(mid) {
-            const existing = packages.get(mid);
-            if (existing && Date.now() - existing.time < 60000) return existing.promise;
-            const promise = (async () => {
-                const csrf = getCsrf();
-                const [up, guard, power] = await Promise.all([
-                    requestJson(`${UP_EMOTE_API}?business=reply&up_mid=${mid}&build=6501000&mobi_app=android`),
-                    queryGuardInfo(mid),
-                    csrf ? requestJson(`${UPOWER_API}?csrf=${encodeURIComponent(csrf)}&up_mid=${mid}`) : null
-                ]);
-                const result = [];
-                const upPackage = await buildUpPackage(up, mid, guard);
-                if (upPackage) result.push(upPackage);
-                const parsed = parseUpower(power);
-                if (parsed) {
-                    const powerPackage = await buildUpowerPackage(parsed.rawEmojis, mid, parsed.isLocked);
-                    if (powerPackage) result.push(powerPackage);
-                }
-                if (!result.length) packages.delete(mid);
-                return result;
-            })();
-            packages.set(mid, { time: Date.now(), promise });
-            try { return await promise; } catch (err) { packages.delete(mid); throw err; }
-        }
-        function saveRange() {
-            if (!active || active instanceof HTMLTextAreaElement) return;
-            const sel = active.getRootNode().getSelection?.() || window.getSelection();
-            if (sel?.rangeCount && active.contains(sel.getRangeAt(0).commonAncestorContainer)) range = sel.getRangeAt(0).cloneRange();
-        }
-        function insertEmote(emote) {
-            if (!active?.isConnected) { status('原输入框已关闭，请重新点击要使用的输入框。'); return; }
-            active.focus();
-            if (active instanceof HTMLTextAreaElement) {
-                const start = active.selectionStart, end = active.selectionEnd;
-                const value = active.value.slice(0, start) + emote.text + active.value.slice(end);
-                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(active, value);
-                active.setSelectionRange(start + emote.text.length, start + emote.text.length);
-                active.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: emote.text }));
-                status('已插入表情代码，请在输入框中检查后手动发送。');
-            } else {
-                const sel = active.getRootNode().getSelection?.() || window.getSelection();
-                const position = range && active.contains(range.commonAncestorContainer) ? range : document.createRange();
-                if (position !== range) { position.selectNodeContents(active); position.collapse(false); }
-                sel.removeAllRanges(); sel.addRange(position);
-                // 使用编辑命令保留富文本编辑器的 input 事件和撤销记录。
-                const ok = document.execCommand('insertText', false, emote.text);
-                saveRange();
-                if (!ok) {
-                    $('copy').hidden = false; $('copy').value = emote.text; $('copy').focus(); $('copy').select();
-                    status('此编辑器不接受自动插入，请复制下方代码，粘贴到输入框。');
-                } else status('已插入表情代码，请在输入框中检查后手动发送。');
-            }
-        }
-        async function showPackages(mid) {
-            const ticket = ++revision;
-            $('grid').replaceChildren(); $('copy').hidden = true;
-            if (!mid) { status('请选择 UP 主或输入 UID，然后点击加载。'); return; }
-            status('正在加载 UID ' + mid + ' 的表情…');
-            try {
-                const all = await getPackages(mid);
-                if (ticket !== revision) return;
-                let total = 0, unlocked = 0;
-                for (const pkg of all) for (const emote of pkg.emote || []) {
-                    total++; if (emote.flags?.unlocked) unlocked++;
-                    const button = document.createElement('button'); button.type = 'button';
-                    button.disabled = !emote.flags?.unlocked;
-                    const label = emote.meta?.alias || emote.text;
-                    button.title = pkg.text + '：' + label + (button.disabled ? '（未解锁）' : '');
-                    const img = document.createElement('img'); img.src = emote.url; img.alt = label; img.loading = 'lazy';
-                    button.append(img, document.createTextNode(label));
-                    button.addEventListener('mousedown', e => e.preventDefault());
-                    button.addEventListener('click', () => insertEmote(emote));
-                    $('grid').append(button);
-                }
-                status(total ? `${total} 个表情，${unlocked} 个可用。点击插入；发送结果以 B 站权限为准。` : '未获取到表情。请检查登录、UID，或该 UP 是否提供表情；可再次点击加载重试。');
-            } catch { if (ticket === revision) status('加载失败，请稍后重试。'); }
-        }
-        function selectSource(mid) {
-            if (!active?.isConnected) { status('请先点击要填写的评论框或发布动态输入框。'); return; }
-            sources.set(active, mid); $('uid').value = mid;
-            showPackages(mid);
-        }
-        document.addEventListener('focusin', event => {
-            const path = event.composedPath();
-            if (path.includes(host)) return;
-            const editor = editorIn(path);
-            if (!editor || editor === active) return;
-            active = editor; range = null; ++revision;
-            const card = cardIn(path);
-            const mid = sources.get(editor) || inferAuthor(card);
-            if (mid) sources.set(editor, mid);
-            $('uid').value = mid || '';
-            $('target').textContent = card ? '目标：当前动态的评论框（请核对表情来源 UID）' : '目标：当前编辑框；发布动态时请选择表情来源';
-            $('grid').replaceChildren(); $('copy').hidden = true;
-            status(mid ? '已识别来源 UID ' + mid + '，打开面板即可加载。' : '未自动确定来源，请选择 UP 主或输入其 UID。');
-            if (!$('panel').hidden) showPackages(mid);
-        }, true);
-        document.addEventListener('selectionchange', saveRange, true);
-        document.addEventListener('keyup', saveRange, true);
-        document.addEventListener('mouseup', saveRange, true);
-        $('toggle').addEventListener('mousedown', event => { saveRange(); event.preventDefault(); });
-        $('toggle').onclick = () => {
-            $('panel').hidden = !$('panel').hidden;
-            if (!$('panel').hidden) { listAuthors(); showPackages(active && sources.get(active)); }
-        };
-        $('close').onclick = () => { $('panel').hidden = true; };
-        $('load').onclick = () => {
-            const mid = parseUid($('uid').value);
-            if (mid) selectSource(mid); else status('请输入纯数字 UID 或 https://space.bilibili.com/UID。');
-        };
-        $('authors').onchange = () => { if ($('authors').value) selectSource($('authors').value); };
-        $('uid').onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); $('load').click(); } };
-        // 独立面板负责首页插入，不复用详情页的全局包或修改发送请求。
-    }
-
-
     function boot() {
-        const host = window.location.hostname;
+        const { hostname, pathname } = window.location;
+        let lastMid = null;
 
-        if (host === 't.bilibili.com' && !/^\/\d+\/?$/.test(window.location.pathname)) {
-            setupFeedEditors();
-            return;
-        }
-        if (host === 'live.bilibili.com') {
+        if (hostname === 'live.bilibili.com') {
             setupLiveInterceptor();
-            let lastMid = null;
-            const load = (mid) => { if (mid && mid !== lastMid) { lastMid = mid; loadLivePackage(mid); } };
-            waitLiveMid(load);
-            onRouteChange(() => load(detectMid()));
-            return;
-        }
-
-        // 动态详情页（含 /opus/{id}）：异步探测作者 mid
-        if (host === 't.bilibili.com' || (host === 'www.bilibili.com' && /^\/opus\/\d+\/?$/.test(window.location.pathname))) {
-            setupCommentInterceptor();
-            let lastMid = null;
-            const load = (mid) => { if (mid && mid !== lastMid) { lastMid = mid; loadCommentPackages(mid); } };
-            detectMidFromDynamic().then(load);
-            onRouteChange(() => detectMidFromDynamic().then(load));
             return;
         }
 
         setupCommentInterceptor();
-        let lastMid = null;
-        const load = (mid) => { if (mid && mid !== lastMid) { lastMid = mid; loadCommentPackages(mid); } };
+        const load = (mid) => {
+            if (!mid || mid === lastMid) return;
+            lastMid = mid;
+            const pending = loadCommentPackages(mid);
+            commentLoad = pending;
+            void pending.finally(() => {
+                if (commentLoad === pending) commentLoad = null;
+            });
+        };
 
-        const mid = detectMid();
-        if (mid) {
-            load(mid);
-        } else if (host === 'www.bilibili.com' && window.location.pathname.startsWith('/video/')) {
-            let tries = 0;
-            const timer = setInterval(() => {
-                const m = detectMid();
-                if (m) { clearInterval(timer); load(m); }
-                else if (++tries > 30) clearInterval(timer);
-            }, 500);
+        let routeCheck = 0;
+        const refresh = () => {
+            const check = ++routeCheck;
+            const dynamic = hostname === 't.bilibili.com' ||
+                (hostname === 'www.bilibili.com' && /^\/opus\/\d+\/?$/.test(window.location.pathname));
+            if (dynamic) {
+                detectMidFromDynamic().then(mid => {
+                    if (check === routeCheck) load(mid);
+                });
+            } else {
+                load(detectMid());
+            }
+        };
+
+        if (hostname === 'www.bilibili.com' && pathname.startsWith('/video/')) {
+            waitForMid(load, 150);
+        } else {
+            refresh();
         }
-
-        onRouteChange(() => load(detectMid()));
+        onRouteChange(refresh);
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', boot);
-    } else {
-        boot();
-    }
+    // 在 document-start 安装拦截器，作者信息稍后就绪时再加载对应表情包。
+    boot();
 })();
