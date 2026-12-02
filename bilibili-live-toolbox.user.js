@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.4.1
+// @version      1.5.3
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与醒目留言(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -2124,6 +2124,60 @@
             return merged;
         }
 
+        function mergeTitleHistory(prevHistory, nextTitle, at) {
+            const list = Array.isArray(prevHistory)
+                ? prevHistory
+                    .filter(x => x && typeof x.title === 'string' && x.title.trim())
+                    .map(x => ({ title: x.title.trim(), at: Number(x.at) || 0 }))
+                : [];
+            const clean = String(nextTitle || '').trim();
+            if (!clean) return list;
+            const last = list[list.length - 1];
+            if (!last || last.title !== clean) {
+                list.push({ title: clean, at: Number(at) || Date.now() });
+            }
+            return list;
+        }
+
+        function readDomRoomMeta() {
+            let title = '';
+            let anchorName = '';
+            try {
+                const initData = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window)?.__NEPTUNE_IS_MY_WAIFU__?.roomInfoRes?.data;
+                if (initData) {
+                    title = String(initData.room_info?.title || '').trim();
+                    anchorName = String(initData.anchor_info?.base_info?.uname || '').trim();
+                }
+            } catch { /* ignore */ }
+            if (!title) {
+                const titleEl = document.querySelector('.live-title .text, .room-title, [class*="live-title"] .text, h1.title');
+                title = String(titleEl?.textContent || '').trim();
+            }
+            if (!anchorName) {
+                const ownerEl = document.querySelector('.room-owner-username, .anchor-name, .header-info-ctnr .room-owner-username');
+                anchorName = String(ownerEl?.textContent || '').trim();
+            }
+            return { title, anchorName };
+        }
+
+        async function fetchRoomMeta(room, signal) {
+            const fallback = readDomRoomMeta();
+            try {
+                const url = 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=' + encodeURIComponent(room);
+                const resp = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+                const json = await resp.json();
+                if (json?.code === 0 && json.data) {
+                    const apiTitle = String(json.data.room_info?.title || '').trim();
+                    const apiAnchor = String(json.data.anchor_info?.base_info?.uname || '').trim();
+                    return {
+                        title: apiTitle || fallback.title,
+                        anchorName: apiAnchor || fallback.anchorName
+                    };
+                }
+            } catch { /* ignore */ }
+            return fallback;
+        }
+
         async function saveScene(scene, range) {
             const db = await open();
             return new Promise((resolve, reject) => {
@@ -2134,7 +2188,18 @@
                 request.onsuccess = () => {
                     const previous = request.result;
                     const endedAt = scene.endedAt || previous?.endedAt || 0;
-                    merged = { ...scene,
+                    const anchorName = String(scene.anchorName || previous?.anchorName || '').trim();
+                    const prevHistory = Array.isArray(previous?.titleHistory) && previous.titleHistory.length
+                        ? previous.titleHistory
+                        : (previous?.title ? [{ title: previous.title, at: previous.startedAt || 0 }] : []);
+                    const nextTitle = String(scene.title || '').trim();
+                    const titleHistory = mergeTitleHistory(prevHistory, nextTitle, scene.titleAt || scene.lastLiveAt || Date.now());
+                    const title = titleHistory.length ? titleHistory[titleHistory.length - 1].title : (nextTitle || previous?.title || '');
+                    const { titleAt: _ignoreTitleAt, ...cleanScene } = scene;
+                    merged = { ...previous, ...cleanScene,
+                        anchorName,
+                        title,
+                        titleHistory,
                         endedAt: endedAt ? Math.max(scene.startedAt, endedAt) : 0,
                         lastLiveAt: Math.max(scene.lastLiveAt || 0, previous?.lastLiveAt || 0),
                         coverage: mergeCoverage(previous?.coverage || [], range)
@@ -2261,7 +2326,14 @@
                             ? Math.min(startedAt, Math.max(startedAt - maxClockSkew, firstLocalTime, previousEnd + 1))
                             : startedAt;
                         const from = entry.scene?.id === id ? Math.min(entry.sceneFrom ?? startedAt, localStart) : localStart;
-                        const scene = { id, room, startedAt, lastLiveAt: now, endedAt: 0 };
+                        const meta = await fetchRoomMeta(room, controller.signal);
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        const scene = {
+                            id, room, startedAt, lastLiveAt: now, endedAt: 0,
+                            anchorName: meta.anchorName || '',
+                            title: meta.title || '',
+                            titleAt: now
+                        };
                         const range = listening(entry) ? capture(scene, now, entry.listeningSince || now) : null;
                         const saved = await saveScene(scene, range);
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
@@ -2302,6 +2374,26 @@
             })();
             entry.promise = task;
             return task;
+        }
+
+        function updateMeta(room, meta, at = Date.now()) {
+            const entry = state(room);
+            if (!entry?.live || !entry.scene || !meta) return;
+            const title = String(meta.title || '').trim();
+            const anchorName = String(meta.anchorName || '').trim();
+            if (!title && !anchorName) return;
+            const updated = {
+                ...entry.scene,
+                anchorName: anchorName || entry.scene.anchorName || '',
+                title: title || entry.scene.title || '',
+                titleAt: at
+            };
+            void saveScene(updated, null).then(saved => {
+                if (entry === roomState && entry.scene?.id === saved.id) {
+                    entry.scene = saved;
+                    notifyUI('archive');
+                }
+            }).catch(reportError);
         }
 
         function signal(room, command) {
@@ -2420,6 +2512,50 @@
             return count;
         }
 
+        async function getSceneSummary(room, id) {
+            await flushChats();
+            const db = await open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(['chats', 'records'], 'readonly');
+                const chatReq = tx.objectStore('chats').index('sceneTime').count(prefixRange([room, id]));
+                const recReq = tx.objectStore('records').index('sceneTime').openCursor(prefixRange([room, id]));
+                const summary = {
+                    chatCount: 0,
+                    giftCount: 0,
+                    guardCount: 0,
+                    scCount: 0,
+                    giftYuan: 0,
+                    scYuan: 0,
+                    totalYuan: 0,
+                    hasDup: false
+                };
+                chatReq.onsuccess = () => { summary.chatCount = Number(chatReq.result) || 0; };
+                recReq.onsuccess = () => {
+                    const cursor = recReq.result;
+                    if (!cursor) return;
+                    const row = cursor.value;
+                    const p = row && row.price != null && Number.isFinite(Number(row.price)) ? Number(row.price) : 0;
+                    if (row.possibleDuplicate) summary.hasDup = true;
+                    if (row.kind === 'sc') {
+                        summary.scCount++;
+                        summary.scYuan += p;
+                    } else if (row.kind === 'guard') {
+                        summary.guardCount++;
+                        summary.giftYuan += p;
+                    } else if (row.kind === 'gift') {
+                        summary.giftCount++;
+                        summary.giftYuan += p;
+                    }
+                    cursor.continue();
+                };
+                tx.onabort = () => reject(tx.error);
+                tx.oncomplete = () => {
+                    summary.totalYuan = summary.giftYuan + summary.scYuan;
+                    resolve(summary);
+                };
+            });
+        }
+
         async function hasData(room, id, kind) {
             const db = await open();
             return new Promise((resolve, reject) => {
@@ -2459,9 +2595,9 @@
             });
         }
 
-        return { open, read, prefixRange, state, activate, check, signal, sceneFor, listScenes,
+        return { open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,
             markListening,
-            archiveChat, flushChats, readChats, hasData, exportChats, untimed, coverageText, error: () => chatError };
+            archiveChat, flushChats, readChats, hasData, getSceneSummary, exportChats, untimed, coverageText, error: () => chatError };
     })();
 
 
@@ -4044,6 +4180,14 @@
         function parseBody(room, body, records) {
             const sceneSignal = body.match(/"cmd"\s*:\s*"(LIVE|PREPARING)(?:["\:])/);
             if (sceneSignal) { LiveArchive.signal(room, sceneSignal[1]); return; }
+            if (/"cmd"\s*:\s*"ROOM_CHANGE(?:["\:])/.test(body)) {
+                try {
+                    const parsed = JSON.parse(body);
+                    const nextTitle = String(parsed?.data?.title || '').trim();
+                    if (nextTitle) LiveArchive.updateMeta(room, { title: nextTitle }, Date.now());
+                } catch { /* ignore */ }
+                return;
+            }
             if (Config.get('emoteDebug') && /"cmd"\s*:\s*"[^"]*(?:GIFT|GUARD|TOAST|SUPER_CHAT)/i.test(body)) {
                 const m = body.match(/"cmd"\s*:\s*"([^"]+)"/);
                 if (m) console.log(LOG_PREFIX, '收到直播事件:', m[1]);
@@ -4963,8 +5107,8 @@ button, input, textarea, select { font: inherit; color: inherit; }
 }
 #panel[hidden] { display: none !important; }
 @keyframes panel-in {
-    from { opacity: 0; transform: translateY(10px) scale(0.96); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
+    from { opacity: 0; }
+    to { opacity: 1; }
 }
 
 .panel-accent-bar {
@@ -4987,6 +5131,22 @@ button, input, textarea, select { font: inherit; color: inherit; }
         radial-gradient(circle at 12% 0%, rgba(251, 114, 153, 0.16), transparent 52%),
         radial-gradient(circle at 88% 0%, rgba(0, 174, 236, 0.15), transparent 52%);
     flex-shrink: 0;
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
+}
+.panel-header:active { cursor: grabbing; }
+#panel.dragging {
+    transition: none !important;
+    user-select: none;
+}
+#panel.dock-has-left {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+}
+#panel.dock-has-right {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
 }
 .brand {
     display: flex;
@@ -5436,19 +5596,23 @@ button, input, textarea, select { font: inherit; color: inherit; }
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 6px;
-    padding: 7px 10px;
-    border-radius: 10px;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 12px;
     background: var(--grad-soft);
     border: 1px solid var(--border);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-2);
     font-variant-numeric: tabular-nums;
 }
 .summary-money {
     color: var(--pink);
+    font-size: 16.5px;
     font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+    text-shadow: 0 0 14px rgba(251, 114, 153, 0.24);
 }
 .pager-bar {
     display: flex;
@@ -5853,33 +6017,145 @@ textarea.input { resize: vertical; min-height: 62px; }
     font-variant-numeric: tabular-nums;
 }
 
-/* Independent Draggable & Resizable Live Danmaku Floating Sub-Window */
-#danmaku-win {
+/* Independent & Dockable Sub-Windows (实时弹幕流 / 实时礼物 / 实时SC / 专属分词表) */
+.dock-subwin,
+#danmaku-win,
+#gift-win,
+#sc-win {
     position: fixed;
     width: 390px;
     height: 540px;
-    min-width: 310px;
-    min-height: 300px;
-    max-width: calc(100vw - 20px);
-    max-height: calc(100vh - 20px);
+    min-width: 300px;
+    min-height: 240px;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
     display: flex;
     flex-direction: column;
     border-radius: 18px;
     border: 1px solid var(--border);
     background: var(--glass);
-    backdrop-filter: blur(22px) saturate(165%);
-    -webkit-backdrop-filter: blur(22px) saturate(165%);
-    box-shadow: var(--shadow);
+    backdrop-filter: blur(24px) saturate(185%);
+    -webkit-backdrop-filter: blur(24px) saturate(185%);
+    box-shadow: var(--shadow), inset 0 1px 0 var(--specular);
     color: var(--text);
     pointer-events: auto;
     overflow: hidden;
-    z-index: 2;
-    animation: popIn 0.2s cubic-bezier(0.2, 0.85, 0.25, 1);
+    z-index: 3;
+    animation: popIn 0.18s cubic-bezier(0.2, 0.85, 0.25, 1);
 }
-#danmaku-win[hidden] { display: none !important; }
-#danmaku-win.dragging, #danmaku-win.resizing {
+.dock-subwin[hidden],
+#danmaku-win[hidden],
+#gift-win[hidden],
+#sc-win[hidden] { display: none !important; }
+.dock-subwin.dragging,
+.dock-subwin.resizing,
+#danmaku-win.dragging,
+#danmaku-win.resizing {
     transition: none !important;
     user-select: none;
+}
+.dock-subwin.is-docked {
+    animation: none !important;
+    border-radius: 0 !important;
+    min-width: 260px !important;
+    min-height: 170px !important;
+    box-shadow: var(--shadow);
+}
+.dock-subwin.is-docked .rz-handle { display: none; }
+.dock-subwin.is-docked.dock-outer-left .rz-w { display: block; }
+.dock-subwin.is-docked.dock-outer-right .rz-e { display: block; }
+.dock-subwin.is-docked.dock-tl { border-top-left-radius: 22px !important; }
+.dock-subwin.is-docked.dock-bl { border-bottom-left-radius: 22px !important; }
+.dock-subwin.is-docked.dock-tr { border-top-right-radius: 22px !important; }
+.dock-subwin.is-docked.dock-br { border-bottom-right-radius: 22px !important; }
+.dock-toggle-btn.is-docked-btn {
+    color: var(--blue);
+    border-color: rgba(0, 174, 236, 0.42);
+    background: var(--blue-soft);
+}
+#dock-preview {
+    position: fixed;
+    pointer-events: none;
+    z-index: 9999;
+    border-radius: 16px;
+    border: 2px dashed var(--pink);
+    background: linear-gradient(135deg, rgba(251, 114, 153, 0.20), rgba(0, 174, 236, 0.20));
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    box-shadow: 0 0 0 3px rgba(251, 114, 153, 0.14), inset 0 0 24px rgba(0, 174, 236, 0.16);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: left 0.08s ease, top 0.08s ease, width 0.08s ease, height 0.08s ease;
+}
+#dock-preview[hidden] { display: none !important; }
+.dock-preview-badge {
+    padding: 6px 13px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--border-accent);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 800;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+    white-space: nowrap;
+}
+.rec-win-filters {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.rec-win-filters-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.rec-win-filters-inner[hidden] { display: none !important; }
+.dock-filter-btn.active {
+    color: var(--pink);
+    border-color: var(--border-accent);
+    background: var(--pink-soft);
+}
+.rec-win-feed {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    overflow-y: auto;
+    padding-right: 3px;
+}
+.rec-win-feed::-webkit-scrollbar { width: 5px; }
+.rec-win-feed::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 999px; }
+.rec-overview-kpis {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+.rec-overview-box {
+    padding: 9px 11px;
+    border-radius: 12px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.rec-overview-val {
+    font-size: 18px;
+    font-weight: 800;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+}
+.rec-overview-val.money {
+    color: var(--pink);
+    text-shadow: 0 0 12px rgba(251, 114, 153, 0.22);
+}
+.rec-overview-lbl {
+    font-size: 11px;
+    color: var(--text-3);
 }
 .dm-win-head {
     display: flex;
@@ -5945,7 +6221,7 @@ textarea.input { resize: vertical; min-height: 62px; }
 .dm-new-banner[hidden] { display: none !important; }
 .dm-win-feed {
     flex: 1 1 auto;
-    min-height: 120px;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 5px;
@@ -5984,33 +6260,12 @@ textarea.input { resize: vertical; min-height: 62px; }
     color: var(--text-2);
 }
 
-/* Independent Enlarged A-Z Custom Dictionary Floating Window */
+/* Independent & Dockable A-Z Custom Dictionary Window */
 #dict-win {
-    position: fixed;
-    width: 520px;
+    width: 460px;
     height: 540px;
-    min-width: 360px;
-    min-height: 360px;
-    max-width: calc(100vw - 20px);
-    max-height: calc(100vh - 20px);
-    display: flex;
-    flex-direction: column;
-    border-radius: 18px;
-    border: 1px solid var(--border);
-    background: var(--glass);
-    backdrop-filter: blur(22px) saturate(165%);
-    -webkit-backdrop-filter: blur(22px) saturate(165%);
-    box-shadow: var(--shadow);
-    color: var(--text);
-    pointer-events: auto;
-    overflow: hidden;
-    z-index: 3;
-    animation: popIn 0.2s cubic-bezier(0.2, 0.85, 0.25, 1);
-}
-#dict-win[hidden] { display: none !important; }
-#dict-win.dragging, #dict-win.resizing {
-    transition: none !important;
-    user-select: none;
+    min-width: 310px;
+    min-height: 240px;
 }
 .dict-win-body {
     flex: 1 1 auto;
@@ -6319,18 +6574,25 @@ textarea.input { resize: vertical; min-height: 62px; }
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 8px;
 }
 .rec-badges {
     display: flex;
     align-items: center;
-    gap: 5px;
+    flex-wrap: wrap;
+    gap: 6px;
     min-width: 0;
+}
+.rec-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
 }
 .rec-pill {
     font-size: 10.5px;
     font-weight: 800;
-    padding: 1px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--blue);
     color: #fff;
@@ -6354,15 +6616,96 @@ textarea.input { resize: vertical; min-height: 62px; }
 .rec-pill.sc-t6 { background: #AB1A32; }
 
 .rec-price {
-    font-size: 11.5px;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 2px;
+    font-size: 16.5px;
     font-weight: 800;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    padding: 2px 9px;
+    border-radius: 9px;
     color: var(--text);
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
-.rec-card.gift-t1 .rec-price, .rec-card.gift-g3 .rec-price { color: var(--blue); }
-.rec-card.gift-t2 .rec-price { color: var(--pink); }
-.rec-card.gift-t3 .rec-price, .rec-card.gift-g2 .rec-price { color: var(--purple); }
-.rec-card.gift-t4 .rec-price, .rec-card.gift-t5 .rec-price, .rec-card.gift-g1 .rec-price { color: var(--gold); }
+.rec-price-prefix {
+    font-size: 10.5px;
+    font-weight: 700;
+    opacity: 0.85;
+}
+.rec-card.gift-t1 .rec-price, .rec-card.gift-g3 .rec-price {
+    color: #38BDF8;
+    background: rgba(0, 174, 236, 0.16);
+    border-color: rgba(56, 189, 248, 0.36);
+}
+.rec-card.gift-t2 .rec-price {
+    color: #FF7BA3;
+    background: rgba(251, 114, 153, 0.18);
+    border-color: rgba(251, 114, 153, 0.40);
+}
+.rec-card.gift-t3 .rec-price, .rec-card.gift-g2 .rec-price {
+    color: #C084FC;
+    background: rgba(160, 104, 241, 0.20);
+    border-color: rgba(192, 132, 252, 0.42);
+}
+.rec-card.gift-t4 .rec-price {
+    color: #FBBF24;
+    background: rgba(245, 158, 11, 0.20);
+    border-color: rgba(251, 191, 36, 0.45);
+}
+.rec-card.gift-t5 .rec-price, .rec-card.gift-g1 .rec-price {
+    color: #FDE047;
+    background: linear-gradient(135deg, rgba(239, 68, 68, 0.34), rgba(245, 158, 11, 0.28));
+    border-color: rgba(250, 204, 21, 0.56);
+    text-shadow: 0 1px 6px rgba(239, 68, 68, 0.45);
+}
+.rec-card.sc .rec-price {
+    font-size: 18px;
+    padding: 3px 10px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}
+.rec-card.sc-t1 .rec-price {
+    color: #DBEAFE;
+    background: linear-gradient(135deg, #2563EB, #1D4ED8);
+    border-color: rgba(147, 197, 253, 0.55);
+}
+.rec-card.sc-t2 .rec-price {
+    color: #CFFAFE;
+    background: linear-gradient(135deg, #0E7490, #155E75);
+    border-color: rgba(103, 232, 249, 0.55);
+}
+.rec-card.sc-t3 .rec-price {
+    color: #FEF9C3;
+    background: linear-gradient(135deg, #CA8A04, #A16207);
+    border-color: rgba(253, 224, 71, 0.62);
+}
+.rec-card.sc-t4 .rec-price {
+    color: #FFEDD5;
+    background: linear-gradient(135deg, #EA580C, #C2410C);
+    border-color: rgba(253, 186, 116, 0.60);
+}
+.rec-card.sc-t5 .rec-price {
+    color: #FFE4E6;
+    background: linear-gradient(135deg, #E11D48, #BE123C);
+    border-color: rgba(253, 164, 175, 0.62);
+}
+.rec-card.sc-t6 .rec-price {
+    color: #FEF08A;
+    background: linear-gradient(135deg, #991B1B, #DC2626);
+    border-color: rgba(254, 240, 138, 0.70);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.40);
+}
+[data-theme="light"] .rec-card.gift-t1 .rec-price,
+[data-theme="light"] .rec-card.gift-g3 .rec-price { color: #0284C7; background: rgba(0, 174, 236, 0.14); }
+[data-theme="light"] .rec-card.gift-t2 .rec-price { color: #DB2777; background: rgba(251, 114, 153, 0.15); }
+[data-theme="light"] .rec-card.gift-t3 .rec-price,
+[data-theme="light"] .rec-card.gift-g2 .rec-price { color: #7C3AED; background: rgba(139, 92, 246, 0.14); }
+[data-theme="light"] .rec-card.gift-t4 .rec-price { color: #B45309; background: rgba(245, 158, 11, 0.18); }
+[data-theme="light"] .rec-card.gift-t5 .rec-price,
+[data-theme="light"] .rec-card.gift-g1 .rec-price { color: #B91C1C; background: rgba(254, 226, 226, 0.92); border-color: rgba(239, 68, 68, 0.45); text-shadow: none; }
 .rec-time {
     font-size: 11px;
     color: var(--text-3);
@@ -6679,7 +7022,216 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 .wrap[data-theme="dark"] .timeline-dialog { background: #1b2233; color: #e2e8f0; }
 .warning-pill { color: #914700; background: #fef3c7; }
 .dm-win-foot { flex-wrap: wrap; }
-.archive-scope { padding: 4px 12px; white-space: pre-wrap; max-height: 80px; overflow: auto; }
+.archive-scope {
+    margin: 8px 12px 2px;
+    padding: 7px 10px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    box-shadow: inset 0 1px 0 var(--specular);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+}
+.archive-scope[hidden] { display: none !important; }
+.archive-scope-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+.archive-scope-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.archive-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-3);
+}
+.archive-dot.live {
+    background: var(--ok);
+    box-shadow: 0 0 0 3px var(--ok-soft);
+}
+.archive-dot.pending {
+    background: var(--warn);
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+.archive-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--input-bg);
+    color: var(--text-3);
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+}
+.archive-badge.live {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border-color: rgba(16, 185, 129, 0.30);
+}
+.archive-badge.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: var(--warn);
+    border-color: rgba(245, 158, 11, 0.32);
+}
+.archive-toggle-btn {
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text-2);
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.14s ease;
+}
+.archive-toggle-btn:hover {
+    border-color: var(--border-accent);
+    color: var(--pink);
+}
+.archive-scope-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    max-height: 92px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+.archive-scope-chips::-webkit-scrollbar { width: 4px; }
+.archive-scope-chips::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 999px; }
+.archive-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 7px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    max-width: 100%;
+    word-break: break-all;
+}
+.archive-chip.ok {
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.24);
+    color: var(--ok);
+}
+.archive-chip.gap {
+    background: rgba(245, 158, 11, 0.11);
+    border: 1px solid rgba(245, 158, 11, 0.24);
+    color: var(--warn);
+}
+.archive-chip.muted {
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    color: var(--text-3);
+}
+.archive-scope-err {
+    font-size: 10.5px;
+    color: var(--danger);
+    font-weight: 600;
+}
+.rec-amount-range {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+.rec-amount-range .input {
+    flex: 1 1 0;
+    min-width: 0;
+}
+.rec-amount-sep {
+    font-size: 11px;
+    color: var(--text-3);
+    flex-shrink: 0;
+}
+.export-meta-card {
+    padding: 9px 11px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-2);
+    max-height: 240px;
+    overflow-y: auto;
+    font-variant-numeric: tabular-nums;
+}
+.export-meta-card::-webkit-scrollbar { width: 4px; }
+.export-meta-card::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 999px; }
+.export-meta-anchor {
+    font-weight: 800;
+    color: var(--text);
+}
+.export-meta-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.export-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    line-height: 1.35;
+}
+.export-title-time {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--blue);
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.export-title-text {
+    color: var(--text);
+    font-weight: 600;
+    word-break: break-word;
+}
+.export-meta-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+.export-stat-chip {
+    padding: 2px 7px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text);
+}
+.export-stat-chip.money {
+    color: var(--pink);
+    border-color: var(--border-accent);
+    background: var(--pink-soft);
+}
+.export-meta-coverage {
+    font-size: 11px;
+    color: var(--text-3);
+    white-space: pre-wrap;
+    line-height: 1.45;
+}
 .export-scene-select { width: 100%; }
 .feed-emote { width: 25px; height: 25px; object-fit: contain; vertical-align: middle; margin-left: 4px; }
 `;
@@ -6729,7 +7281,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         const resetSizeBtn = el('button', {
             className: 'icon-btn',
             type: 'button',
-            title: '重置面板窗口大小',
+            title: '重置所有窗口位置、大小与停靠布局',
             onClick: () => resetPanelSize()
         }, svgIcon(['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'], 14));
         const themeBtn = el('button', { className: 'icon-btn', type: 'button', title: '切换主题' });
@@ -7007,7 +7559,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             className: 'btn btn-blue',
             type: 'button',
             onClick: () => setDictWinOpen(!dictWinOpen)
-        }, '展开独立分词表面板');
+        }, '展开专属分词表面板');
 
         const openDmWinBtn = el('button', {
             className: 'btn btn-primary',
@@ -7068,14 +7620,10 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         // =====================================================================
         // 独立可拖动 / 8方向缩放 / 并排停靠的实时弹幕悬浮子窗口（从上到下，最多显示1000条）
         // =====================================================================
-        const DM_WIN_KEY = 'toolbox.dmWinRect';
-        const MIN_DM_W = 310;
-        const MIN_DM_H = 300;
         let dmWinOpen = false;
         let dmWinPaused = false;
         let dmSearchScope = 'all'; // 'all' | 'text' | 'user'
         let dmGuardFilter = 'all'; // 'all' | 'any' | '3' | '2' | '1'
-        let dmWinRect = null; // { left, top, width, height }
         let dmLastRenderTotal = 0;
         const DM_FEED_LIMIT = 1000;
         let dmRoom = '';
@@ -7086,16 +7634,6 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         let latestRankWindow = null;
         let dmNextQueryAt = 0;
         let dmPendingCount = 0;
-        const savedDmRect = gmGet(DM_WIN_KEY, null);
-        if (savedDmRect && Number.isFinite(savedDmRect.left) && Number.isFinite(savedDmRect.top) &&
-            Number.isFinite(savedDmRect.width) && Number.isFinite(savedDmRect.height)) {
-            dmWinRect = {
-                left: savedDmRect.left,
-                top: savedDmRect.top,
-                width: savedDmRect.width,
-                height: savedDmRect.height
-            };
-        }
 
         const dmWinCountPill = el('span', { className: 'status-pill ok live-dot' }, '实时');
         const dmWinPauseBtn = el('button', {
@@ -7115,16 +7653,10 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             }
         }, svgIcon(['M10 4H6v16h4V4z', 'M18 4h-4v16h4V4z'], 13));
         const dmWinDockBtn = el('button', {
-            className: 'icon-btn',
+            className: 'icon-btn dock-toggle-btn',
             type: 'button',
-            title: '重置大小并停靠在主面板旁',
-            onClick: () => {
-                dmWinRect = null;
-                gmSet(DM_WIN_KEY, null);
-                positionDmWin(true);
-                showToast('已重置实时弹幕窗口位置与大小', 'info');
-            }
-        }, svgIcon(['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'], 14));
+            title: '切换停靠合并/独立窗口'
+        }, svgIcon(['M4 4h16v16H4z', 'M9 4v16'], 14));
         const dmWinCloseBtn = el('button', {
             className: 'icon-btn',
             type: 'button',
@@ -7235,7 +7767,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             onClick: () => void openSceneExport('chat')
         }, '选择场次导出CSV');
 
-        const dmWinHead = el('header', { className: 'dm-win-head', title: '拖动标题栏可自由移动窗口' },
+        const dmWinHead = el('header', { className: 'dm-win-head', title: '拖动标题栏可移动、拖出独立窗口或吸合停靠' },
             el('div', { className: 'dm-win-title-group' },
                 el('span', { className: 'dm-win-title' }, '实时弹幕流'),
                 dmWinCountPill
@@ -7245,6 +7777,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
         const danmakuWin = el('section', {
             id: 'danmaku-win',
+            className: 'dock-subwin',
             hidden: true,
             style: 'pointer-events:auto;'
         },
@@ -7263,53 +7796,15 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             )
         );
 
-        function positionDmWin(forceDock = false) {
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const margin = 12;
-            const defaultW = Math.min(400, vw - margin * 2);
-            const defaultH = Math.min(560, vh - margin * 2);
-
-            let rect;
-            if (!forceDock && dmWinRect) {
-                const w = Math.max(MIN_DM_W, Math.min(vw - margin * 2, dmWinRect.width));
-                const h = Math.max(MIN_DM_H, Math.min(vh - margin * 2, dmWinRect.height));
-                const left = Math.max(margin, Math.min(vw - w - margin, dmWinRect.left));
-                const top = Math.max(margin, Math.min(vh - h - margin, dmWinRect.top));
-                rect = { left: Math.round(left), top: Math.round(top), width: Math.round(w), height: Math.round(h) };
-            } else {
-                // 默认并排停靠在主面板左侧（若左侧空间不足则停靠右侧）
-                const pr = panelOpen ? panel.getBoundingClientRect() : null;
-                let left = margin + 12;
-                let top = Math.max(margin, Math.round((vh - defaultH) / 2));
-                if (pr && pr.width > 0) {
-                    top = Math.max(margin, Math.min(vh - defaultH - margin, Math.round(pr.top)));
-                    if (pr.left - defaultW - 12 >= margin) {
-                        left = Math.round(pr.left - defaultW - 12);
-                    } else if (pr.right + 12 + defaultW <= vw - margin) {
-                        left = Math.round(pr.right + 12);
-                    } else {
-                        left = Math.max(margin, Math.round(pr.left - 36));
-                    }
-                }
-                rect = { left, top, width: Math.round(defaultW), height: Math.round(defaultH) };
-            }
-            danmakuWin.style.left = `${rect.left}px`;
-            danmakuWin.style.top = `${rect.top}px`;
-            danmakuWin.style.width = `${rect.width}px`;
-            danmakuWin.style.height = `${rect.height}px`;
-            if (!forceDock && dmWinRect) dmWinRect = rect;
-        }
-
         function setDmWinOpen(open) {
             dmWinOpen = Boolean(open);
-            danmakuWin.hidden = !dmWinOpen;
             if (dmWinOpen) {
                 dmPendingCount = 0;
                 dmNewBanner.hidden = true;
-                positionDmWin(false);
+                DockManager.show('danmaku');
                 renderDanmakuWin(true);
             } else {
+                DockManager.hide('danmaku');
                 dmFeedEl.replaceChildren();
                 dmRoom = '';
                 dmRankFilter = null;
@@ -7347,140 +7842,21 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             openDmWinBtn.className = dmWinOpen ? 'btn' : 'btn btn-primary';
         }
 
-        // 弹幕子窗口拖动（标题栏）
-        let dmDragState = null;
-        dmWinHead.addEventListener('pointerdown', (e) => {
-            if (e.button !== 0 || e.target?.closest?.('button')) return;
-            e.preventDefault();
-            const r = danmakuWin.getBoundingClientRect();
-            dmDragState = {
-                pointerId: e.pointerId,
-                startX: e.clientX,
-                startY: e.clientY,
-                startLeft: r.left,
-                startTop: r.top,
-                width: r.width,
-                height: r.height
-            };
-            danmakuWin.classList.add('dragging');
-            try { dmWinHead.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-        });
-        dmWinHead.addEventListener('pointermove', (e) => {
-            if (!dmDragState || e.pointerId !== dmDragState.pointerId) return;
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const margin = 10;
-            const left = Math.round(Math.max(margin, Math.min(vw - dmDragState.width - margin, dmDragState.startLeft + (e.clientX - dmDragState.startX))));
-            const top = Math.round(Math.max(margin, Math.min(vh - dmDragState.height - margin, dmDragState.startTop + (e.clientY - dmDragState.startY))));
-            danmakuWin.style.left = `${left}px`;
-            danmakuWin.style.top = `${top}px`;
-            dmWinRect = { left, top, width: Math.round(dmDragState.width), height: Math.round(dmDragState.height) };
-        });
-        const finishDmDrag = (e) => {
-            if (!dmDragState || e.pointerId !== dmDragState.pointerId) return;
-            dmDragState = null;
-            danmakuWin.classList.remove('dragging');
-            try { dmWinHead.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
-            if (dmWinRect) gmSet(DM_WIN_KEY, dmWinRect);
-        };
-        dmWinHead.addEventListener('pointerup', finishDmDrag);
-        dmWinHead.addEventListener('pointercancel', finishDmDrag);
-
-        // 弹幕子窗口8方向缩放
-        let dmResizeState = null;
-        danmakuWin.addEventListener('pointerdown', (e) => {
-            const handle = e.target?.closest?.('.rz-handle');
-            if (!handle || e.button !== 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const r = danmakuWin.getBoundingClientRect();
-            dmResizeState = {
-                pointerId: e.pointerId,
-                dir: handle.dataset.dir,
-                startX: e.clientX,
-                startY: e.clientY,
-                startLeft: r.left,
-                startTop: r.top,
-                startRight: r.right,
-                startBottom: r.bottom,
-                startWidth: r.width,
-                startHeight: r.height
-            };
-            danmakuWin.classList.add('resizing');
-            try { handle.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-        });
-        danmakuWin.addEventListener('pointermove', (e) => {
-            if (!dmResizeState || e.pointerId !== dmResizeState.pointerId) return;
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const margin = 10;
-            const dx = e.clientX - dmResizeState.startX;
-            const dy = e.clientY - dmResizeState.startY;
-            const d = dmResizeState.dir;
-            let left = dmResizeState.startLeft;
-            let top = dmResizeState.startTop;
-            let width = dmResizeState.startWidth;
-            let height = dmResizeState.startHeight;
-            if (d.includes('e')) width = Math.max(MIN_DM_W, Math.min(vw - left - margin, dmResizeState.startWidth + dx));
-            if (d.includes('w')) {
-                width = Math.max(MIN_DM_W, Math.min(dmResizeState.startRight - margin, dmResizeState.startWidth - dx));
-                left = dmResizeState.startRight - width;
-            }
-            if (d.includes('s')) height = Math.max(MIN_DM_H, Math.min(vh - top - margin, dmResizeState.startHeight + dy));
-            if (d.includes('n')) {
-                height = Math.max(MIN_DM_H, Math.min(dmResizeState.startBottom - margin, dmResizeState.startHeight - dy));
-                top = dmResizeState.startBottom - height;
-            }
-            dmWinRect = { left: Math.round(left), top: Math.round(top), width: Math.round(width), height: Math.round(height) };
-            danmakuWin.style.left = `${dmWinRect.left}px`;
-            danmakuWin.style.top = `${dmWinRect.top}px`;
-            danmakuWin.style.width = `${dmWinRect.width}px`;
-            danmakuWin.style.height = `${dmWinRect.height}px`;
-        });
-        const finishDmResize = (e) => {
-            if (!dmResizeState || e.pointerId !== dmResizeState.pointerId) return;
-            dmResizeState = null;
-            danmakuWin.classList.remove('resizing');
-            if (dmWinRect) gmSet(DM_WIN_KEY, dmWinRect);
-        };
-        danmakuWin.addEventListener('pointerup', finishDmResize);
-        danmakuWin.addEventListener('pointercancel', finishDmResize);
-
         // =====================================================================
         // 独立放大「自定义专属分词表」悬浮管理面板（A-Z拼音分组 + 底部添加自动排序 + 批量编辑）
         // =====================================================================
-        const DICT_WIN_KEY = 'toolbox.dictWinRect';
-        const MIN_DICT_W = 360;
-        const MIN_DICT_H = 360;
         let dictWinOpen = false;
         let dictWinTab = 'words'; // 'words' | 'ignore'
         let dictWinBulkMode = false;
-        let dictWinRect = null;
         let dictFreshWords = new Set();
         let dictFreshTimer = null;
-        const savedDictRect = gmGet(DICT_WIN_KEY, null);
-        if (savedDictRect && Number.isFinite(savedDictRect.left) && Number.isFinite(savedDictRect.top) &&
-            Number.isFinite(savedDictRect.width) && Number.isFinite(savedDictRect.height)) {
-            dictWinRect = {
-                left: savedDictRect.left,
-                top: savedDictRect.top,
-                width: savedDictRect.width,
-                height: savedDictRect.height
-            };
-        }
 
         const dictWinCountPill = el('span', { className: 'status-pill blue' }, '全局通用');
-        const dictWinResetBtn = el('button', {
-            className: 'icon-btn',
+        const dictWinDockBtn = el('button', {
+            className: 'icon-btn dock-toggle-btn',
             type: 'button',
-            title: '重置分词表面板位置与大小',
-            onClick: () => {
-                dictWinRect = null;
-                gmSet(DICT_WIN_KEY, null);
-                positionDictWin(true);
-                showToast('已重置分词表面板位置与大小', 'info');
-            }
-        }, svgIcon(['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'], 14));
+            title: '切换停靠合并/独立窗口'
+        }, svgIcon(['M4 4h16v16H4z', 'M9 4v16'], 14));
         const dictWinCloseBtn = el('button', {
             className: 'icon-btn',
             type: 'button',
@@ -7582,16 +7958,17 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         }, '添加并排序');
         const dictAddBar = el('div', { className: 'dict-add-bar' }, dictAddInput, dictAddBtn);
 
-        const dictWinHead = el('header', { className: 'dm-win-head', title: '拖动标题栏可自由移动窗口' },
+        const dictWinHead = el('header', { className: 'dm-win-head', title: '拖动标题栏可移动、拖出独立窗口或吸合停靠' },
             el('div', { className: 'dm-win-title-group' },
                 el('span', { className: 'dm-win-title' }, '专属分词表管理'),
                 dictWinCountPill
             ),
-            el('div', { className: 'dm-win-controls' }, dictWinResetBtn, dictWinCloseBtn)
+            el('div', { className: 'dm-win-controls' }, dictWinDockBtn, dictWinCloseBtn)
         );
 
         const dictWin = el('section', {
             id: 'dict-win',
+            className: 'dock-subwin',
             hidden: true,
             style: 'pointer-events:auto;'
         },
@@ -7609,41 +7986,15 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             )
         );
 
-        function positionDictWin(forceReset = false) {
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const margin = 12;
-            const defaultW = Math.min(520, vw - margin * 2);
-            const defaultH = Math.min(540, vh - margin * 2);
-
-            let rect;
-            if (!forceReset && dictWinRect) {
-                const w = Math.max(MIN_DICT_W, Math.min(vw - margin * 2, dictWinRect.width));
-                const h = Math.max(MIN_DICT_H, Math.min(vh - margin * 2, dictWinRect.height));
-                const left = Math.max(margin, Math.min(vw - w - margin, dictWinRect.left));
-                const top = Math.max(margin, Math.min(vh - h - margin, dictWinRect.top));
-                rect = { left: Math.round(left), top: Math.round(top), width: Math.round(w), height: Math.round(h) };
-            } else {
-                const left = Math.max(margin, Math.round((vw - defaultW) / 2));
-                const top = Math.max(margin, Math.round((vh - defaultH) / 2));
-                rect = { left, top, width: Math.round(defaultW), height: Math.round(defaultH) };
-            }
-            dictWin.style.left = `${rect.left}px`;
-            dictWin.style.top = `${rect.top}px`;
-            dictWin.style.width = `${rect.width}px`;
-            dictWin.style.height = `${rect.height}px`;
-            if (!forceReset && dictWinRect) dictWinRect = rect;
-        }
-
         function setDictWinOpen(open) {
             dictWinOpen = Boolean(open);
-            dictWin.hidden = !dictWinOpen;
             if (dictWinOpen) {
-                positionDictWin(false);
-                dictWin.style.zIndex = String(++topWinZ);
+                DockManager.show('dict');
                 renderDictWin(true);
+            } else {
+                DockManager.hide('dict');
             }
-            openDictWinBtn.textContent = dictWinOpen ? '收起独立分词表面板' : '展开独立分词表面板';
+            openDictWinBtn.textContent = dictWinOpen ? '收起专属分词表面板' : '展开专属分词表面板';
         }
 
         function renderDictWin(syncBulk = false) {
@@ -7740,108 +8091,10 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             dictGroupsScroll.appendChild(frag);
         }
 
-        // 分词表面板拖动与8方向缩放
-        let dictDragState = null;
-        dictWinHead.addEventListener('pointerdown', (e) => {
-            if (e.button !== 0 || e.target?.closest?.('button')) return;
-            e.preventDefault();
-            const r = dictWin.getBoundingClientRect();
-            dictDragState = {
-                pointerId: e.pointerId,
-                startX: e.clientX,
-                startY: e.clientY,
-                startLeft: r.left,
-                startTop: r.top,
-                width: r.width,
-                height: r.height
-            };
-            dictWin.classList.add('dragging');
-            try { dictWinHead.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-        });
-        dictWinHead.addEventListener('pointermove', (e) => {
-            if (!dictDragState || e.pointerId !== dictDragState.pointerId) return;
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const margin = 10;
-            const left = Math.round(Math.max(margin, Math.min(vw - dictDragState.width - margin, dictDragState.startLeft + (e.clientX - dictDragState.startX))));
-            const top = Math.round(Math.max(margin, Math.min(vh - dictDragState.height - margin, dictDragState.startTop + (e.clientY - dictDragState.startY))));
-            dictWin.style.left = `${left}px`;
-            dictWin.style.top = `${top}px`;
-            dictWinRect = { left, top, width: Math.round(dictDragState.width), height: Math.round(dictDragState.height) };
-        });
-        const finishDictDrag = (e) => {
-            if (!dictDragState || e.pointerId !== dictDragState.pointerId) return;
-            dictDragState = null;
-            dictWin.classList.remove('dragging');
-            try { dictWinHead.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
-            if (dictWinRect) gmSet(DICT_WIN_KEY, dictWinRect);
-        };
-        dictWinHead.addEventListener('pointerup', finishDictDrag);
-        dictWinHead.addEventListener('pointercancel', finishDictDrag);
-
-        let dictResizeState = null;
-        dictWin.addEventListener('pointerdown', (e) => {
-            const handle = e.target?.closest?.('.rz-handle');
-            if (!handle || e.button !== 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const r = dictWin.getBoundingClientRect();
-            dictResizeState = {
-                pointerId: e.pointerId,
-                dir: handle.dataset.dir,
-                startX: e.clientX,
-                startY: e.clientY,
-                startLeft: r.left,
-                startTop: r.top,
-                startRight: r.right,
-                startBottom: r.bottom,
-                startWidth: r.width,
-                startHeight: r.height
-            };
-            dictWin.classList.add('resizing');
-            try { handle.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-        });
-        dictWin.addEventListener('pointermove', (e) => {
-            if (!dictResizeState || e.pointerId !== dictResizeState.pointerId) return;
-            const vw = window.innerWidth || 1280;
-            const vh = window.innerHeight || 720;
-            const margin = 10;
-            const dx = e.clientX - dictResizeState.startX;
-            const dy = e.clientY - dictResizeState.startY;
-            const d = dictResizeState.dir;
-            let left = dictResizeState.startLeft;
-            let top = dictResizeState.startTop;
-            let width = dictResizeState.startWidth;
-            let height = dictResizeState.startHeight;
-            if (d.includes('e')) width = Math.max(MIN_DICT_W, Math.min(vw - left - margin, dictResizeState.startWidth + dx));
-            if (d.includes('w')) {
-                width = Math.max(MIN_DICT_W, Math.min(dictResizeState.startRight - margin, dictResizeState.startWidth - dx));
-                left = dictResizeState.startRight - width;
-            }
-            if (d.includes('s')) height = Math.max(MIN_DICT_H, Math.min(vh - top - margin, dictResizeState.startHeight + dy));
-            if (d.includes('n')) {
-                height = Math.max(MIN_DICT_H, Math.min(dictResizeState.startBottom - margin, dictResizeState.startHeight - dy));
-                top = dictResizeState.startBottom - height;
-            }
-            dictWinRect = { left: Math.round(left), top: Math.round(top), width: Math.round(width), height: Math.round(height) };
-            dictWin.style.left = `${dictWinRect.left}px`;
-            dictWin.style.top = `${dictWinRect.top}px`;
-            dictWin.style.width = `${dictWinRect.width}px`;
-            dictWin.style.height = `${dictWinRect.height}px`;
-        });
-        const finishDictResize = (e) => {
-            if (!dictResizeState || e.pointerId !== dictResizeState.pointerId) return;
-            dictResizeState = null;
-            dictWin.classList.remove('resizing');
-            if (dictWinRect) gmSet(DICT_WIN_KEY, dictWinRect);
-        };
-        dictWin.addEventListener('pointerup', finishDictResize);
-        dictWin.addEventListener('pointercancel', finishDictResize);
-
         // =====================================================================
-        // Tab 3 & Tab 4: 独立「礼物/大航海」与「醒目留言 SC」面板（各自独立搜索/金额/排序/分页/导出/清空）
+        // Tab 3 & Tab 4: 独立「礼物/大航海」与「醒目留言 SC」概览页 + 可停靠/独立实时流窗口
         // =====================================================================
-        const RECORDS_PAGE_SIZE = 20;
+        const REC_STREAM_LIMIT = 200;
         let recordsRoom = '';
         let recordsScene = '';
         let recordsRevision = -1;
@@ -7883,6 +8136,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         function createRecordBoard(opts) {
             const {
                 tabId,
+                winId,
+                winTitle,
                 cardTitle,
                 allowedKinds,
                 subTabs,
@@ -7896,17 +8151,38 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 extraSettingsCard
             } = opts;
 
+            const isScBoard = tabId === 'sc';
             const statusPill = el('span', { className: 'status-pill' }, '等待连接');
+            const overviewCountVal = el('span', { className: 'rec-overview-val' }, '0条');
+            const overviewCountLbl = el('span', { className: 'rec-overview-lbl' }, isScBoard ? '本场醒目留言' : '本场记录·大航海0');
+            const overviewMoneyVal = el('span', { className: 'rec-overview-val money' }, '¥0');
+            const overviewMoneyLbl = el('span', { className: 'rec-overview-lbl' }, '本场合计金额');
             const summaryStrip = el('div', { className: 'summary-strip' });
-            const listEl = el('div', { className: 'records-scroll' });
+            const listEl = el('div', { className: 'rec-win-feed' });
 
             let subKind = subTabs ? subTabs[0][0] : 'all';
-            let sortMode = 'time_desc';
+            let sortMode = 'time_asc';
             let minAmount = 0;
-            let pageIndex = 1;
+            let maxAmount = null;
+            let pageOffset = 0;
             let filteredCache = [];
             let clearScope = null;
             let managementRequest = 0;
+            let winOpen = false;
+            let winPaused = false;
+            let pendingCount = 0;
+            let lastTotalMatched = 0;
+            let lastRenderedSig = '';
+            let renderedFps = [];
+            let streamCoalesceTimer = null;
+
+            function recordFingerprint(item) {
+                return `${item.key}|${item.price ?? ''}|${item.priceExact ? 1 : 0}|${item.uid || ''}|${item.uidInferred ? 1 : 0}|${item.quantity || ''}|${item.unit || ''}|${item.possibleDuplicate ? 1 : 0}|${item.text || ''}|${item.guardLevel || 0}|${item.coinType || ''}`;
+            }
+
+            function isNearBottom() {
+                return (listEl.scrollHeight - listEl.clientHeight - listEl.scrollTop) <= 32;
+            }
 
             let segBar = null;
             if (subTabs) {
@@ -7919,9 +8195,9 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                         onClick: () => {
                             if (subKind === val) return;
                             subKind = val;
-                            pageIndex = 1;
+                            pageOffset = 0;
                             for (const [k, btn] of segBtns) btn.classList.toggle('active', k === val);
-                            applyAndRender();
+                            applyAndRender(true);
                         }
                     }, lbl);
                     segBtns.set(val, b);
@@ -7934,12 +8210,14 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 'aria-label': '排序方式',
                 onChange: () => {
                     sortMode = sortSelect.value;
-                    pageIndex = 1;
-                    applyAndRender();
+                    pageOffset = 0;
+                    pendingCount = 0;
+                    newBanner.hidden = true;
+                    applyAndRender(true);
                 }
             },
-                el('option', { value: 'time_desc' }, '时间倒序（最新）'),
-                el('option', { value: 'time_asc' }, '时间正序（最早）'),
+                el('option', { value: 'time_asc' }, '时间正序（实时在下）'),
+                el('option', { value: 'time_desc' }, '时间倒序（最新在上）'),
                 el('option', { value: 'price_desc' }, '金额从高到低'),
                 el('option', { value: 'price_asc' }, '金额从低到高')
             );
@@ -7949,13 +8227,28 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 type: 'number',
                 min: '0',
                 step: 'any',
-                placeholder: '最低金额 ¥（选填）',
+                placeholder: '最低金额¥（选填）',
                 onInput: () => {
                     const raw = minInput.value.trim();
                     minAmount = raw === '' ? 0 : Math.max(0, Number(raw) || 0);
-                    pageIndex = 1;
+                    pageOffset = 0;
                     syncChips();
-                    applyAndRender();
+                    applyAndRender(true);
+                }
+            });
+            const maxInput = el('input', {
+                className: 'input tabular',
+                type: 'number',
+                min: '0',
+                step: 'any',
+                placeholder: '最高金额¥（选填）',
+                onInput: () => {
+                    const raw = maxInput.value.trim();
+                    const parsed = Number(raw);
+                    maxAmount = raw === '' || !Number.isFinite(parsed) ? null : Math.max(0, parsed);
+                    pageOffset = 0;
+                    syncChips();
+                    applyAndRender(true);
                 }
             });
 
@@ -7963,7 +8256,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const chipRow = el('div', { className: 'chip-row' });
             function syncChips() {
                 for (const [val, btn] of chipBtns) {
-                    btn.classList.toggle('active', Math.abs(minAmount - val) < 0.001);
+                    btn.classList.toggle('active', maxAmount === null && Math.abs(minAmount - val) < 0.001);
                 }
             }
             for (const [val, lbl] of amountPresets) {
@@ -7973,9 +8266,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     onClick: () => {
                         minAmount = val;
                         minInput.value = val === 0 ? '' : String(val);
-                        pageIndex = 1;
+                        if (val === 0) {
+                            maxAmount = null;
+                            maxInput.value = '';
+                        }
+                        pageOffset = 0;
                         syncChips();
-                        applyAndRender();
+                        applyAndRender(true);
                     }
                 }, lbl);
                 chipBtns.set(val, chip);
@@ -7987,51 +8284,148 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 type: 'search',
                 placeholder: searchPlaceholder,
                 onInput: () => {
-                    pageIndex = 1;
-                    applyAndRender();
+                    pageOffset = 0;
+                    applyAndRender(true);
                 }
+            });
+
+            const triggerExport = () => void openSceneExport(tabId, () => {
+                const term = searchInput.value.trim().toLowerCase();
+                return {
+                    prefix: exportPrefix,
+                    apply: rows => filterRecords(rows, { term, subKind, minAmount, maxAmount, sortMode })
+                };
             });
 
             const refreshBtn = el('button', {
                 className: 'btn btn-sm', type: 'button',
                 onClick: () => {
-                    pageIndex = 1;
+                    pageOffset = 0;
                     void loadRoomRecords(true, tabId);
                 }
             }, '刷新最新');
-            const prevBtn = el('button', {
-                className: 'btn btn-sm', type: 'button', disabled: true,
+            const winRefreshBtn = el('button', {
+                className: 'btn btn-sm', type: 'button',
                 onClick: () => {
-                    if (pageIndex > 1) {
-                        pageIndex--;
-                        renderPage();
-                    }
+                    pageOffset = 0;
+                    void loadRoomRecords(true, tabId);
                 }
-            }, '上一页');
-            const pagerInfo = el('span', { className: 'pager-info' }, '第1/1页');
-            const nextBtn = el('button', {
-                className: 'btn btn-sm', type: 'button', disabled: true,
-                onClick: () => {
-                    const totalPages = Math.max(1, Math.ceil(filteredCache.length / RECORDS_PAGE_SIZE));
-                    if (pageIndex < totalPages) {
-                        pageIndex++;
-                        renderPage();
-                    }
-                }
-            }, '下一页');
-
+            }, '刷新');
             const exportBtn = el('button', {
                 className: 'btn btn-sm btn-blue', type: 'button',
-                onClick: () => void openSceneExport(tabId, () => {
-                    const term = searchInput.value.trim().toLowerCase();
-                    return {
-                        prefix: exportPrefix,
-                        apply: rows => filterRecords(rows, { term, subKind, minAmount, sortMode })
-                    };
-                })
+                onClick: triggerExport
             }, '导出筛选CSV');
+            const winExportBtn = el('button', {
+                className: 'btn btn-sm btn-blue', type: 'button',
+                onClick: triggerExport
+            }, '导出筛选CSV');
+
+            const olderBtn = el('button', {
+                className: 'btn btn-sm', type: 'button', hidden: true,
+                onClick: () => {
+                    pageOffset += REC_STREAM_LIMIT;
+                    renderStream(true);
+                }
+            }, '较早');
+            const newerBtn = el('button', {
+                className: 'btn btn-sm', type: 'button', hidden: true,
+                onClick: () => {
+                    pageOffset = Math.max(0, pageOffset - REC_STREAM_LIMIT);
+                    renderStream(true);
+                }
+            }, '较新');
+            const footInfo = el('span', { className: 'card-sub tabular' }, '显示最新0/0条');
+
+            const newBanner = el('button', {
+                className: 'dm-new-banner',
+                type: 'button',
+                hidden: true,
+                onClick: () => {
+                    winPaused = false;
+                    winPauseBtn.style.color = '';
+                    pendingCount = 0;
+                    pageOffset = 0;
+                    newBanner.hidden = true;
+                    renderStream(true);
+                }
+            }, isScBoard ? '↓有新SC，点击回到最下方' : '↓有新礼物，点击回到最下方');
+
+            listEl.addEventListener('scroll', () => {
+                if (sortMode === 'time_asc' && !winPaused && isNearBottom() && pendingCount > 0) {
+                    pendingCount = 0;
+                    newBanner.hidden = true;
+                    renderStream(true);
+                }
+            });
+
+            let filtersUserChoice = null; // null = 自动（上下分栏时默认收起筛选以腾出展示空间）
+            let filtersExpanded = true;
+            const filterControlsEl = el('div', { className: 'rec-win-filters-inner' },
+                segBar,
+                sortSelect,
+                el('div', { className: 'rec-amount-range' },
+                    minInput,
+                    el('span', { className: 'rec-amount-sep' }, '–'),
+                    maxInput
+                ),
+                chipRow,
+                searchInput
+            );
+            function applyFiltersVisibility() {
+                filterControlsEl.hidden = !filtersExpanded;
+                winFilterBtn.classList.toggle('active', filtersExpanded);
+                winFilterBtn.title = filtersExpanded ? '收起筛选与搜索栏（显示更多记录）' : '展开筛选与搜索栏';
+            }
+            const winFilterBtn = el('button', {
+                className: 'icon-btn dock-filter-btn active',
+                type: 'button',
+                title: '收起筛选与搜索栏（显示更多记录）',
+                onClick: () => {
+                    filtersExpanded = !filtersExpanded;
+                    filtersUserChoice = filtersExpanded;
+                    applyFiltersVisibility();
+                }
+            }, svgIcon('M22 3H2l8 9.46V19l4 2v-8.54L22 3z', 13));
+
+            const winCountPill = el('span', { className: 'status-pill ok live-dot' }, '实时·0');
+            const winPauseBtn = el('button', {
+                className: 'icon-btn',
+                type: 'button',
+                title: '暂停/恢复实时自动滚动',
+                onClick: () => {
+                    winPaused = !winPaused;
+                    winPauseBtn.style.color = winPaused ? 'var(--warn)' : '';
+                    if (!winPaused) {
+                        pendingCount = 0;
+                        newBanner.hidden = true;
+                        renderStream(true);
+                    } else {
+                        updateWinPill();
+                    }
+                }
+            }, svgIcon(['M10 4H6v16h4V4z', 'M18 4h-4v16h4V4z'], 13));
+            const winDockBtn = el('button', {
+                className: 'icon-btn dock-toggle-btn',
+                type: 'button',
+                title: '切换停靠合并/独立窗口'
+            }, svgIcon(['M4 4h16v16H4z', 'M9 4v16'], 14));
+            const winCloseBtn = el('button', {
+                className: 'icon-btn',
+                type: 'button',
+                title: `关闭${winTitle}`,
+                onClick: () => setWinOpen(false)
+            }, svgIcon(['M18 6L6 18', 'M6 6l12 12'], 15));
+
+            const winHead = el('header', { className: 'dm-win-head', title: '拖动标题栏可移动、拖出独立窗口或吸合停靠' },
+                el('div', { className: 'dm-win-title-group' },
+                    el('span', { className: 'dm-win-title' }, winTitle),
+                    winCountPill
+                ),
+                el('div', { className: 'dm-win-controls' }, winFilterBtn, winPauseBtn, winDockBtn, winCloseBtn)
+            );
+
             const clearStatus = el('p', { className: 'card-sub', role: 'status' });
-            const clearLabelText = tabId === 'sc' ? '醒目留言记录' : '礼物与大航海记录';
+            const clearLabelText = isScBoard ? '醒目留言记录' : '礼物与大航海记录';
             const cancelClearBtn = el('button', { className: 'btn btn-sm', type: 'button', hidden: true }, '取消');
 
             function resetClear() {
@@ -8056,7 +8450,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                         if (request !== managementRequest || target !== recordsRoom || target !== getLiveRoomId() || sceneId !== recordsScene) return;
                         if (result.deleted) {
                             resetClear();
-                            pageIndex = 1;
+                            pageOffset = 0;
                             void loadRoomRecords(false);
                             showToast(`已清空房间${target}本场的${result.count}条本地${clearLabelText}`, 'success');
                         } else if (!result.count) {
@@ -8093,13 +8487,41 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 if (!recordManagement.open) resetClear();
             });
 
-            function filterRecords(records, { term, subKind, minAmount, sortMode }) {
+            const openWinBtn = el('button', {
+                className: 'btn btn-primary',
+                type: 'button',
+                onClick: () => setWinOpen(!winOpen)
+            }, `打开${winTitle}(0)`);
+
+            const win = el('section', {
+                id: winId,
+                className: 'dock-subwin',
+                hidden: true,
+                style: 'pointer-events:auto;'
+            },
+                winHead,
+                el('div', { className: 'dm-win-body' },
+                    el('div', { className: 'rec-win-filters' },
+                        filterControlsEl,
+                        summaryStrip
+                    ),
+                    listEl,
+                    newBanner,
+                    el('div', { className: 'dm-win-foot' }, footInfo, newerBtn, olderBtn, winRefreshBtn, winExportBtn)
+                ),
+                ...['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'].map(dir =>
+                    el('div', { className: `rz-handle rz-${dir}`, dataset: { dir }, title: dir === 'se' ? '拖动边缘或边角调整窗口大小' : '' })
+                )
+            );
+
+            function filterRecords(records, { term, subKind, minAmount, maxAmount = null, sortMode }) {
                 const kindSet = new Set(allowedKinds);
                 const list = records.filter(item => {
                     if (!kindSet.has(item.kind)) return false;
                     if (subKind !== 'all' && item.kind !== subKind) return false;
                     const p = recordPriceValue(item);
                     if (minAmount > 0 && p < minAmount) return false;
+                    if (maxAmount !== null && p > maxAmount) return false;
                     if (term) {
                         const hay = `${item.user || ''} ${item.uid || ''} ${item.medalName || ''} ${item.text || ''}`.toLowerCase();
                         if (!hay.includes(term)) return false;
@@ -8120,9 +8542,234 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 return list;
             }
 
-            function applyAndRender() {
+            function updateWinPill() {
+                const count = filteredCache.length;
+                if (winPaused) {
+                    winCountPill.textContent = `已暂停·${count}`;
+                    winCountPill.className = 'status-pill warn';
+                } else {
+                    winCountPill.textContent = `实时·${count}`;
+                    winCountPill.className = 'status-pill ok live-dot';
+                }
+            }
+
+            function updateLauncherBtn(boardTotal) {
+                openWinBtn.textContent = winOpen
+                    ? `关闭${winTitle}(${boardTotal})`
+                    : `打开${winTitle}(${boardTotal})`;
+                openWinBtn.className = winOpen ? 'btn' : 'btn btn-primary';
+            }
+
+            function buildCard(item) {
+                const isSc = item.kind === 'sc';
+                const isGuard = item.kind === 'guard';
+                const priceNum = item.price != null && Number.isFinite(Number(item.price)) ? Number(item.price) : null;
+                const isFree = !isSc && !isGuard && (item.coinType === 'silver' || !priceNum || priceNum <= 0);
+                const timeStr = formatCompactDateTime(item.time);
+
+                let tierCls;
+                let pillText;
+                if (isSc) {
+                    tierCls = getScColorTier(priceNum);
+                    pillText = 'SC';
+                } else if (isGuard) {
+                    const lv = item.guardLevel || 3;
+                    tierCls = getGiftColorTier(priceNum, true, lv, false);
+                    pillText = item.text || (lv === 1 ? '总督' : lv === 2 ? '提督' : '舰长');
+                } else {
+                    tierCls = getGiftColorTier(priceNum, false, 0, isFree);
+                    pillText = isFree
+                        ? '免费礼物'
+                        : item.isBlind
+                        ? '盲盒礼物'
+                        : item.bagValued
+                        ? '背包礼物'
+                        : '付费礼物';
+                }
+
+                const cardCls = `rec-card ${isSc ? 'sc' : isGuard ? 'guard' : 'gift'} ${tierCls}`;
+                const pillCls = `rec-pill ${tierCls}`;
+
+                let priceLabel = null;
+                if (isSc && priceNum != null) {
+                    priceLabel = el('span', { className: 'rec-price' }, formatYuan(priceNum) || '¥0');
+                } else if (!isSc && priceNum > 0) {
+                    const isEstimated = isGuard && item.priceExact === false;
+                    priceLabel = el('span', {
+                        className: 'rec-price',
+                        title: isEstimated ? '来自GUARD_BUY标价；如有包月优惠以实际支付为准' : ''
+                    },
+                        isEstimated ? el('span', { className: 'rec-price-prefix' }, '标价') : null,
+                        formatYuan(priceNum)
+                    );
+                }
+
+                return el('div', { className: cardCls },
+                    el('div', { className: 'rec-top' },
+                        el('div', { className: 'rec-badges' },
+                            el('span', { className: pillCls }, pillText),
+                            item.possibleDuplicate ? el('span', { className: 'rec-pill warning-pill', title: '相近时间出现无法确认是否属于同一事件的记录' }, '疑似重复') : null
+                        ),
+                        el('div', { className: 'rec-right' },
+                            priceLabel,
+                            el('span', { className: 'rec-time', title: new Date(item.time).toLocaleString('zh-CN', { hour12: false }) }, timeStr)
+                        )
+                    ),
+                    el('div', { className: 'rec-user-row' },
+                        ...buildUserBadgeNodes(item),
+                        userTimelineButton(item, 'rec-user', recordsRoom),
+                        item.uid ? el('span', { className: 'rec-uid',
+                            title: item.uidInferred ? '根据同房间本次会话的昵称或配对记录补全' : undefined
+                        }, `UID${item.uid}${item.uidInferred ? '（补全）' : ''}`) : null
+                    ),
+                    isSc
+                        ? el('div', { className: 'rec-sc-bubble' }, item.text || '（无文字）')
+                        : el('div', { className: 'rec-gift-detail' },
+                            document.createTextNode(isGuard ? `开通/续费${item.text || '舰长'}` : item.text),
+                            el('span', { className: 'rec-gift-qty' }, isGuard ? `×${item.quantity || 1}${item.unit || '月'}` : `×${item.quantity}`)
+                        )
+                );
+            }
+
+            function renderStream(force = false) {
+                if (streamCoalesceTimer) {
+                    clearTimeout(streamCoalesceTimer);
+                    streamCoalesceTimer = null;
+                }
+                updateWinPill();
+                if (!winOpen) return;
+
+                const total = filteredCache.length;
+                const isLiveOrder = sortMode === 'time_asc';
+                const nearBottom = isNearBottom();
+                const delta = Math.max(0, total - lastTotalMatched);
+                lastTotalMatched = total;
+
+                const userPaused = winPaused;
+                const scrollPaused = isLiveOrder && (pageOffset > 0 || !nearBottom);
+                if (!force && (userPaused || scrollPaused)) {
+                    if (delta > 0) {
+                        pendingCount += delta;
+                        newBanner.textContent = isLiveOrder
+                            ? (isScBoard ? `↓有${pendingCount}条新SC，点击回到最下方` : `↓有${pendingCount}条新礼物，点击回到最下方`)
+                            : (isScBoard ? `有${pendingCount}条新SC，点击恢复更新` : `有${pendingCount}条新礼物，点击恢复更新`);
+                        newBanner.hidden = false;
+                    }
+                    return;
+                }
+
+                let slice;
+                if (isLiveOrder) {
+                    const end = Math.max(0, total - pageOffset);
+                    const start = Math.max(0, end - REC_STREAM_LIMIT);
+                    slice = filteredCache.slice(start, end);
+                    olderBtn.hidden = start <= 0;
+                    newerBtn.hidden = pageOffset <= 0;
+                    footInfo.textContent = total > REC_STREAM_LIMIT
+                        ? `显示${start + 1}-${end}/${total}条`
+                        : `显示最新${slice.length}/${total}条`;
+                } else {
+                    const start = Math.min(pageOffset, Math.max(0, total - 1));
+                    const end = Math.min(total, start + REC_STREAM_LIMIT);
+                    slice = filteredCache.slice(start, end);
+                    newerBtn.hidden = start <= 0;
+                    olderBtn.hidden = end >= total;
+                    footInfo.textContent = total > REC_STREAM_LIMIT
+                        ? `显示${start + 1}-${end}/${total}条`
+                        : `共${total}条`;
+                }
+
+                const nextFps = slice.map(recordFingerprint);
+                const sig = `${recordsRoom}|${recordsScene}|${sortMode}|${pageOffset}|${total}|${nextFps.join('\n')}`;
+                if (!force && sig === lastRenderedSig) return;
+
+                if (!slice.length) {
+                    lastRenderedSig = sig;
+                    renderedFps = [];
+                    const hasAnyForBoard = recordsAllCache.some(x => allowedKinds.includes(x.kind));
+                    const freeNotice = tabId === 'gifts' && !hasAnyForBoard && Config.get('ignoreFreeGifts')
+                        ? '当前已开启「忽略免费礼物」，如需查看免费/背包礼物请在主面板关闭该选项。'
+                        : emptyAllText;
+                    listEl.replaceChildren(el('div', { className: 'empty-hint' },
+                        hasAnyForBoard ? '当前筛选或搜索条件下暂无匹配记录。' : freeNotice
+                    ));
+                    return;
+                }
+
+                // 实时正序尾部增量追加：当已有卡片内容完全未变、仅末尾新增记录时，只追加新卡片并裁剪顶部溢出，避免整页重建
+                let incrementalDone = false;
+                if (!force && isLiveOrder && pageOffset === 0 && renderedFps.length > 0 && listEl.children.length === renderedFps.length) {
+                    const firstNewFp = nextFps[0];
+                    const shift = renderedFps.indexOf(firstNewFp);
+                    if (shift >= 0) {
+                        const overlap = renderedFps.length - shift;
+                        if (overlap > 0 && overlap <= nextFps.length) {
+                            let prefixMatch = true;
+                            for (let i = 0; i < overlap; i++) {
+                                if (renderedFps[shift + i] !== nextFps[i]) {
+                                    prefixMatch = false;
+                                    break;
+                                }
+                            }
+                            if (prefixMatch) {
+                                for (let i = 0; i < shift; i++) {
+                                    if (listEl.firstElementChild) listEl.firstElementChild.remove();
+                                }
+                                if (overlap < slice.length) {
+                                    const frag = document.createDocumentFragment();
+                                    for (let i = overlap; i < slice.length; i++) frag.appendChild(buildCard(slice[i]));
+                                    listEl.appendChild(frag);
+                                }
+                                incrementalDone = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!incrementalDone) {
+                    listEl.replaceChildren(...slice.map(buildCard));
+                }
+                lastRenderedSig = sig;
+                renderedFps = nextFps;
+
+                if (isLiveOrder && pageOffset === 0) {
+                    listEl.scrollTop = listEl.scrollHeight;
+                    pendingCount = 0;
+                    newBanner.hidden = true;
+                } else if (force) {
+                    listEl.scrollTop = 0;
+                }
+            }
+
+            function scheduleStreamRender(force = false) {
+                if (force || !winOpen) {
+                    renderStream(force);
+                    return;
+                }
+                if (streamCoalesceTimer) return;
+                streamCoalesceTimer = setTimeout(() => {
+                    streamCoalesceTimer = null;
+                    renderStream(false);
+                }, 250);
+            }
+
+            function applyAndRender(force = false) {
+                const kindSet = new Set(allowedKinds);
+                const boardAll = recordsAllCache.filter(x => kindSet.has(x.kind));
+                let boardYuan = 0;
+                let boardGuards = 0;
+                for (const item of boardAll) {
+                    if (item.kind === 'guard') boardGuards++;
+                    boardYuan += recordPriceValue(item);
+                }
+                overviewCountVal.textContent = `${boardAll.length}条`;
+                overviewCountLbl.textContent = isScBoard ? '本场醒目留言' : `本场记录·大航海${boardGuards}`;
+                overviewMoneyVal.textContent = formatYuan(boardYuan) || '¥0';
+                overviewMoneyLbl.textContent = boardAll.some(x => x.possibleDuplicate) ? '本场合计·含疑似重复' : '本场合计金额';
+                updateLauncherBtn(boardAll.length);
+
                 const term = searchInput.value.trim().toLowerCase();
-                const list = filterRecords(recordsAllCache, { term, subKind, minAmount, sortMode });
+                const list = filterRecords(recordsAllCache, { term, subKind, minAmount, maxAmount, sortMode });
                 filteredCache = list;
 
                 let totalYuan = 0;
@@ -8131,104 +8778,43 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     if (item.kind === 'guard') guardCount++;
                     totalYuan += recordPriceValue(item);
                 }
-                const leftSummary = tabId === 'sc'
+                const leftSummary = isScBoard
                     ? `匹配${list.length}条醒目留言`
                     : `匹配${list.length}条·大航海${guardCount}`;
                 summaryStrip.replaceChildren(
                     el('span', {}, leftSummary),
-                    el('span', { className: 'summary-money' }, `合计${formatYuan(totalYuan) || '¥0'}${list.some(item => item.possibleDuplicate) ? ' · 含疑似重复' : ''}`)
+                    el('span', { className: 'summary-money' }, `合计${formatYuan(totalYuan) || '¥0'}${list.some(item => item.possibleDuplicate) ? '·含疑似重复' : ''}`)
                 );
                 exportBtn.disabled = !recordsRoom;
+                winExportBtn.disabled = !recordsRoom;
 
-                const totalPages = Math.max(1, Math.ceil(list.length / RECORDS_PAGE_SIZE));
-                if (pageIndex > totalPages) pageIndex = totalPages;
-                renderPage();
+                scheduleStreamRender(force);
             }
 
-            function renderPage() {
-                const total = filteredCache.length;
-                const totalPages = Math.max(1, Math.ceil(total / RECORDS_PAGE_SIZE));
-                const start = (pageIndex - 1) * RECORDS_PAGE_SIZE;
-                const pageItems = filteredCache.slice(start, start + RECORDS_PAGE_SIZE);
-
-                pagerInfo.textContent = `第${pageIndex}/${totalPages}页`;
-                prevBtn.disabled = pageIndex <= 1;
-                nextBtn.disabled = pageIndex >= totalPages;
-
-                if (!pageItems.length) {
-                    const hasAnyForBoard = recordsAllCache.some(x => allowedKinds.includes(x.kind));
-                    const freeNotice = tabId === 'gifts' && !hasAnyForBoard && Config.get('ignoreFreeGifts')
-                        ? '当前已开启「忽略免费礼物」，如需查看免费/背包礼物请在下方关闭该选项。'
-                        : emptyAllText;
-                    listEl.replaceChildren(el('div', { className: 'empty-hint' },
-                        hasAnyForBoard ? '当前筛选或搜索条件下暂无匹配记录。' : freeNotice
-                    ));
-                    return;
-                }
-
-                const cards = pageItems.map(item => {
-                    const isSc = item.kind === 'sc';
-                    const isGuard = item.kind === 'guard';
-                    const priceNum = item.price != null && Number.isFinite(Number(item.price)) ? Number(item.price) : null;
-                    const isFree = !isSc && !isGuard && (item.coinType === 'silver' || !priceNum || priceNum <= 0);
-                    const timeStr = formatCompactDateTime(item.time);
-
-                    let tierCls;
-                    let pillText;
-                    if (isSc) {
-                        tierCls = getScColorTier(priceNum);
-                        pillText = priceNum != null ? `SC${formatYuan(priceNum)}` : '醒目留言';
-                    } else if (isGuard) {
-                        const lv = item.guardLevel || 3;
-                        tierCls = getGiftColorTier(priceNum, true, lv, false);
-                        pillText = item.text || (lv === 1 ? '总督' : lv === 2 ? '提督' : '舰长');
-                    } else {
-                        tierCls = getGiftColorTier(priceNum, false, 0, isFree);
-                        pillText = isFree
-                            ? '免费礼物'
-                            : item.isBlind
-                            ? '盲盒礼物'
-                            : item.bagValued
-                            ? '背包礼物'
-                            : '付费礼物';
+            function setWinOpen(open) {
+                winOpen = Boolean(open);
+                if (winOpen) {
+                    pendingCount = 0;
+                    newBanner.hidden = true;
+                    pageOffset = 0;
+                    lastRenderedSig = '';
+                    renderedFps = [];
+                    DockManager.show(tabId);
+                    renderRecordsPane();
+                    applyAndRender(true);
+                } else {
+                    if (streamCoalesceTimer) {
+                        clearTimeout(streamCoalesceTimer);
+                        streamCoalesceTimer = null;
                     }
-
-                    const cardCls = `rec-card ${isSc ? 'sc' : isGuard ? 'guard' : 'gift'} ${tierCls}`;
-                    const pillCls = `rec-pill ${tierCls}`;
-
-                    const priceLabel = !isSc && priceNum > 0
-                        ? el('span', {
-                            className: 'rec-price',
-                            title: isGuard && item.priceExact === false ? '来自GUARD_BUY标价；如有包月优惠以实际支付为准' : ''
-                        }, (isGuard && item.priceExact === false ? '标价' : '') + formatYuan(priceNum))
-                        : null;
-
-                    return el('div', { className: cardCls },
-                        el('div', { className: 'rec-top' },
-                            el('div', { className: 'rec-badges' },
-                                el('span', { className: pillCls }, pillText),
-                                item.possibleDuplicate ? el('span', { className: 'rec-pill warning-pill', title: '相近时间出现无法确认是否属于同一事件的记录' }, '疑似重复') : null,
-                                priceLabel
-                            ),
-                            el('span', { className: 'rec-time', title: new Date(item.time).toLocaleString('zh-CN', { hour12: false }) }, timeStr)
-                        ),
-                        el('div', { className: 'rec-user-row' },
-                            ...buildUserBadgeNodes(item),
-                            userTimelineButton(item, 'rec-user', recordsRoom),
-                            item.uid ? el('span', { className: 'rec-uid',
-                                title: item.uidInferred ? '根据同房间本次会话的昵称或配对记录补全' : undefined
-                            }, `UID${item.uid}${item.uidInferred ? '（补全）' : ''}`) : null
-                        ),
-                        isSc
-                            ? el('div', { className: 'rec-sc-bubble' }, item.text || '（无文字）')
-                            : el('div', { className: 'rec-gift-detail' },
-                                document.createTextNode(isGuard ? `开通/续费${item.text || '舰长'}` : item.text),
-                                el('span', { className: 'rec-gift-qty' }, isGuard ? `×${item.quantity || 1}${item.unit || '月'}` : `×${item.quantity}`)
-                            )
-                    );
-                });
-                listEl.replaceChildren(...cards);
-                listEl.scrollTop = 0;
+                    DockManager.hide(tabId);
+                    listEl.replaceChildren();
+                    lastRenderedSig = '';
+                    renderedFps = [];
+                }
+                const kindSet = new Set(allowedKinds);
+                const boardTotal = recordsAllCache.filter(x => kindSet.has(x.kind)).length;
+                updateLauncherBtn(boardTotal);
             }
 
             function updateStatus(st) {
@@ -8267,22 +8853,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                         el('span', { className: 'card-title' }, cardTitle),
                         statusPill
                     ),
-                    segBar,
-                    el('div', { className: 'filter-row' }, sortSelect, minInput),
-                    chipRow,
-                    searchInput,
-                    summaryStrip,
-                    legendStrip,
-                    listEl,
-                    el('div', { className: 'pager-bar' },
-                        refreshBtn,
-                        el('div', { className: 'btn-row', style: 'gap:5px;align-items:center;' },
-                            prevBtn,
-                            pagerInfo,
-                            nextBtn
-                        )
+                    el('div', { className: 'rec-overview-kpis' },
+                        el('div', { className: 'rec-overview-box' }, overviewCountVal, overviewCountLbl),
+                        el('div', { className: 'rec-overview-box' }, overviewMoneyVal, overviewMoneyLbl)
                     ),
-                    el('div', { className: 'btn-row' }, exportBtn),
+                    legendStrip,
+                    openWinBtn,
+                    el('div', { className: 'btn-row' }, refreshBtn, exportBtn),
                     el('span', { className: 'card-sub' }, footerNote)
                 ),
                 el('div', { className: 'card' }, recordManagement),
@@ -8291,13 +8868,47 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
             return {
                 pane,
+                win,
+                winHead,
+                winDockBtn,
+                isOpen: () => winOpen,
+                setOpen: setWinOpen,
+                syncCompactMode: (compact) => {
+                    if (filtersUserChoice !== null) return;
+                    const next = !compact;
+                    if (filtersExpanded !== next) {
+                        filtersExpanded = next;
+                        applyFiltersVisibility();
+                    }
+                },
                 applyAndRender,
                 updateStatus,
-                setLoading: () => { if (!recordsAllCache.length) listEl.replaceChildren(el('div', { className: 'empty-hint' }, '正在读取记录…')); },
-                setError: () => { listEl.replaceChildren(el('div', { className: 'empty-hint' }, '读取本地记录失败')); },
+                setLoading: () => {
+                    if (winOpen && !recordsAllCache.length) {
+                        lastRenderedSig = '';
+                        renderedFps = [];
+                        listEl.replaceChildren(el('div', { className: 'empty-hint' }, '正在读取记录…'));
+                    }
+                },
+                setError: () => {
+                    if (winOpen) {
+                        lastRenderedSig = '';
+                        renderedFps = [];
+                        listEl.replaceChildren(el('div', { className: 'empty-hint' }, '读取本地记录失败'));
+                    }
+                },
                 resetRoom: () => {
-                    pageIndex = 1;
+                    if (streamCoalesceTimer) {
+                        clearTimeout(streamCoalesceTimer);
+                        streamCoalesceTimer = null;
+                    }
+                    pageOffset = 0;
                     filteredCache = [];
+                    pendingCount = 0;
+                    lastTotalMatched = 0;
+                    lastRenderedSig = '';
+                    renderedFps = [];
+                    newBanner.hidden = true;
                     listEl.replaceChildren();
                     resetClear();
                     recordManagement.open = false;
@@ -8307,6 +8918,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
         const giftBoard = createRecordBoard({
             tabId: 'gifts',
+            winId: 'gift-win',
+            winTitle: '实时礼物窗口',
             cardTitle: '礼物与大航海记录',
             allowedKinds: ['gift', 'guard'],
             subTabs: [['all', '全部'], ['guard', '仅大航海'], ['gift', '普通礼物']],
@@ -8335,6 +8948,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
         const scBoard = createRecordBoard({
             tabId: 'sc',
+            winId: 'sc-win',
+            winTitle: '实时SC窗口',
             cardTitle: '醒目留言(SC)记录',
             allowedKinds: ['sc'],
             subTabs: null,
@@ -8357,6 +8972,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
         const paneGifts = giftBoard.pane;
         const paneSc = scBoard.pane;
+        const giftWin = giftBoard.win;
+        const scWin = scBoard.win;
 
         // =====================================================================
         // Tab 4: 活动提醒
@@ -8437,27 +9054,28 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             ...(IS_LIVE_HOST ? [paneLike, paneChat, paneGifts, paneSc, paneEvents, paneEmote] : [paneEmote])
         );
 
-        const archiveScope = el('div', { className: 'archive-scope card-sub', hidden: !IS_LIVE_HOST });
+        const archiveScope = el('div', { className: 'archive-scope', hidden: !IS_LIVE_HOST });
+        const panelHeader = el('header', { className: 'panel-header', title: '拖动标题栏可移动整个增强面板（含已停靠窗口）' },
+            el('div', { className: 'brand' },
+                el('div', { className: 'brand-icon' }, svgIcon([
+                    'M7 4l3 3', 'M17 4l-3 3',
+                    'M4 9a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9z',
+                    'M9 13v2', 'M15 13v2'
+                ], 16)),
+                el('div', { className: 'brand-meta' },
+                    el('h2', { className: 'brand-title' }, 'B站增强面板', roomChip),
+                    brandSub
+                )
+            ),
+            el('div', { className: 'header-actions' }, resetSizeBtn, themeBtn, closeBtn)
+        );
         const panel = el('section', {
             id: 'panel',
             hidden: true,
             style: 'pointer-events:auto;'
         },
             el('div', { className: 'panel-accent-bar' }),
-            el('header', { className: 'panel-header' },
-                el('div', { className: 'brand' },
-                    el('div', { className: 'brand-icon' }, svgIcon([
-                        'M7 4l3 3', 'M17 4l-3 3',
-                        'M4 9a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9z',
-                        'M9 13v2', 'M15 13v2'
-                    ], 16)),
-                    el('div', { className: 'brand-meta' },
-                        el('h2', { className: 'brand-title' }, 'B站增强面板', roomChip),
-                        brandSub
-                    )
-                ),
-                el('div', { className: 'header-actions' }, resetSizeBtn, themeBtn, closeBtn)
-            ),
+            panelHeader,
             tabBar,
             toastEl,
             archiveScope,
@@ -8583,8 +9201,10 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
         let exportRoom = '';
         let exportRequest = 0;
+        let exportSelectionSeq = 0;
         let selectedExports = [];
-        const exportStatus = el('p', { className: 'archive-scope card-sub', role: 'status' });
+        const exportMetaCard = el('div', { className: 'export-meta-card', hidden: true });
+        const exportStatus = el('p', { className: 'card-sub', role: 'status' });
         const exportSelect = el('select', { className: 'input export-scene-select', 'aria-label': '直播场次' });
         const exportTitle = el('h2', { id: 'export-scene-title' }, '选择导出场次');
         const exportAction = el('button', { className: 'btn btn-blue', type: 'button', disabled: true }, '导出CSV');
@@ -8592,9 +9212,14 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             el('div', { className: 'card-head' }, exportTitle, el('button', {
                 className: 'btn btn-sm', type: 'button', onClick: () => exportDialog.close()
             }, '关闭')),
-            exportSelect, exportStatus, exportAction
+            exportSelect, exportMetaCard, exportStatus, exportAction
         );
-        exportDialog.addEventListener('close', () => { if (!exportDialog.open) exportRequest++; });
+        exportDialog.addEventListener('close', () => {
+            if (!exportDialog.open) {
+                exportRequest++;
+                exportSelectionSeq++;
+            }
+        });
 
         function sceneFileLabel(time) {
             const date = new Date(time);
@@ -8603,15 +9228,102 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 + '_' + [pad(date.getHours()), pad(date.getMinutes()), pad(date.getSeconds())].join('-');
         }
 
-        function updateExportSelection() {
-            const scene = selectedExports.find(item => item.id === exportSelect.value);
-            exportAction.disabled = !scene;
+        function formatExportOptionText(scene, currentSceneId) {
+            if (!scene.startedAt) return scene.label;
+            const timePart = new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false });
+            const history = Array.isArray(scene.titleHistory) && scene.titleHistory.length ? scene.titleHistory : null;
+            const latestTitle = history ? history[history.length - 1].title : (scene.title || '');
+            const shortTitle = latestTitle.length > 24 ? latestTitle.slice(0, 24) + '…' : latestTitle;
+            const parts = [timePart];
+            if (scene.anchorName) parts.push(scene.anchorName);
+            if (shortTitle) parts.push(shortTitle);
+            return parts.join('·') + (scene.id === currentSceneId ? '（本场面板）' : '');
+        }
+
+        function renderExportMetaCard(scene, summary, summaryLoading = false) {
+            exportMetaCard.replaceChildren();
+            if (!scene) {
+                exportMetaCard.hidden = true;
+                return;
+            }
+            exportMetaCard.hidden = false;
+
             const current = LiveArchive.state(exportRoom);
-            exportStatus.textContent = scene?.startedAt
+            if (scene.anchorName) {
+                exportMetaCard.appendChild(el('div', { className: 'export-meta-anchor' }, `主播：${scene.anchorName}`));
+            }
+
+            const history = Array.isArray(scene.titleHistory) && scene.titleHistory.length
+                ? scene.titleHistory
+                : (scene.title ? [{ title: scene.title, at: scene.startedAt || 0 }] : []);
+            if (history.length) {
+                const titleBox = el('div', { className: 'export-meta-titles' });
+                if (history.length === 1) {
+                    const item = history[0];
+                    titleBox.appendChild(
+                        el('div', { className: 'export-title-row' },
+                            el('span', { className: 'export-title-time' }, item.at ? formatCompactDateTime(item.at) : '标题'),
+                            el('span', { className: 'export-title-text' }, item.title)
+                        )
+                    );
+                } else {
+                    titleBox.appendChild(el('div', { className: 'card-sub' }, `直播标题记录（中途改题·共${history.length}个）：`));
+                    history.forEach((item, idx) => {
+                        const timeTag = item.at ? formatCompactDateTime(item.at) : `第${idx + 1}个`;
+                        titleBox.appendChild(
+                            el('div', { className: 'export-title-row' },
+                                el('span', { className: 'export-title-time' }, `${idx === 0 ? '初始' : '改题'}${timeTag}`),
+                                el('span', { className: 'export-title-text' }, item.title)
+                            )
+                        );
+                    });
+                }
+                exportMetaCard.appendChild(titleBox);
+            } else if (scene.startedAt) {
+                exportMetaCard.appendChild(el('div', { className: 'card-sub' }, '直播标题：未记录（旧版场次或接口未返回）'));
+            }
+
+            const statsRow = el('div', { className: 'export-meta-stats' });
+            if (summaryLoading) {
+                statsRow.appendChild(el('span', { className: 'export-stat-chip' }, '正在统计本场概览…'));
+            } else if (summary) {
+                statsRow.append(
+                    el('span', { className: 'export-stat-chip' }, `弹幕${summary.chatCount.toLocaleString('zh-CN')}条`),
+                    el('span', { className: 'export-stat-chip' }, `礼物${summary.giftCount}条`),
+                    el('span', { className: 'export-stat-chip' }, `大航海${summary.guardCount}`),
+                    el('span', { className: 'export-stat-chip' }, `SC${summary.scCount}条`),
+                    el('span', { className: 'export-stat-chip money' }, `合计${formatYuan(summary.totalYuan) || '¥0'}${summary.hasDup ? '·含疑似重复' : ''}`)
+                );
+            }
+            if (statsRow.childElementCount) exportMetaCard.appendChild(statsRow);
+
+            const covText = scene.startedAt
                 ? LiveArchive.coverageText(current?.scene?.id === scene.id ? current : {
                     scene, live: scene.endedAt ? false : null
                 })
-                : scene ? '这些记录采集时未能确认直播场次。' : '请选择一场直播。';
+                : '这些记录采集时未能确认直播场次。';
+            exportMetaCard.appendChild(el('div', { className: 'export-meta-coverage' }, covText));
+        }
+
+        function updateExportSelection() {
+            const seq = ++exportSelectionSeq;
+            const scene = selectedExports.find(item => item.id === exportSelect.value);
+            exportAction.disabled = !scene;
+            if (!scene) {
+                renderExportMetaCard(null, null, false);
+                exportStatus.textContent = '请选择一场直播。';
+                return;
+            }
+            exportStatus.textContent = '';
+            renderExportMetaCard(scene, null, true);
+            const targetRoom = exportRoom;
+            void LiveArchive.getSceneSummary(targetRoom, scene.id).then(summary => {
+                if (seq !== exportSelectionSeq || !exportDialog.open || exportRoom !== targetRoom) return;
+                renderExportMetaCard(scene, summary, false);
+            }).catch(() => {
+                if (seq !== exportSelectionSeq || !exportDialog.open) return;
+                renderExportMetaCard(scene, null, false);
+            });
         }
         exportSelect.addEventListener('change', updateExportSelection);
 
@@ -8619,12 +9331,15 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const room = getLiveRoomId();
             if (!room) return;
             const request = ++exportRequest;
+            exportSelectionSeq++;
             exportRoom = room;
             exportTitle.textContent = '选择导出场次·' + (kind === 'chat' ? '弹幕' : kind === 'sc' ? 'SC' : '礼物与大航海');
             selectedExports = [];
             exportAction.disabled = true;
             exportSelect.disabled = true;
             exportSelect.replaceChildren();
+            exportMetaCard.hidden = true;
+            exportMetaCard.replaceChildren();
             exportStatus.textContent = '正在读取场次…';
             if (!exportDialog.open) exportDialog.showModal();
             let filter;
@@ -8664,11 +9379,9 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 }
                 if (request !== exportRequest) return;
                 selectedExports = choices;
+                const currentSceneId = LiveArchive.state(room)?.scene?.id || '';
                 exportSelect.replaceChildren(el('option', { value: '' }, '请选择一场直播'),
-                    ...choices.map(scene => el('option', { value: scene.id },
-                        scene.startedAt ? new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false })
-                            + (scene.id === LiveArchive.state(room)?.scene?.id ? '（本场面板）' : '') : scene.label
-                    )));
+                    ...choices.map(scene => el('option', { value: scene.id }, formatExportOptionText(scene, currentSceneId))));
                 exportSelect.value = '';
                 exportSelect.disabled = !choices.length;
                 exportStatus.textContent = choices.length ? '请选择一场直播。' : '该房间暂无归档场次。';
@@ -8678,30 +9391,120 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             }
         }
 
-        wrap.append(panel, danmakuWin, dictWin, capsule, timelineDialog, exportDialog);
-        let topWinZ = 3;
-        panel.addEventListener('pointerdown', () => { panel.style.zIndex = String(++topWinZ); });
-        danmakuWin.addEventListener('pointerdown', () => { danmakuWin.style.zIndex = String(++topWinZ); });
-        dictWin.addEventListener('pointerdown', () => { dictWin.style.zIndex = String(++topWinZ); });
+        const dockPreviewBadge = el('span', { className: 'dock-preview-badge' }, '松手合并');
+        const dockPreviewEl = el('div', { id: 'dock-preview', hidden: true }, dockPreviewBadge);
+        wrap.append(panel, danmakuWin, giftWin, scWin, dictWin, dockPreviewEl, capsule, timelineDialog, exportDialog);
 
         // =====================================================================
-        // 拖拽、8 方向窗口大小拉伸与位置/尺寸记忆
+        // 主面板拖拽、8方向拉伸、4子窗口组合停靠（横向并排 + 列内上下分栏）与布局记忆
         // =====================================================================
         const POS_KEY = 'toolbox.capsulePos';
         const SIZE_KEY = 'toolbox.panelSize';
+        const LAYOUT_KEY = 'toolbox.windowLayout.v1';
         const MIN_PANEL_W = 340;
         const MIN_PANEL_H = 360;
+        const DETACH_THRESHOLD = 36;
+        const SNAP_EDGE_DIST = 54;
+        const DOCK_OVERLAP = 1; // 消除相邻边框双线
 
+        let topWinZ = 10;
         let pos = { right: 24, bottom: 28 };
         const savedPos = gmGet(POS_KEY, null);
         if (savedPos && Number.isFinite(savedPos.right) && Number.isFinite(savedPos.bottom)) {
             pos = { right: savedPos.right, bottom: savedPos.bottom };
         }
 
-        let panelSize = null; // { width, height } | null (默认尺寸)
+        let panelSize = null; // { width, height } | null
         const savedSize = gmGet(SIZE_KEY, null);
         if (savedSize && Number.isFinite(savedSize.width) && Number.isFinite(savedSize.height)) {
             panelSize = { width: savedSize.width, height: savedSize.height };
+        }
+
+        const SUBWIN_IDS = ['danmaku', 'gifts', 'sc', 'dict'];
+        const DEFAULT_WIN_DIMS = {
+            danmaku: { dockW: 376, floatW: 396, floatH: 540, minW: 300, minH: 240 },
+            gifts:   { dockW: 376, floatW: 396, floatH: 540, minW: 300, minH: 240 },
+            sc:      { dockW: 376, floatW: 396, floatH: 540, minW: 300, minH: 240 },
+            dict:    { dockW: 410, floatW: 480, floatH: 540, minW: 310, minH: 260 }
+        };
+
+        function createDefaultLayout() {
+            const windows = {};
+            for (const id of SUBWIN_IDS) {
+                windows[id] = { mode: 'docked', floatRect: null, dockWidth: DEFAULT_WIN_DIMS[id].dockW, lastSlot: null };
+            }
+            windows.gifts.lastSlot = { side: 'left', col: 0, row: 0 };
+            windows.sc.lastSlot = { side: 'left', col: 0, row: 1 };
+            windows.danmaku.lastSlot = { side: 'right', col: 0, row: 0 };
+            return {
+                panelPos: null,
+                leftCols: [['gifts', 'sc']],
+                rightCols: [['danmaku']],
+                windows
+            };
+        }
+
+        function loadLayout() {
+            const base = createDefaultLayout();
+            const raw = gmGet(LAYOUT_KEY, null);
+            if (!raw || typeof raw !== 'object') return base;
+            if (raw.panelPos && Number.isFinite(raw.panelPos.left) && Number.isFinite(raw.panelPos.top)) {
+                base.panelPos = { left: Math.round(raw.panelPos.left), top: Math.round(raw.panelPos.top) };
+            }
+            const seen = new Set();
+            const cleanCols = (cols) => {
+                if (!Array.isArray(cols)) return [];
+                const out = [];
+                for (const col of cols) {
+                    if (!Array.isArray(col)) continue;
+                    const valid = col.filter(id => SUBWIN_IDS.includes(id) && !seen.has(id));
+                    valid.forEach(id => seen.add(id));
+                    if (valid.length) out.push(valid);
+                }
+                return out;
+            };
+            base.leftCols = cleanCols(raw.leftCols);
+            base.rightCols = cleanCols(raw.rightCols);
+            if (raw.windows && typeof raw.windows === 'object') {
+                for (const id of SUBWIN_IDS) {
+                    const w = raw.windows[id];
+                    if (!w || typeof w !== 'object') continue;
+                    base.windows[id].mode = w.mode === 'floating' ? 'floating' : 'docked';
+                    if (Number.isFinite(w.dockWidth)) {
+                        base.windows[id].dockWidth = Math.max(DEFAULT_WIN_DIMS[id].minW, Math.min(640, Math.round(w.dockWidth)));
+                    }
+                    if (w.floatRect && Number.isFinite(w.floatRect.left) && Number.isFinite(w.floatRect.top)
+                        && Number.isFinite(w.floatRect.width) && Number.isFinite(w.floatRect.height)) {
+                        base.windows[id].floatRect = {
+                            left: Math.round(w.floatRect.left),
+                            top: Math.round(w.floatRect.top),
+                            width: Math.round(w.floatRect.width),
+                            height: Math.round(w.floatRect.height)
+                        };
+                    }
+                    if (w.lastSlot && (w.lastSlot.side === 'left' || w.lastSlot.side === 'right')
+                        && Number.isFinite(w.lastSlot.col) && Number.isFinite(w.lastSlot.row)) {
+                        base.windows[id].lastSlot = {
+                            side: w.lastSlot.side,
+                            col: Math.max(0, Math.round(w.lastSlot.col)),
+                            row: Math.max(0, Math.round(w.lastSlot.row))
+                        };
+                    }
+                }
+            }
+            return base;
+        }
+
+        let winLayout = loadLayout();
+        function saveLayout() {
+            gmSet(LAYOUT_KEY, winLayout);
+            updateResetBtnHighlight();
+        }
+
+        function updateResetBtnHighlight() {
+            const hasCustom = Boolean(panelSize || winLayout.panelPos
+                || SUBWIN_IDS.some(id => winLayout.windows[id].mode === 'floating' || winLayout.windows[id].floatRect));
+            resetSizeBtn.style.color = hasCustom ? 'var(--pink)' : '';
         }
 
         function clampPanelSize(size) {
@@ -8722,33 +9525,14 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 panel.classList.add('resized');
                 panel.style.width = `${clamped.width}px`;
                 panel.style.height = `${clamped.height}px`;
-                resetSizeBtn.style.color = 'var(--pink)';
             } else {
                 panel.classList.remove('resized');
                 panel.style.width = '';
                 panel.style.height = '';
-                resetSizeBtn.style.color = '';
             }
+            updateResetBtnHighlight();
             return clamped;
         }
-
-        function resetPanelSize() {
-            panelSize = null;
-            gmSet(SIZE_KEY, null);
-            applyPanelSize();
-            if (panelOpen) positionPanel();
-            showToast('已重置面板窗口大小', 'info');
-        }
-
-        gmWatch(SIZE_KEY, (_k, _old, next) => {
-            if (next && Number.isFinite(next.width) && Number.isFinite(next.height)) {
-                panelSize = { width: next.width, height: next.height };
-            } else {
-                panelSize = null;
-            }
-            applyPanelSize();
-            if (panelOpen) positionPanel();
-        });
 
         function clampCapsulePos() {
             const vw = window.innerWidth || 1280;
@@ -8765,41 +9549,958 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         function positionPanel() {
             const vw = window.innerWidth || 1280;
             const vh = window.innerHeight || 720;
-            const margin = 12;
+            const margin = 10;
             const clamped = applyPanelSize();
 
-            const pw = clamped ? clamped.width : Math.min(436, vw * 0.95);
-            const ph = clamped ? clamped.height : Math.min(660, vh * 0.86);
+            const pw = clamped ? clamped.width : Math.round(Math.min(436, vw * 0.95));
+            const measuredH = !panel.hidden ? Math.round(panel.getBoundingClientRect().height) : 0;
+            const ph = clamped ? clamped.height : (measuredH > 100 ? measuredH : Math.round(Math.min(660, vh * 0.86)));
 
-            if (capsule.hidden) {
-                const left = Math.max(margin, Math.round(vw - pw - 22));
-                const top = Math.max(margin, Math.min(vh - ph - margin, 72));
-                panel.style.right = 'auto';
-                panel.style.bottom = 'auto';
-                panel.style.left = `${left}px`;
-                panel.style.top = `${top}px`;
-                return;
-            }
-
-            const cap = capsule.getBoundingClientRect();
-            let left = cap.left + cap.width / 2 > vw / 2 ? cap.right - pw : cap.left;
-            left = Math.max(margin, Math.min(vw - pw - margin, left));
-
-            const spaceAbove = cap.top - margin;
-            const spaceBelow = vh - cap.bottom - margin;
+            let left;
             let top;
-            if (spaceAbove >= Math.min(ph, 440) || spaceAbove >= spaceBelow) {
-                top = Math.max(margin, Math.round(cap.top - ph - 10));
+            if (winLayout.panelPos) {
+                left = Math.max(margin, Math.min(vw - pw - margin, winLayout.panelPos.left));
+                top = Math.max(margin, Math.min(vh - Math.min(ph, vh - margin * 2) - margin, winLayout.panelPos.top));
+            } else if (capsule.hidden) {
+                left = Math.max(margin, Math.round(vw - pw - 22));
+                top = Math.max(margin, Math.min(vh - ph - margin, 72));
             } else {
-                top = Math.max(margin, Math.min(vh - ph - margin, Math.round(cap.bottom + 10)));
+                const cap = capsule.getBoundingClientRect();
+                left = cap.left + cap.width / 2 > vw / 2 ? cap.right - pw : cap.left;
+                left = Math.max(margin, Math.min(vw - pw - margin, left));
+                const spaceAbove = cap.top - margin;
+                const spaceBelow = vh - cap.bottom - margin;
+                if (spaceAbove >= Math.min(ph, 440) || spaceAbove >= spaceBelow) {
+                    top = Math.max(margin, Math.round(cap.top - ph - 10));
+                } else {
+                    top = Math.max(margin, Math.min(vh - ph - margin, Math.round(cap.bottom + 10)));
+                }
             }
             panel.style.right = 'auto';
             panel.style.bottom = 'auto';
             panel.style.left = `${Math.round(left)}px`;
             panel.style.top = `${Math.round(top)}px`;
+            DockManager.layoutAll();
         }
 
-        // 8 方向拉伸交互
+        const DockManager = (() => {
+            const registry = new Map();
+            const DOCK_MIN_W = 260;
+            const DOCK_MIN_H = 180;
+            let lastColRects = []; // { side, colIndex, rect, items: [{ id, rowIndex, rect }] }
+            let lastMaxRows = 3;
+            let lastMaxCols = 3;
+
+            function register(id, spec) {
+                registry.set(id, { id, ...DEFAULT_WIN_DIMS[id], ...spec, open: false, tempFloating: false });
+                if (spec.dockBtn) {
+                    spec.dockBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        toggleMode(id);
+                    });
+                }
+                bindWindowInteractions(id);
+                updateDockBtnUI(id);
+            }
+
+            function getWinCfg(id) {
+                return winLayout.windows[id];
+            }
+
+            function isEffectivelyDocked(id) {
+                const item = registry.get(id);
+                return Boolean(item && item.open && getWinCfg(id).mode === 'docked' && !item.tempFloating);
+            }
+
+            function removeFromCols(id) {
+                for (const side of ['leftCols', 'rightCols']) {
+                    const cols = winLayout[side];
+                    for (let c = cols.length - 1; c >= 0; c--) {
+                        const idx = cols[c].indexOf(id);
+                        if (idx !== -1) {
+                            cols[c].splice(idx, 1);
+                            if (!cols[c].length) cols.splice(c, 1);
+                        }
+                    }
+                }
+            }
+
+            function findInCols(id) {
+                for (const side of ['left', 'right']) {
+                    const cols = side === 'left' ? winLayout.leftCols : winLayout.rightCols;
+                    for (let c = 0; c < cols.length; c++) {
+                        const r = cols[c].indexOf(id);
+                        if (r !== -1) return { side, col: c, row: r };
+                    }
+                }
+                return null;
+            }
+
+            function getVisibleCols(side) {
+                const cols = side === 'left' ? winLayout.leftCols : winLayout.rightCols;
+                const visible = [];
+                for (let c = 0; c < cols.length; c++) {
+                    const ids = cols[c].filter(id => {
+                        const item = registry.get(id);
+                        return item && item.open && getWinCfg(id).mode === 'docked';
+                    });
+                    if (ids.length) visible.push({ colIndex: c, ids });
+                }
+                return visible;
+            }
+
+            function raiseDockedGroup() {
+                const z = String(++topWinZ);
+                panel.style.zIndex = z;
+                for (const item of registry.values()) {
+                    if (isEffectivelyDocked(item.id)) {
+                        item.el.style.zIndex = z;
+                    }
+                }
+            }
+
+            function updateDockBtnUI(id) {
+                const item = registry.get(id);
+                if (!item?.dockBtn) return;
+                const docked = isEffectivelyDocked(id);
+                item.dockBtn.classList.toggle('is-docked-btn', docked);
+                item.dockBtn.title = docked
+                    ? '当前已合并停靠（点击拆出为独立窗口，或拖动标题栏拖出）'
+                    : (getWinCfg(id).mode === 'docked' && item.tempFloating
+                        ? '当前视口空间不足，已自动转为独立浮窗（拉宽页面将自动恢复停靠）'
+                        : '当前为独立窗口（点击合并到增强面板，或拖近面板边缘吸合）');
+                item.dockBtn.replaceChildren(
+                    docked
+                        ? svgIcon(['M15 3h6v6', 'M9 21H3v-6', 'M21 3l-7 7', 'M3 21l7-7'], 14)
+                        : svgIcon(['M4 4h16v16H4z', 'M9 4v16'], 14)
+                );
+            }
+
+            function placeIntoDefaultDockSlot(id) {
+                removeFromCols(id);
+                const cfg = getWinCfg(id);
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 720;
+                const margin = 8;
+                const pr = panelOpen ? panel.getBoundingClientRect() : { left: vw - 460, right: vw - 24, top: 60, width: 436, height: Math.min(660, vh * 0.86) };
+                const totalH = Math.round(Math.min(pr.height || 520, vh - Math.max(margin, pr.top || 60) - margin));
+                const maxRows = Math.max(1, Math.floor((totalH + DOCK_OVERLAP) / DOCK_MIN_H));
+
+                // 优先恢复上次记忆的组合停靠槽位（且未超出当前列最大层数）
+                if (cfg.lastSlot) {
+                    const targetCols = cfg.lastSlot.side === 'left' ? winLayout.leftCols : winLayout.rightCols;
+                    if (cfg.lastSlot.col < targetCols.length && targetCols[cfg.lastSlot.col].length < maxRows) {
+                        const col = targetCols[cfg.lastSlot.col];
+                        const row = Math.min(cfg.lastSlot.row, col.length);
+                        col.splice(row, 0, id);
+                        return;
+                    }
+                }
+
+                const colW = cfg.dockWidth || DEFAULT_WIN_DIMS[id].dockW;
+                const usedLeft = getVisibleCols('left').reduce((s, col) => s + colWidthFor(col.ids), 0);
+                const usedRight = getVisibleCols('right').reduce((s, col) => s + colWidthFor(col.ids), 0);
+                const freeLeft = pr.left - usedLeft - margin;
+                const freeRight = vw - pr.right - usedRight - margin;
+
+                const preferLeft = pr.left >= (vw - pr.right);
+                const primarySide = preferLeft ? 'left' : 'right';
+                const secondarySide = preferLeft ? 'right' : 'left';
+                const primaryFree = preferLeft ? freeLeft : freeRight;
+                const secondaryFree = preferLeft ? freeRight : freeLeft;
+
+                if (primaryFree >= colW - 24) {
+                    (primarySide === 'left' ? winLayout.leftCols : winLayout.rightCols).push([id]);
+                } else if (secondaryFree >= colW - 24) {
+                    (secondarySide === 'left' ? winLayout.leftCols : winLayout.rightCols).push([id]);
+                } else {
+                    // 优先并入尚未满层的已有停靠列，避免把过多窗口硬塞到同一列
+                    const primaryCols = primarySide === 'left' ? winLayout.leftCols : winLayout.rightCols;
+                    const secondaryCols = secondarySide === 'left' ? winLayout.leftCols : winLayout.rightCols;
+                    const openCol = primaryCols.find(c => c.length < maxRows) || secondaryCols.find(c => c.length < maxRows);
+                    if (openCol) {
+                        openCol.push(id);
+                    } else {
+                        primaryCols.push([id]);
+                    }
+                }
+            }
+
+            function colWidthFor(ids) {
+                let w = DOCK_MIN_W;
+                for (const id of ids) {
+                    const cfg = getWinCfg(id);
+                    const def = DEFAULT_WIN_DIMS[id];
+                    w = Math.max(w, cfg?.dockWidth || def.dockW);
+                }
+                return w;
+            }
+
+            function positionFloating(id, isTempFallback = false, fallbackIndex = 0) {
+                const item = registry.get(id);
+                if (!item || !item.open) return;
+                item.tempFloating = Boolean(isTempFallback);
+                const cfg = getWinCfg(id);
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 720;
+                const margin = 10;
+                const maxW = Math.max(260, vw - margin * 2);
+                const maxH = Math.max(220, vh - margin * 2);
+
+                let rect = isTempFallback ? null : cfg.floatRect;
+                if (!rect) {
+                    const w = Math.min(item.floatW, maxW);
+                    const h = Math.min(item.floatH, maxH);
+                    const pr = panelOpen ? panel.getBoundingClientRect() : null;
+                    const stagger = fallbackIndex * 26;
+                    let left = Math.round((vw - w) / 2) + stagger;
+                    let top = Math.max(margin, Math.round((vh - h) / 2)) + stagger;
+                    if (!isTempFallback && pr && pr.width > 0) {
+                        top = Math.max(margin, Math.min(vh - h - margin, Math.round(pr.top)));
+                        left = pr.left - w - 16 >= margin
+                            ? Math.round(pr.left - w - 16)
+                            : Math.min(vw - w - margin, Math.round(pr.right + 16));
+                    } else if (isTempFallback) {
+                        left = margin + 12 + stagger;
+                        top = margin + 12 + stagger;
+                    }
+                    left = Math.max(margin, Math.min(vw - w - margin, left));
+                    top = Math.max(margin, Math.min(vh - h - margin, top));
+                    rect = { left: Math.round(left), top: Math.round(top), width: Math.round(w), height: Math.round(h) };
+                    if (!isTempFallback) cfg.floatRect = rect;
+                } else {
+                    const w = Math.max(Math.min(item.minW, maxW), Math.min(maxW, rect.width));
+                    const h = Math.max(Math.min(item.minH, maxH), Math.min(maxH, rect.height));
+                    const left = Math.max(margin, Math.min(vw - w - margin, rect.left));
+                    const top = Math.max(margin, Math.min(vh - h - margin, rect.top));
+                    rect = { left: Math.round(left), top: Math.round(top), width: Math.round(w), height: Math.round(h) };
+                    cfg.floatRect = rect;
+                }
+
+                item.el.classList.remove('is-docked', 'dock-tl', 'dock-bl', 'dock-tr', 'dock-br', 'dock-outer-left', 'dock-outer-right');
+                item.el.style.left = `${rect.left}px`;
+                item.el.style.top = `${rect.top}px`;
+                item.el.style.width = `${rect.width}px`;
+                item.el.style.height = `${rect.height}px`;
+                item.el.hidden = false;
+                if (isTempFallback) item.el.style.zIndex = String(++topWinZ);
+                item.onCompactChange?.(rect.height < 420);
+                updateDockBtnUI(id);
+            }
+
+            function getPanelBox() {
+                const w = Math.round(panel.offsetWidth || panel.getBoundingClientRect().width || 0);
+                const h = Math.round(panel.offsetHeight || panel.getBoundingClientRect().height || 0);
+                const parsedLeft = parseFloat(panel.style.left);
+                const parsedTop = parseFloat(panel.style.top);
+                const rect = panel.getBoundingClientRect();
+                const left = Number.isFinite(parsedLeft) ? Math.round(parsedLeft) : Math.round(rect.left);
+                const top = Number.isFinite(parsedTop) ? Math.round(parsedTop) : Math.round(rect.top);
+                return { left, top, right: left + w, bottom: top + h, width: w, height: h };
+            }
+
+            function layoutDocked() {
+                lastColRects = [];
+                if (!panelOpen) {
+                    panel.classList.remove('dock-has-left', 'dock-has-right');
+                    for (const item of registry.values()) {
+                        item.tempFloating = false;
+                        if (getWinCfg(item.id).mode === 'docked') {
+                            item.el.hidden = true;
+                        }
+                    }
+                    return;
+                }
+
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 720;
+                const margin = 8;
+                const leftVis = getVisibleCols('left');
+                const rightVis = getVisibleCols('right');
+
+                if (!leftVis.length && !rightVis.length) {
+                    panel.classList.remove('dock-has-left', 'dock-has-right');
+                    return;
+                }
+
+                let pr = getPanelBox();
+                if (!pr.width || !pr.height) return;
+
+                const topBase = Math.round(pr.top);
+                const totalH = Math.round(Math.min(pr.height, vh - topBase - margin));
+                const maxRows = Math.max(1, Math.floor((totalH + DOCK_OVERLAP) / DOCK_MIN_H));
+                const availW = Math.max(0, vw - pr.width - margin * 2);
+                const maxCols = Math.floor((availW + DOCK_OVERLAP) / DOCK_MIN_W);
+                lastMaxRows = maxRows;
+                lastMaxCols = maxCols;
+
+                // 依据视口实际可容纳的列数与单列层数进行规整排布，放不下的自动退化为独立浮窗，杜绝裁切与重叠
+                const fittedLeft = [];
+                const fittedRight = [];
+                const spillIds = [];
+                const overflowIds = [];
+                let usedCols = 0;
+
+                const collectSide = (visCols, targetArr) => {
+                    for (const col of visCols) {
+                        if (usedCols < maxCols) {
+                            const kept = col.ids.slice(0, maxRows);
+                            const extra = col.ids.slice(maxRows);
+                            targetArr.push({ colIndex: col.colIndex, ids: kept });
+                            usedCols++;
+                            if (extra.length) spillIds.push(...extra);
+                        } else {
+                            overflowIds.push(...col.ids);
+                        }
+                    }
+                };
+                collectSide(leftVis, fittedLeft);
+                collectSide(rightVis, fittedRight);
+
+                // 把因单列超层溢出的窗口尽量重排到其它有空位的列，实在装不下再转为独立浮窗
+                for (const id of spillIds) {
+                    const slotCol = fittedLeft.find(c => c.ids.length < maxRows) || fittedRight.find(c => c.ids.length < maxRows);
+                    if (slotCol) {
+                        slotCol.ids.push(id);
+                    } else if (usedCols < maxCols) {
+                        const preferLeft = pr.left >= (vw - pr.right);
+                        if (preferLeft) fittedLeft.push({ colIndex: winLayout.leftCols.length, ids: [id] });
+                        else fittedRight.push({ colIndex: winLayout.rightCols.length, ids: [id] });
+                        usedCols++;
+                    } else {
+                        overflowIds.push(id);
+                    }
+                }
+
+                panel.classList.toggle('dock-has-left', fittedLeft.length > 0);
+                panel.classList.toggle('dock-has-right', fittedRight.length > 0);
+
+                if (fittedLeft.length || fittedRight.length) {
+                    const leftWidths = fittedLeft.map(c => colWidthFor(c.ids));
+                    const rightWidths = fittedRight.map(c => colWidthFor(c.ids));
+                    const totalLeftRaw = leftWidths.reduce((a, b) => a + b - DOCK_OVERLAP, 0);
+                    const totalRightRaw = rightWidths.reduce((a, b) => a + b - DOCK_OVERLAP, 0);
+                    const sumCols = totalLeftRaw + totalRightRaw;
+
+                    if (sumCols > availW && sumCols > 0) {
+                        const ratio = availW / sumCols;
+                        for (let i = 0; i < leftWidths.length; i++) leftWidths[i] = Math.max(DOCK_MIN_W, Math.floor(leftWidths[i] * ratio));
+                        for (let i = 0; i < rightWidths.length; i++) rightWidths[i] = Math.max(DOCK_MIN_W, Math.floor(rightWidths[i] * ratio));
+                    }
+
+                    const totalLeft = leftWidths.reduce((a, b) => a + b - DOCK_OVERLAP, 0);
+                    const totalRight = rightWidths.reduce((a, b) => a + b - DOCK_OVERLAP, 0);
+
+                    // 保证主面板与两侧停靠列整体严丝合缝地留在视口内
+                    const minPanelLeft = margin + totalLeft;
+                    const maxPanelLeft = Math.max(minPanelLeft, vw - margin - totalRight - pr.width);
+                    let panelLeft = Math.round(pr.left);
+                    if (panelLeft < minPanelLeft || panelLeft > maxPanelLeft) {
+                        panelLeft = Math.round(Math.max(minPanelLeft, Math.min(maxPanelLeft, panelLeft)));
+                        panel.style.left = `${panelLeft}px`;
+                        pr = getPanelBox();
+                    }
+
+                    const z = panel.style.zIndex || String(topWinZ);
+                    const placeColumn = (side, visIndex, colObj, colW, colLeft, isOuter) => {
+                        const ids = colObj.ids;
+                        const n = ids.length;
+                        const itemsMeta = [];
+                        let curTop = topBase;
+                        for (let r = 0; r < n; r++) {
+                            const id = ids[r];
+                            const item = registry.get(id);
+                            item.tempFloating = false;
+                            const h = r === n - 1
+                                ? Math.max(DOCK_MIN_H, topBase + totalH - curTop)
+                                : Math.max(DOCK_MIN_H, Math.round(totalH / n) + DOCK_OVERLAP);
+                            const elNode = item.el;
+                            elNode.hidden = false;
+                            elNode.classList.add('is-docked');
+                            elNode.classList.toggle('dock-outer-left', side === 'left' && isOuter);
+                            elNode.classList.toggle('dock-outer-right', side === 'right' && isOuter);
+                            elNode.classList.toggle('dock-tl', side === 'left' && isOuter && r === 0);
+                            elNode.classList.toggle('dock-bl', side === 'left' && isOuter && r === n - 1);
+                            elNode.classList.toggle('dock-tr', side === 'right' && isOuter && r === 0);
+                            elNode.classList.toggle('dock-br', side === 'right' && isOuter && r === n - 1);
+                            elNode.style.left = `${Math.round(colLeft)}px`;
+                            elNode.style.top = `${Math.round(curTop)}px`;
+                            elNode.style.width = `${Math.round(colW)}px`;
+                            elNode.style.height = `${Math.round(h)}px`;
+                            elNode.style.zIndex = z;
+                            item.onCompactChange?.(n > 1 || h < 420);
+                            updateDockBtnUI(id);
+                            itemsMeta.push({
+                                id,
+                                rowIndex: r,
+                                rect: { left: colLeft, top: curTop, right: colLeft + colW, bottom: curTop + h, width: colW, height: h }
+                            });
+                            curTop += h - DOCK_OVERLAP;
+                        }
+                        lastColRects.push({
+                            side,
+                            colIndex: colObj.colIndex,
+                            visIndex,
+                            rect: { left: colLeft, top: topBase, right: colLeft + colW, bottom: topBase + totalH, width: colW, height: totalH },
+                            items: itemsMeta
+                        });
+                    };
+
+                    let cursorLeft = Math.round(pr.left);
+                    for (let i = 0; i < fittedLeft.length; i++) {
+                        const w = leftWidths[i];
+                        cursorLeft = cursorLeft - w + DOCK_OVERLAP;
+                        placeColumn('left', i, fittedLeft[i], w, cursorLeft, i === fittedLeft.length - 1);
+                    }
+
+                    let cursorRight = Math.round(pr.right);
+                    for (let i = 0; i < fittedRight.length; i++) {
+                        const w = rightWidths[i];
+                        const colLeft = cursorRight - DOCK_OVERLAP;
+                        placeColumn('right', i, fittedRight[i], w, colLeft, i === fittedRight.length - 1);
+                        cursorRight = colLeft + w;
+                    }
+                }
+
+                // 将视口放不下的溢出窗口自动以独立浮窗安全摆放在视口内
+                overflowIds.forEach((id, idx) => positionFloating(id, true, idx));
+            }
+
+            function layoutAll() {
+                layoutDocked();
+                for (const item of registry.values()) {
+                    if (item.open && getWinCfg(item.id).mode === 'floating') {
+                        positionFloating(item.id);
+                    }
+                }
+            }
+
+            function show(id) {
+                const item = registry.get(id);
+                if (!item) return;
+                item.open = true;
+                const cfg = getWinCfg(id);
+                if (cfg.mode === 'docked' && panelOpen) {
+                    if (!findInCols(id)) placeIntoDefaultDockSlot(id);
+                    const slot = findInCols(id);
+                    if (slot) cfg.lastSlot = slot;
+                    layoutDocked();
+                    raiseDockedGroup();
+                    saveLayout();
+                } else {
+                    if (cfg.mode === 'docked' && !panelOpen) {
+                        // 主面板未打开时临时按独立位置展示
+                        cfg.mode = 'floating';
+                    }
+                    positionFloating(id);
+                    item.el.style.zIndex = String(++topWinZ);
+                    saveLayout();
+                }
+            }
+
+            function hide(id) {
+                const item = registry.get(id);
+                if (!item) return;
+                const slot = findInCols(id);
+                if (slot) getWinCfg(id).lastSlot = slot;
+                item.open = false;
+                item.el.hidden = true;
+                layoutDocked();
+            }
+
+            function toggleMode(id) {
+                const item = registry.get(id);
+                if (!item) return;
+                const cfg = getWinCfg(id);
+                if (isEffectivelyDocked(id)) {
+                    const slot = findInCols(id);
+                    if (slot) cfg.lastSlot = slot;
+                    const curRect = item.el.getBoundingClientRect();
+                    removeFromCols(id);
+                    cfg.mode = 'floating';
+                    item.tempFloating = false;
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 720;
+                    const w = Math.max(Math.min(item.minW, vw - 24), Math.round(curRect.width || item.floatW));
+                    const h = Math.max(Math.min(item.minH, vh - 24), Math.round(curRect.height || item.floatH));
+                    const offset = (curRect.left > vw / 2 ? -24 : 24);
+                    cfg.floatRect = {
+                        left: Math.round(Math.max(12, Math.min(vw - w - 12, (curRect.left || 80) + offset))),
+                        top: Math.round(Math.max(12, Math.min(vh - h - 12, (curRect.top || 80) + 18))),
+                        width: w,
+                        height: h
+                    };
+                    layoutDocked();
+                    positionFloating(id);
+                    item.el.style.zIndex = String(++topWinZ);
+                    saveLayout();
+                    showToast('已拆出为独立窗口，拖近主面板边缘可自动吸合', 'info');
+                } else {
+                    if (!panelOpen) setPanelOpen(true);
+                    cfg.mode = 'docked';
+                    item.tempFloating = false;
+                    placeIntoDefaultDockSlot(id);
+                    const slot = findInCols(id);
+                    if (slot) cfg.lastSlot = slot;
+                    layoutDocked();
+                    raiseDockedGroup();
+                    saveLayout();
+                    if (item.tempFloating) {
+                        showToast('当前视口空间不足，窗口暂时保持独立浮窗（拉宽页面后将自动吸合）', 'warn');
+                    } else {
+                        showToast('已合并停靠到增强面板', 'info');
+                    }
+                }
+            }
+
+            function computeDropTarget(x, y, draggedId) {
+                if (!panelOpen) return null;
+                const pr = panel.getBoundingClientRect();
+                if (!pr.width || !pr.height) return null;
+                const vw = window.innerWidth || 1280;
+                const vh = window.innerHeight || 720;
+                const margin = 8;
+                const totalH = Math.round(Math.min(pr.height, vh - Math.round(pr.top) - margin));
+                const maxRows = Math.max(1, Math.floor((totalH + DOCK_OVERLAP) / DOCK_MIN_H));
+                const availW = Math.max(0, vw - pr.width - margin * 2);
+                const maxCols = Math.floor((availW + DOCK_OVERLAP) / DOCK_MIN_W);
+                const cfg = getWinCfg(draggedId);
+                const previewW = Math.min(cfg?.dockWidth || DEFAULT_WIN_DIMS[draggedId].dockW, Math.max(DOCK_MIN_W, Math.round(vw * 0.34)));
+
+                // 1) 优先检测悬停在已有停靠列内部 -> 列内上下分栏（严格遵守当前高度允许的最大层数）
+                for (const col of lastColRects) {
+                    const r = col.rect;
+                    if (x >= r.left + 26 && x <= r.right - 26 && y >= r.top && y <= r.bottom) {
+                        if (col.items.length >= maxRows) continue;
+                        for (const entry of col.items) {
+                            const ir = entry.rect;
+                            if (y >= ir.top && y <= ir.bottom) {
+                                const topHalf = (y - ir.top) < ir.height / 2;
+                                const insertRow = topHalf ? entry.rowIndex : entry.rowIndex + 1;
+                                const ph = Math.round(ir.height / 2);
+                                return {
+                                    type: 'stack',
+                                    side: col.side,
+                                    colIndex: col.colIndex,
+                                    rowIndex: insertRow,
+                                    label: topHalf ? '松手合并到上方分栏' : '松手合并到下方分栏',
+                                    previewRect: {
+                                        left: Math.round(r.left),
+                                        top: Math.round(topHalf ? ir.top : ir.top + ph),
+                                        width: Math.round(r.width),
+                                        height: Math.max(100, Math.round(ir.height - ph))
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+
+                // 2) 检测吸附到主面板或停靠群的左右边缘 -> 横向并排新列（视口宽度放不下时不提示）
+                if (lastColRects.length >= maxCols) return null;
+                if (y < pr.top - 48 || y > pr.bottom + 48) return null;
+                const leftCols = lastColRects.filter(c => c.side === 'left');
+                const rightCols = lastColRects.filter(c => c.side === 'right');
+                const outerLeft = leftCols.length ? leftCols[leftCols.length - 1].rect.left : pr.left;
+                const outerRight = rightCols.length ? rightCols[rightCols.length - 1].rect.right : pr.right;
+
+                const candidates = [
+                    {
+                        dist: Math.abs(x - outerLeft),
+                        inZone: x >= outerLeft - 32 && x <= outerLeft + 26,
+                        target: {
+                            type: 'new-col',
+                            side: 'left',
+                            colIndex: winLayout.leftCols.length,
+                            label: '松手合并到左侧并排',
+                            previewRect: {
+                                left: Math.max(6, Math.round(outerLeft - previewW)),
+                                top: Math.round(pr.top),
+                                width: previewW,
+                                height: Math.round(pr.height)
+                            }
+                        }
+                    },
+                    {
+                        dist: Math.abs(x - outerRight),
+                        inZone: x >= outerRight - 26 && x <= outerRight + 32,
+                        target: {
+                            type: 'new-col',
+                            side: 'right',
+                            colIndex: winLayout.rightCols.length,
+                            label: '松手合并到右侧并排',
+                            previewRect: {
+                                left: Math.min(vw - previewW - 6, Math.round(outerRight)),
+                                top: Math.round(pr.top),
+                                width: previewW,
+                                height: Math.round(pr.height)
+                            }
+                        }
+                    }
+                ];
+
+                if (leftCols.length) {
+                    candidates.push({
+                        dist: Math.abs(x - pr.left),
+                        inZone: Math.abs(x - pr.left) <= 24,
+                        target: {
+                            type: 'new-col',
+                            side: 'left',
+                            colIndex: 0,
+                            label: '松手紧贴主面板左侧',
+                            previewRect: {
+                                left: Math.max(6, Math.round(pr.left - previewW)),
+                                top: Math.round(pr.top),
+                                width: previewW,
+                                height: Math.round(pr.height)
+                            }
+                        }
+                    });
+                }
+                if (rightCols.length) {
+                    candidates.push({
+                        dist: Math.abs(x - pr.right),
+                        inZone: Math.abs(x - pr.right) <= 24,
+                        target: {
+                            type: 'new-col',
+                            side: 'right',
+                            colIndex: 0,
+                            label: '松手紧贴主面板右侧',
+                            previewRect: {
+                                left: Math.min(vw - previewW - 6, Math.round(pr.right)),
+                                top: Math.round(pr.top),
+                                width: previewW,
+                                height: Math.round(pr.height)
+                            }
+                        }
+                    });
+                }
+
+                const matched = candidates.filter(c => c.inZone && c.dist <= SNAP_EDGE_DIST).sort((a, b) => a.dist - b.dist);
+                return matched[0] ? matched[0].target : null;
+            }
+
+            function renderPreview(target) {
+                if (!target) {
+                    dockPreviewEl.hidden = true;
+                    return;
+                }
+                const r = target.previewRect;
+                dockPreviewEl.style.left = `${r.left}px`;
+                dockPreviewEl.style.top = `${r.top}px`;
+                dockPreviewEl.style.width = `${r.width}px`;
+                dockPreviewEl.style.height = `${r.height}px`;
+                dockPreviewBadge.textContent = target.label;
+                dockPreviewEl.hidden = false;
+            }
+
+            function applyDropTarget(id, target) {
+                removeFromCols(id);
+                const cfg = getWinCfg(id);
+                cfg.mode = 'docked';
+                const cols = target.side === 'left' ? winLayout.leftCols : winLayout.rightCols;
+                if (target.type === 'stack' && cols[target.colIndex]) {
+                    const col = cols[target.colIndex];
+                    const idx = Math.max(0, Math.min(col.length, target.rowIndex));
+                    col.splice(idx, 0, id);
+                } else {
+                    const idx = Math.max(0, Math.min(cols.length, target.colIndex));
+                    cols.splice(idx, 0, [id]);
+                }
+                const slot = findInCols(id);
+                if (slot) cfg.lastSlot = slot;
+                layoutDocked();
+                raiseDockedGroup();
+                saveLayout();
+            }
+
+            function bindWindowInteractions(id) {
+                const item = registry.get(id);
+                const elNode = item.el;
+                const head = item.head;
+
+                elNode.addEventListener('pointerdown', () => {
+                    if (isEffectivelyDocked(id)) raiseDockedGroup();
+                    else elNode.style.zIndex = String(++topWinZ);
+                });
+
+                // 标题栏拖动：已停靠拖出 > 36px 自动分离为独立窗口；独立窗口拖近面板磁吸合并（支持横向+上下组合）
+                let drag = null;
+                head.addEventListener('pointerdown', (e) => {
+                    if (e.button !== 0 || e.target?.closest?.('button')) return;
+                    e.preventDefault();
+                    const r = elNode.getBoundingClientRect();
+                    drag = {
+                        pointerId: e.pointerId,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        startLeft: r.left,
+                        startTop: r.top,
+                        width: r.width,
+                        height: r.height,
+                        detached: !isEffectivelyDocked(id),
+                        dropTarget: null
+                    };
+                    if (drag.detached) elNode.classList.add('dragging');
+                    try { head.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                });
+                head.addEventListener('pointermove', (e) => {
+                    if (!drag || e.pointerId !== drag.pointerId) return;
+                    const dx = e.clientX - drag.startX;
+                    const dy = e.clientY - drag.startY;
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 720;
+                    const margin = 8;
+
+                    if (!drag.detached) {
+                        if (Math.hypot(dx, dy) < DETACH_THRESHOLD) return;
+                        // 脱离停靠转为独立悬浮窗，标题栏平滑跟手
+                        const cfg = getWinCfg(id);
+                        const slot = findInCols(id);
+                        if (slot) cfg.lastSlot = slot;
+                        removeFromCols(id);
+                        cfg.mode = 'floating';
+                        const w = Math.max(item.minW, Math.min(vw - 24, cfg.floatRect?.width || Math.round(drag.width) || item.floatW));
+                        const h = Math.max(item.minH, Math.min(vh - 24, cfg.floatRect?.height || Math.round(drag.height) || item.floatH));
+                        drag.width = w;
+                        drag.height = h;
+                        drag.startX = e.clientX;
+                        drag.startY = e.clientY;
+                        drag.startLeft = Math.round(Math.max(margin, Math.min(vw - w - margin, e.clientX - w / 2)));
+                        drag.startTop = Math.round(Math.max(margin, Math.min(vh - h - margin, e.clientY - 20)));
+                        drag.detached = true;
+                        elNode.classList.remove('is-docked', 'dock-tl', 'dock-bl', 'dock-tr', 'dock-br', 'dock-outer-left', 'dock-outer-right');
+                        elNode.classList.add('dragging');
+                        elNode.style.width = `${w}px`;
+                        elNode.style.height = `${h}px`;
+                        elNode.style.left = `${drag.startLeft}px`;
+                        elNode.style.top = `${drag.startTop}px`;
+                        elNode.style.zIndex = String(++topWinZ);
+                        updateDockBtnUI(id);
+                        layoutDocked();
+                    }
+
+                    const curDx = e.clientX - drag.startX;
+                    const curDy = e.clientY - drag.startY;
+                    const left = Math.round(Math.max(margin, Math.min(vw - drag.width - margin, drag.startLeft + curDx)));
+                    const top = Math.round(Math.max(margin, Math.min(vh - drag.height - margin, drag.startTop + curDy)));
+                    elNode.style.left = `${left}px`;
+                    elNode.style.top = `${top}px`;
+                    getWinCfg(id).floatRect = { left, top, width: Math.round(drag.width), height: Math.round(drag.height) };
+
+                    drag.dropTarget = computeDropTarget(e.clientX, e.clientY, id);
+                    renderPreview(drag.dropTarget);
+                });
+                const finishDrag = (e) => {
+                    if (!drag || e.pointerId !== drag.pointerId) return;
+                    const ended = drag;
+                    drag = null;
+                    elNode.classList.remove('dragging');
+                    renderPreview(null);
+                    try { head.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                    if (!ended.detached) return;
+                    if (ended.dropTarget) {
+                        applyDropTarget(id, ended.dropTarget);
+                    } else {
+                        if (item.tempFloating) {
+                            item.tempFloating = false;
+                            removeFromCols(id);
+                            getWinCfg(id).mode = 'floating';
+                            updateDockBtnUI(id);
+                        }
+                        saveLayout();
+                    }
+                };
+                head.addEventListener('pointerup', finishDrag);
+                head.addEventListener('pointercancel', finishDrag);
+
+                // 缩放：独立窗口支持8方向缩放；停靠外侧窗口支持外边缘调列宽
+                let rz = null;
+                elNode.addEventListener('pointerdown', (e) => {
+                    const handle = e.target?.closest?.('.rz-handle');
+                    if (!handle || e.button !== 0) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const r = elNode.getBoundingClientRect();
+                    rz = {
+                        pointerId: e.pointerId,
+                        dir: handle.dataset.dir,
+                        docked: isEffectivelyDocked(id),
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        startLeft: r.left,
+                        startTop: r.top,
+                        startRight: r.right,
+                        startBottom: r.bottom,
+                        startWidth: r.width,
+                        startHeight: r.height
+                    };
+                    elNode.classList.add('resizing');
+                    try { handle.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+                });
+                elNode.addEventListener('pointermove', (e) => {
+                    if (!rz || e.pointerId !== rz.pointerId) return;
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 720;
+                    const margin = 10;
+                    const dx = e.clientX - rz.startX;
+                    const dy = e.clientY - rz.startY;
+                    const d = rz.dir;
+
+                    if (rz.docked) {
+                        let newW = rz.startWidth;
+                        if (d === 'w') newW = Math.max(item.minW, Math.min(620, rz.startWidth - dx));
+                        else if (d === 'e') newW = Math.max(item.minW, Math.min(620, rz.startWidth + dx));
+                        const slot = findInCols(id);
+                        if (slot) {
+                            const col = (slot.side === 'left' ? winLayout.leftCols : winLayout.rightCols)[slot.col];
+                            for (const cid of col) getWinCfg(cid).dockWidth = Math.round(newW);
+                        }
+                        layoutDocked();
+                        return;
+                    }
+
+                    let left = rz.startLeft;
+                    let top = rz.startTop;
+                    let width = rz.startWidth;
+                    let height = rz.startHeight;
+                    if (d.includes('e')) width = Math.max(item.minW, Math.min(vw - left - margin, rz.startWidth + dx));
+                    if (d.includes('w')) {
+                        width = Math.max(item.minW, Math.min(rz.startRight - margin, rz.startWidth - dx));
+                        left = rz.startRight - width;
+                    }
+                    if (d.includes('s')) height = Math.max(item.minH, Math.min(vh - top - margin, rz.startHeight + dy));
+                    if (d.includes('n')) {
+                        height = Math.max(item.minH, Math.min(rz.startBottom - margin, rz.startHeight - dy));
+                        top = rz.startBottom - height;
+                    }
+                    const rect = { left: Math.round(left), top: Math.round(top), width: Math.round(width), height: Math.round(height) };
+                    getWinCfg(id).floatRect = rect;
+                    elNode.style.left = `${rect.left}px`;
+                    elNode.style.top = `${rect.top}px`;
+                    elNode.style.width = `${rect.width}px`;
+                    elNode.style.height = `${rect.height}px`;
+                });
+                const finishRz = (e) => {
+                    if (!rz || e.pointerId !== rz.pointerId) return;
+                    rz = null;
+                    elNode.classList.remove('resizing');
+                    saveLayout();
+                };
+                elNode.addEventListener('pointerup', finishRz);
+                elNode.addEventListener('pointercancel', finishRz);
+            }
+
+            function resetAll() {
+                winLayout = createDefaultLayout();
+                panelSize = null;
+                gmSet(SIZE_KEY, null);
+                applyPanelSize();
+                if (IS_LIVE_HOST && dictWinOpen) setDictWinOpen(false);
+                if (panelOpen) {
+                    positionPanel();
+                    if (IS_LIVE_HOST) {
+                        giftBoard.setOpen(true);
+                        scBoard.setOpen(true);
+                        setDmWinOpen(true);
+                    }
+                    positionPanel();
+                } else {
+                    layoutAll();
+                }
+                raiseDockedGroup();
+                saveLayout();
+                showToast('已重置为默认布局（左：礼物/SC · 中：控制面板 · 右：弹幕流）', 'info');
+            }
+
+            function onPanelVisibilityChanged(open) {
+                if (open) {
+                    layoutAll();
+                    raiseDockedGroup();
+                } else {
+                    layoutDocked();
+                }
+            }
+
+            return {
+                register,
+                show,
+                hide,
+                toggleMode,
+                layoutDocked,
+                layoutAll,
+                raiseDockedGroup,
+                resetAll,
+                onPanelVisibilityChanged,
+                getState: () => winLayout
+            };
+        })();
+
+        DockManager.register('danmaku', { el: danmakuWin, head: dmWinHead, dockBtn: dmWinDockBtn });
+        DockManager.register('gifts', { el: giftWin, head: giftBoard.winHead, dockBtn: giftBoard.winDockBtn, onCompactChange: giftBoard.syncCompactMode });
+        DockManager.register('sc', { el: scWin, head: scBoard.winHead, dockBtn: scBoard.winDockBtn, onCompactChange: scBoard.syncCompactMode });
+        DockManager.register('dict', { el: dictWin, head: dictWinHead, dockBtn: dictWinDockBtn });
+
+        function resetPanelSize() {
+            DockManager.resetAll();
+        }
+
+        gmWatch(SIZE_KEY, (_k, _old, next) => {
+            if (next && Number.isFinite(next.width) && Number.isFinite(next.height)) {
+                panelSize = { width: next.width, height: next.height };
+            } else {
+                panelSize = null;
+            }
+            applyPanelSize();
+            if (panelOpen) positionPanel();
+        });
+
+        panel.addEventListener('pointerdown', () => { DockManager.raiseDockedGroup(); });
+
+        // 主面板标题栏拖动（整体移动主面板 + 全部已停靠子窗口）
+        let panelDragState = null;
+        panelHeader.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 || e.target?.closest?.('button')) return;
+            e.preventDefault();
+            const r = panel.getBoundingClientRect();
+            panelDragState = {
+                pointerId: e.pointerId,
+                startX: e.clientX,
+                startY: e.clientY,
+                startLeft: r.left,
+                startTop: r.top,
+                width: r.width,
+                height: r.height
+            };
+            panel.classList.add('dragging');
+            DockManager.raiseDockedGroup();
+            try { panelHeader.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+        });
+        panelHeader.addEventListener('pointermove', (e) => {
+            if (!panelDragState || e.pointerId !== panelDragState.pointerId) return;
+            const vw = window.innerWidth || 1280;
+            const vh = window.innerHeight || 720;
+            const margin = 8;
+            const left = Math.round(Math.max(margin, Math.min(vw - panelDragState.width - margin, panelDragState.startLeft + (e.clientX - panelDragState.startX))));
+            const top = Math.round(Math.max(margin, Math.min(vh - panelDragState.height - margin, panelDragState.startTop + (e.clientY - panelDragState.startY))));
+            panel.style.right = 'auto';
+            panel.style.bottom = 'auto';
+            panel.style.left = `${left}px`;
+            panel.style.top = `${top}px`;
+            winLayout.panelPos = { left, top };
+            DockManager.layoutDocked();
+        });
+        const finishPanelDrag = (e) => {
+            if (!panelDragState || e.pointerId !== panelDragState.pointerId) return;
+            panelDragState = null;
+            panel.classList.remove('dragging');
+            try { panelHeader.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+            saveLayout();
+        };
+        panelHeader.addEventListener('pointerup', finishPanelDrag);
+        panelHeader.addEventListener('pointercancel', finishPanelDrag);
+
+        // 主面板8方向拉伸交互（同步调整所有已停靠子窗口高度与边界）
         let resizeState = null;
         panel.addEventListener('pointerdown', (e) => {
             const handle = e.target?.closest?.('.rz-handle');
@@ -8868,7 +10569,11 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             panel.style.width = `${width}px`;
             panel.style.height = `${height}px`;
             panelSize = { width, height };
-            resetSizeBtn.style.color = 'var(--pink)';
+            if (winLayout.panelPos || d.includes('w') || d.includes('n')) {
+                winLayout.panelPos = { left: Math.round(left), top: Math.round(top) };
+            }
+            DockManager.layoutDocked();
+            updateResetBtnHighlight();
         });
         const finishResize = (e) => {
             if (!resizeState || e.pointerId !== resizeState.pointerId) return;
@@ -8877,6 +10582,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             if (panelSize) {
                 gmSet(SIZE_KEY, { width: panelSize.width, height: panelSize.height });
             }
+            saveLayout();
         };
         panel.addEventListener('pointerup', finishResize);
         panel.addEventListener('pointercancel', finishResize);
@@ -8906,7 +10612,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             pos.right = dragState.startRight - dx;
             pos.bottom = dragState.startBottom - dy;
             clampCapsulePos();
-            if (panelOpen) positionPanel();
+            if (panelOpen && !winLayout.panelPos) positionPanel();
         });
         const finishDrag = (e) => {
             if (!dragState || e.pointerId !== dragState.pointerId) return;
@@ -8930,11 +10636,18 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             }
         });
 
+        if (typeof ResizeObserver === 'function') {
+            new ResizeObserver(() => {
+                if (panelOpen && !panelDragState && !resizeState) {
+                    DockManager.layoutDocked();
+                }
+            }).observe(panel);
+        }
+
         window.addEventListener('resize', () => {
             if (!capsule.hidden) clampCapsulePos();
             if (panelOpen) positionPanel();
-            if (dmWinOpen) positionDmWin(false);
-            if (dictWinOpen) positionDictWin(false);
+            else DockManager.layoutAll();
         });
 
         // =====================================================================
@@ -8966,8 +10679,17 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             if (panelOpen) {
                 if (targetTab && tabButtons.has(targetTab)) switchTab(targetTab);
                 if (activeTab === 'events') EventReminderModule.clearTitle();
-                positionPanel();
                 renderAll();
+                positionPanel();
+                DockManager.onPanelVisibilityChanged(true);
+                requestAnimationFrame(() => {
+                    if (panelOpen) {
+                        positionPanel();
+                        DockManager.onPanelVisibilityChanged(true);
+                    }
+                });
+            } else {
+                DockManager.onPanelVisibilityChanged(false);
             }
         }
 
@@ -9334,6 +11056,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const room = recordsRoom;
             recordsRevision = recordViewRevision(room, LiveRecordsModule.status(room));
             const scene = recordsScene;
+            const wasEmpty = !recordsAllCache.length;
             recordsLoading = true;
             giftBoard.setLoading();
             scBoard.setLoading();
@@ -9341,8 +11064,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 const all = await LiveRecordsModule.readSceneRecords(room, scene);
                 if (request !== recordsRequest) return;
                 recordsAllCache = all;
-                giftBoard.applyAndRender();
-                scBoard.applyAndRender();
+                giftBoard.applyAndRender(manual || wasEmpty);
+                scBoard.applyAndRender(manual || wasEmpty);
                 if (manual) {
                     if (sourceTab === 'gifts') {
                         const giftCount = all.filter(x => x.kind === 'gift' || x.kind === 'guard').length;
@@ -9500,28 +11223,110 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         let archiveRenderedScene;
         let archiveRenderedLive;
         let archiveRenderedError;
+        let archiveExpanded = false;
+        let archiveRenderedExpanded = false;
+
+        function renderArchiveScopeCard(entry, error) {
+            archiveScope.replaceChildren();
+            const fmtPair = ([from, to]) => `${formatCompactDateTime(from)}–${formatCompactDateTime(to)}`;
+            if (!entry?.scene) {
+                const isOff = entry?.live === false;
+                archiveScope.appendChild(
+                    el('div', { className: 'archive-scope-head' },
+                        el('div', { className: 'archive-scope-title' },
+                            el('span', { className: `archive-dot${isOff ? '' : ' pending'}` }),
+                            el('span', {}, isOff ? '当前未开播' : '正在确认直播场次…')
+                        ),
+                        el('span', { className: `archive-badge${isOff ? '' : ' warn'}` }, isOff ? '未开播' : '同步中')
+                    )
+                );
+                if (error) archiveScope.appendChild(el('div', { className: 'archive-scope-err' }, error));
+                return;
+            }
+
+            const scene = entry.scene;
+            const ranges = scene.coverage || [];
+            const gaps = [];
+            if (ranges.length) {
+                if (scene.startedAt < ranges[0][0]) gaps.push([scene.startedAt, ranges[0][0]]);
+                for (let i = 1; i < ranges.length; i++) gaps.push([ranges[i - 1][1], ranges[i][0]]);
+                if (scene.endedAt > ranges.at(-1)[1]) gaps.push([ranges.at(-1)[1], scene.endedAt]);
+            }
+
+            const dotCls = entry.live === true ? ' live' : entry.live === null ? ' pending' : '';
+            const badgeCls = entry.live === true ? ' live' : entry.live === null ? ' warn' : '';
+            const badgeText = entry.live === true ? '直播中' : entry.live === false ? '已下播' : '待确认';
+            const startText = '开播' + new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false });
+            const titleTooltip = [scene.anchorName ? `主播：${scene.anchorName}` : '', scene.title ? `标题：${scene.title}` : '', startText]
+                .filter(Boolean).join(' · ');
+
+            const totalSegs = ranges.length + gaps.length;
+            const canToggle = totalSegs > 2;
+            const toggleBtn = canToggle ? el('button', {
+                className: 'archive-toggle-btn',
+                type: 'button',
+                onClick: () => {
+                    archiveExpanded = !archiveExpanded;
+                    renderArchiveScopeCard(entry, error);
+                    if (panelOpen) DockManager.layoutDocked();
+                }
+            }, archiveExpanded ? '收起时段' : `全部${totalSegs}段`) : null;
+
+            archiveScope.appendChild(
+                el('div', { className: 'archive-scope-head' },
+                    el('div', { className: 'archive-scope-title', title: titleTooltip },
+                        el('span', { className: `archive-dot${dotCls}` }),
+                        el('span', {}, startText)
+                    ),
+                    el('div', { style: 'display:flex;align-items:center;gap:5px;flex-shrink:0;' },
+                        toggleBtn,
+                        el('span', { className: `archive-badge${badgeCls}` }, badgeText)
+                    )
+                )
+            );
+
+            const chipsWrap = el('div', { className: 'archive-scope-chips' });
+            if (!ranges.length) {
+                chipsWrap.appendChild(el('span', { className: 'archive-chip muted' }, '尚无已确认的采集时段'));
+            } else if (!canToggle || archiveExpanded) {
+                for (const r of ranges) chipsWrap.appendChild(el('span', { className: 'archive-chip ok' }, `采集${fmtPair(r)}`));
+                for (const g of gaps) chipsWrap.appendChild(el('span', { className: 'archive-chip gap' }, `未采集${fmtPair(g)}`));
+            } else {
+                const latestRange = ranges[ranges.length - 1];
+                chipsWrap.appendChild(el('span', { className: 'archive-chip ok' }, `采集${fmtPair(latestRange)}${ranges.length > 1 ? `等${ranges.length}段` : ''}`));
+                if (gaps.length) {
+                    const latestGap = gaps[gaps.length - 1];
+                    chipsWrap.appendChild(el('span', { className: 'archive-chip gap' }, `未采集${fmtPair(latestGap)}${gaps.length > 1 ? `等${gaps.length}段` : ''}`));
+                }
+            }
+            archiveScope.appendChild(chipsWrap);
+            if (error) archiveScope.appendChild(el('div', { className: 'archive-scope-err' }, error));
+        }
 
         function renderAll() {
             syncFormControls();
             if (IS_LIVE_HOST) {
                 const entry = LiveArchive.state(getLiveRoomId());
                 const error = LiveArchive.error();
-                if (!archiveScope.textContent || entry?.scene !== archiveRenderedScene
-                    || entry?.live !== archiveRenderedLive || error !== archiveRenderedError) {
+                if (!archiveScope.childElementCount || entry?.scene !== archiveRenderedScene
+                    || entry?.live !== archiveRenderedLive || error !== archiveRenderedError
+                    || archiveExpanded !== archiveRenderedExpanded) {
                     archiveRenderedScene = entry?.scene;
                     archiveRenderedLive = entry?.live;
                     archiveRenderedError = error;
-                    const scope = LiveArchive.coverageText(entry);
-                    archiveScope.textContent = error ? scope + '\n' + error : scope;
+                    archiveRenderedExpanded = archiveExpanded;
+                    renderArchiveScopeCard(entry, error);
                 }
             }
             renderCapsuleAndHeader();
             if (dmWinOpen) renderDanmakuWin(false);
             if (dictWinOpen) renderDictWin(false);
+            const recWinOpen = IS_LIVE_HOST && (giftBoard.isOpen() || scBoard.isOpen());
+            if (recWinOpen) renderRecordsPane();
             if (!panelOpen) return;
             if (activeTab === 'like') renderLikePane();
             else if (activeTab === 'chat') renderChatPane(false);
-            else if (activeTab === 'gifts' || activeTab === 'sc') renderRecordsPane();
+            else if ((activeTab === 'gifts' || activeTab === 'sc') && !recWinOpen) renderRecordsPane();
             else if (activeTab === 'events') renderEventsPane();
             else if (activeTab === 'emote') renderEmotePane();
         }
@@ -9536,6 +11341,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 capsule.hidden = !inRoom;
                 if (!inRoom && panelOpen) setPanelOpen(false);
                 if (!inRoom && dmWinOpen) setDmWinOpen(false);
+                if (!inRoom && giftBoard.isOpen()) giftBoard.setOpen(false);
+                if (!inRoom && scBoard.isOpen()) scBoard.setOpen(false);
                 if (!inRoom && dictWinOpen) setDictWinOpen(false);
                 if (inRoom) clampCapsulePos();
             }
@@ -9544,8 +11351,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         document.addEventListener('fullscreenchange', () => {
             mountHost();
             if (panelOpen) positionPanel();
-            if (dmWinOpen) positionDmWin(false);
-            if (dictWinOpen) positionDictWin(false);
+            else DockManager.layoutAll();
         });
 
         applyTheme();
