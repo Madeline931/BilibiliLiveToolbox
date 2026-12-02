@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.4.0
+// @version      1.4.1
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与醒目留言(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -2041,6 +2041,7 @@
     const LiveArchive = (() => {
         const POLL_MS = 20000;
         const reconnectWindow = POLL_MS * 2;
+        const maxClockSkew = 60000;
         let database;
         let roomState;
         let presence;
@@ -2132,8 +2133,9 @@
                 let merged;
                 request.onsuccess = () => {
                     const previous = request.result;
+                    const endedAt = scene.endedAt || previous?.endedAt || 0;
                     merged = { ...scene,
-                        endedAt: scene.endedAt || previous?.endedAt || 0,
+                        endedAt: endedAt ? Math.max(scene.startedAt, endedAt) : 0,
                         lastLiveAt: Math.max(scene.lastLiveAt || 0, previous?.lastLiveAt || 0),
                         coverage: mergeCoverage(previous?.coverage || [], range)
                     };
@@ -2149,7 +2151,7 @@
                 presence = { id: scene.id, start: presence?.id === scene.id ? now : first, end: now };
             }
             presence.end = Math.max(presence.end, now);
-            return [presence.start, presence.end];
+            return [Math.max(scene.startedAt, presence.start), Math.max(scene.startedAt, presence.end)];
         }
 
         function state(room) {
@@ -2200,9 +2202,9 @@
             }
         }
 
-        async function adoptPending(scene, now) {
+        async function adoptPending(scene, from, to) {
             const db = await open();
-            const range = IDBKeyRange.bound([scene.room, untimed, scene.startedAt], [scene.room, untimed, now, []]);
+            const range = IDBKeyRange.bound([scene.room, untimed, from], [scene.room, untimed, to, []]);
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(['chats', 'records'], 'readwrite');
                 let adopted = 0;
@@ -2227,7 +2229,7 @@
             if (entry.promise && !force) return entry.promise;
             if (!force && Date.now() - entry.lastCheck < POLL_MS) return Promise.resolve(entry);
             const epoch = ++entry.epoch;
-            entry.lastCheck = Date.now();
+            const checkedAt = entry.lastCheck = Date.now();
             let timedOut;
             const controller = new AbortController();
             timedOut = setTimeout(() => controller.abort(), 6000);
@@ -2247,17 +2249,32 @@
                     if (entry !== roomState || epoch !== entry.epoch) return entry;
                     if (status === 1) {
                         const id = room + ':' + startedAt;
-                        if (prior?.id && prior.id !== id && !prior.endedAt) {
-                            await saveScene({ ...prior, endedAt: prior.lastLiveAt || now });
+                        const previousScene = prior?.id === id ? null : prior;
+                        if (previousScene && !previousScene.endedAt) {
+                            await saveScene({ ...previousScene, endedAt: previousScene.lastLiveAt || now });
+                            if (entry !== roomState || epoch !== entry.epoch) return entry;
                         }
+                        // 仅在本机早于服务器开播时间时放宽起点，且不越过上一场。
+                        const previousEnd = previousScene?.endedAt || previousScene?.lastLiveAt || 0;
+                        const firstLocalTime = Math.min(checkedAt, entry.listeningSince || checkedAt);
+                        const localStart = now < startedAt
+                            ? Math.min(startedAt, Math.max(startedAt - maxClockSkew, firstLocalTime, previousEnd + 1))
+                            : startedAt;
+                        const from = entry.scene?.id === id ? Math.min(entry.sceneFrom ?? startedAt, localStart) : localStart;
                         const scene = { id, room, startedAt, lastLiveAt: now, endedAt: 0 };
-                        const range = listening(entry) ? capture(scene, now, Math.max(startedAt, entry.listeningSince || now)) : null;
-                        const adopted = await adoptPending(scene, now);
+                        const range = listening(entry) ? capture(scene, now, entry.listeningSince || now) : null;
                         const saved = await saveScene(scene, range);
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
                         entry.scene = saved;
+                        entry.sceneFrom = from;
                         entry.live = true;
-                        if (adopted) entry.adoption = (entry.adoption || 0) + 1;
+                        // 新到消息直接进入本场，归并前先等此前排队的弹幕写入。
+                        await flushChats();
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        const adopted = await adoptPending(saved, from, Math.max(startedAt, Date.now()));
+                        if (adopted && entry === roomState && entry.scene?.id === id) {
+                            entry.adoption = (entry.adoption || 0) + 1;
+                        }
                     } else {
                         const endedAt = entry.live ? now : prior?.lastLiveAt;
                         const saved = prior && !prior.endedAt ? await saveScene({ ...prior, endedAt }) : prior;
@@ -2295,7 +2312,7 @@
                 const prior = entry.scene;
                 if (entry.live && prior) {
                     const range = presence?.id === prior.id && now - presence.end <= reconnectWindow ? capture(prior, now) : null;
-                    entry.scene = { ...prior, endedAt: now };
+                    entry.scene = { ...prior, endedAt: Math.max(prior.startedAt, now) };
                     void saveScene(entry.scene, range).catch(reportError);
                 }
                 entry.live = false;
@@ -2313,27 +2330,27 @@
         function sceneFor(room, time) {
             const entry = state(room);
             if (!entry) return untimed;
-            if (entry.live && entry.scene && time >= entry.scene.startedAt) return entry.scene.id;
+            if (entry.live && entry.scene && time >= (entry.sceneFrom ?? entry.scene.startedAt)) return entry.scene.id;
             if (entry.scene?.endedAt && time >= entry.scene.startedAt && time <= entry.scene.endedAt) return entry.scene.id;
             return untimed;
         }
 
-        function flushChats() {
+        function flushChatBatch() {
             if (chatFlush || !chatQueue.length) return chatFlush;
             const batch = chatQueue;
             chatQueue = [];
             chatFlush = (async () => {
                 try {
-                    const tagged = batch.map(item => ({ ...item, sceneId: item.sceneId || sceneFor(item.room, item.time) }));
                     const db = await open();
                     await new Promise((resolve, reject) => {
                         const tx = db.transaction('chats', 'readwrite');
                         const store = tx.objectStore('chats');
-                        for (const item of tagged) {
+                        for (const item of batch) {
                             const request = store.get(item.key);
                             request.onsuccess = () => {
                                 const old = request.result;
-                                const sceneId = old?.sceneId && old.sceneId !== untimed ? old.sceneId : item.sceneId;
+                                const tagged = item.sceneId && item.sceneId !== untimed ? item.sceneId : sceneFor(item.room, item.time);
+                                const sceneId = old?.sceneId && old.sceneId !== untimed ? old.sceneId : tagged;
                                 store.put({ ...old, ...item, sceneId, time: old?.time || item.time });
                             };
                         }
@@ -2346,7 +2363,7 @@
                     reportError(error);
                 } finally {
                     chatFlush = null;
-                    if (!chatError && chatQueue.length) queueMicrotask(flushChats);
+                    if (!chatError && chatQueue.length) queueMicrotask(flushChatBatch);
                 }
             })();
             return chatFlush;
@@ -2355,13 +2372,17 @@
         function archiveChat(room, record, sceneId) {
             const { words, retained, ...values } = record;
             chatQueue.push({ ...values, room, sceneId, key: record.archiveKey });
-            queueMicrotask(flushChats);
+            queueMicrotask(flushChatBatch);
+        }
+
+        async function flushChats() {
+            do {
+                await flushChatBatch();
+            } while ((chatFlush || chatQueue.length) && !chatError);
         }
 
         async function readChats(room, id, limit) {
-            do {
-                await flushChats();
-            } while (chatQueue.length && !chatError);
+            await flushChats();
             return read('chats', 'sceneTime', prefixRange([room, id]), limit);
         }
 
@@ -2402,11 +2423,15 @@
         async function hasData(room, id, kind) {
             const db = await open();
             return new Promise((resolve, reject) => {
-                const storeName = kind === 'chat' ? 'chats' : 'records';
+                const isChat = kind === 'chat';
+                const storeName = isChat ? 'chats' : 'records';
                 const tx = db.transaction(storeName, 'readonly');
-                const request = tx.objectStore(storeName).index('sceneTime').count(prefixRange([room, id]));
-                request.onsuccess = () => resolve(request.result > 0);
+                const index = tx.objectStore(storeName).index(isChat ? 'sceneTime' : 'sceneKindTime');
+                const prefixes = isChat ? [[room, id]] : (kind === 'gifts' ? ['gift', 'guard'] : [kind])
+                    .map(recordKind => [room, id, recordKind]);
+                const requests = prefixes.map(prefix => index.count(prefixRange(prefix)));
                 tx.onabort = () => reject(tx.error);
+                tx.oncomplete = () => resolve(requests.some(request => request.result > 0));
             });
         }
 
@@ -2414,16 +2439,16 @@
             if (!entry?.scene) return entry?.live === false ? '当前未开播' : '正在确认直播场次…';
             const scene = entry.scene;
             const ranges = scene.coverage || [];
-            const label = '开播' + new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false });
+            const status = entry.live === false ? '·已下播' : entry.live === null ? '·直播状态待确认' : '';
+            const label = '开播' + new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false }) + status;
             if (!ranges.length) return label + '\n尚无已确认的采集时段';
             const gaps = [];
             if (scene.startedAt < ranges[0][0]) gaps.push([scene.startedAt, ranges[0][0]]);
             for (let i = 1; i < ranges.length; i++) gaps.push([ranges[i - 1][1], ranges[i][0]]);
             if (scene.endedAt > ranges.at(-1)[1]) gaps.push([ranges.at(-1)[1], scene.endedAt]);
             const format = ([from, to]) => formatCompactDateTime(from) + '–' + formatCompactDateTime(to);
-            return label + (entry.live === false ? '·已下播' : entry.live === null ? '·直播状态待确认' : '')
-                + '\n采集 ' + ranges.map(format).join('、')
-                + (gaps.length ? '\n未采集 ' + gaps.map(format).join('、') : '');
+            return label + '\n采集' + ranges.map(format).join('、')
+                + (gaps.length ? '\n未采集' + gaps.map(format).join('、') : '');
         }
 
         if (IS_LIVE_HOST) {
@@ -2766,7 +2791,7 @@
         function resetStore(sceneId = '', started = Date.now()) {
             idRecords = new Map();
             store = room ? {
-                sceneId, records: [], first: 0, total: 0, started,
+                sceneId, records: [], first: 0, total: 0, started, viewEpoch: ++feedEpoch,
                 guardDanmaku: 0, userCounts: new Map(), wordCounts: new Map(),
                 unclassifiedGuards: new Map(), resolvedGuards: new Map()
             } : null;
@@ -2796,7 +2821,7 @@
             target.retryAt = 0;
             try {
                 const saved = await LiveArchive.readChats(targetRoom, scene.id, LIMIT);
-                if (store !== target) return;
+                if (store !== target || target.adoption !== adoption) return;
                 const arrivals = target.records.slice(target.first);
                 const merged = new Map();
                 for (const row of saved) merged.set(row.key, {
@@ -2807,11 +2832,13 @@
                 resetStore(scene.id, scene.startedAt);
                 store.adoption = adoption;
                 const ordered = [...merged.values()].sort((a, b) => a.time - b.time).slice(-LIMIT);
-                for (const row of ordered) appendChat(row);
-                store.viewEpoch = ++feedEpoch;
+                for (const row of ordered) {
+                    appendChat(row);
+                    if (row.uid && row.uid !== '0') UserBadgeCache.remember(row.uid, row.user, row, targetRoom, state.live === true);
+                }
                 notifyUI('chat');
             } catch (error) {
-                if (store === target) {
+                if (store === target && target.adoption === adoption) {
                     target.retryAt = Date.now() + 20000;
                     showToast('本场弹幕历史读取失败，稍后重试', 'warn');
                 }
@@ -2915,7 +2942,8 @@
             }
             void syncArchiveScene();
             const now = Date.now();
-            const sceneId = state?.live && now >= state.scene?.startedAt ? state.scene.id : '';
+            const archiveScene = state?.live ? LiveArchive.sceneFor(room, now) : LiveArchive.untimed;
+            const sceneId = archiveScene === LiveArchive.untimed ? '' : archiveScene;
             const archiveKey = room + ':' + (m.id ? 'dmid:' + m.id : 'local:' + crypto.randomUUID());
             const record = { ...m, time: now, sceneId, archiveKey, retained: Boolean(sceneId) };
             LiveArchive.archiveChat(room, record, sceneId);
@@ -8578,9 +8606,12 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         function updateExportSelection() {
             const scene = selectedExports.find(item => item.id === exportSelect.value);
             exportAction.disabled = !scene;
-            exportStatus.textContent = scene?.startedAt ? LiveArchive.coverageText({
-                scene, live: scene.endedAt ? false : null
-            }) : scene ? '这些记录采集时未能确认直播场次。' : '请选择一场直播。';
+            const current = LiveArchive.state(exportRoom);
+            exportStatus.textContent = scene?.startedAt
+                ? LiveArchive.coverageText(current?.scene?.id === scene.id ? current : {
+                    scene, live: scene.endedAt ? false : null
+                })
+                : scene ? '这些记录采集时未能确认直播场次。' : '请选择一场直播。';
         }
         exportSelect.addEventListener('change', updateExportSelection);
 
@@ -9156,12 +9187,16 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
         let nextChatRenderAt = 0;
         let renderedDictionaryRevision = -1;
+        let renderedViewEpoch = -1;
         function renderChatPane(force = true) {
             if (!IS_LIVE_HOST) return;
             const now = Date.now();
             const dictionaryRevision = ChatStatsModule.getDictionaryRevision();
-            if (!force && dictionaryRevision === renderedDictionaryRevision && now < nextChatRenderAt) return;
+            const { viewEpoch } = ChatStatsModule.getFeedState();
+            if (!force && dictionaryRevision === renderedDictionaryRevision
+                && viewEpoch === renderedViewEpoch && now < nextChatRenderAt) return;
             renderedDictionaryRevision = dictionaryRevision;
+            renderedViewEpoch = viewEpoch;
             nextChatRenderAt = now + 1000;
             const rangeMins = getEffectiveRankRangeMinutes();
             const snap = ChatStatsModule.getSnapshot(rangeMins, rankBoardMode);
@@ -9311,12 +9346,12 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 if (manual) {
                     if (sourceTab === 'gifts') {
                         const giftCount = all.filter(x => x.kind === 'gift' || x.kind === 'guard').length;
-                        showToast(`已刷新，本场礼物与大航海共 ${giftCount} 条`, 'info');
+                        showToast(`已刷新，本场礼物与大航海共${giftCount}条`, 'info');
                     } else if (sourceTab === 'sc') {
                         const scCount = all.filter(x => x.kind === 'sc').length;
-                        showToast(`已刷新，本场醒目留言共 ${scCount} 条`, 'info');
+                        showToast(`已刷新，本场醒目留言共${scCount}条`, 'info');
                     } else {
-                        showToast(`已刷新，本场共${all.length} 条记录`, 'info');
+                        showToast(`已刷新，本场共${all.length}条记录`, 'info');
                     }
                 }
             } catch (error) {
