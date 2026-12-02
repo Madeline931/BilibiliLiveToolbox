@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.3.3
+// @version      1.4.0
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与醒目留言(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -344,6 +344,10 @@
         const blob = new Blob(['\uFEFF', rows.map(row => row.map(csvCell).join(',')).join('\r\n')], {
             type: 'text/csv;charset=utf-8'
         });
+        downloadBlob(filename, blob);
+    }
+
+    function downloadBlob(filename, blob) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -2034,6 +2038,408 @@
     // =========================================================================
     // 5. 模块三：直播弹幕统计（30万条滑动窗口、自定义词库、表情排行与 CSV 导出）
     // =========================================================================
+    const LiveArchive = (() => {
+        const POLL_MS = 20000;
+        const reconnectWindow = POLL_MS * 2;
+        let database;
+        let roomState;
+        let presence;
+        let chatQueue = [];
+        let chatFlush = null;
+        let chatError = '';
+        const untimed = 'unassigned';
+
+        function prefixRange(prefix) {
+            return IDBKeyRange.bound(prefix, [...prefix, []]);
+        }
+
+        function open() {
+            if (database) return database;
+            database = new Promise((resolve, reject) => {
+                const request = indexedDB.open('bili-toolbox-live-records', 2);
+                request.onupgradeneeded = () => {
+                    const db = request.result;
+                    const records = db.objectStoreNames.contains('records')
+                        ? request.transaction.objectStore('records') : db.createObjectStore('records', { keyPath: 'key' });
+                    if (!records.indexNames.contains('roomTime')) {
+                        records.createIndex('roomTime', ['room', 'time', 'key']);
+                        records.createIndex('roomKindTime', ['room', 'kind', 'time', 'key']);
+                    }
+                    records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
+                    records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);
+                    const chats = db.createObjectStore('chats', { keyPath: 'key' });
+                    chats.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
+                    db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);
+                };
+                request.onsuccess = () => {
+                    const db = request.result;
+                    db.onversionchange = () => { db.close(); database = null; };
+                    resolve(db);
+                };
+                request.onerror = () => reject(request.error);
+                request.onblocked = () => {
+                    chatError = '归档升级受阻，请关闭正在运行旧版脚本的直播标签页';
+                    notifyUI('archive');
+                };
+            }).catch(error => { database = null; throw error; });
+            return database;
+        }
+
+        async function read(storeName, indexName, range, limit = null) {
+            const db = await open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(storeName, 'readonly');
+                const store = tx.objectStore(storeName);
+                const index = indexName ? store.index(indexName) : store;
+                tx.onabort = () => reject(tx.error);
+                if (limit === null) {
+                    const request = index.getAll(range);
+                    request.onsuccess = () => resolve(request.result);
+                } else {
+                    const rows = [];
+                    const request = index.openCursor(range, 'prev');
+                    request.onsuccess = () => {
+                        const cursor = request.result;
+                        if (!cursor || rows.length >= limit) { resolve(rows.reverse()); return; }
+                        rows.push(cursor.value);
+                        cursor.continue();
+                    };
+                }
+            });
+        }
+
+        function listScenes(room) {
+            return read('scenes', 'roomStart', prefixRange([room]));
+        }
+
+        function mergeCoverage(ranges, extra) {
+            const ordered = (extra ? [...ranges, extra] : [...ranges]).sort((a, b) => a[0] - b[0]);
+            const merged = [];
+            for (const [from, to] of ordered) {
+                const last = merged[merged.length - 1];
+                if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+                else merged.push([from, to]);
+            }
+            return merged;
+        }
+
+        async function saveScene(scene, range) {
+            const db = await open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction('scenes', 'readwrite');
+                const store = tx.objectStore('scenes');
+                const request = store.get(scene.id);
+                let merged;
+                request.onsuccess = () => {
+                    const previous = request.result;
+                    merged = { ...scene,
+                        endedAt: scene.endedAt || previous?.endedAt || 0,
+                        lastLiveAt: Math.max(scene.lastLiveAt || 0, previous?.lastLiveAt || 0),
+                        coverage: mergeCoverage(previous?.coverage || [], range)
+                    };
+                    store.put(merged);
+                };
+                tx.onabort = () => reject(tx.error);
+                tx.oncomplete = () => resolve(merged);
+            });
+        }
+
+        function capture(scene, now, first = now) {
+            if (!presence || presence.id !== scene.id || now - presence.end > reconnectWindow) {
+                presence = { id: scene.id, start: presence?.id === scene.id ? now : first, end: now };
+            }
+            presence.end = Math.max(presence.end, now);
+            return [presence.start, presence.end];
+        }
+
+        function state(room) {
+            return roomState?.room === room ? roomState : null;
+        }
+
+        function activate(room) {
+            if (roomState?.room === room) return;
+            if (roomState) finishCoverage();
+            roomState = { room, scene: null, live: null, promise: null, lastCheck: 0, epoch: 0,
+                dom: false, ws: null, listeningSince: 0 };
+            presence = null;
+            if (room) void check(room);
+        }
+
+        function finishCoverage() {
+            const entry = roomState;
+            if (!entry?.live || !entry.scene || !presence || presence.id !== entry.scene.id) return;
+            const now = Date.now();
+            if (now - presence.end > reconnectWindow) return;
+            void saveScene(entry.scene, capture(entry.scene, now)).catch(reportError);
+        }
+
+        function reportError(error) {
+            chatError = error?.name === 'QuotaExceededError' ? '浏览器存储空间不足，归档未完成' : '本地归档写入失败';
+            console.warn(LOG_PREFIX, chatError, error);
+            notifyUI('archive');
+        }
+
+        function listening(entry) {
+            return entry.ws ?? entry.dom;
+        }
+
+        function markListening(room, source, ready) {
+            const entry = state(room);
+            if (!entry || entry[source] === ready) return;
+            const wasListening = listening(entry);
+            entry[source] = ready;
+            if (wasListening === listening(entry)) return;
+            entry.listeningSince = listening(entry) ? Date.now() : 0;
+            if (!entry.live || !entry.scene) return;
+            if (!listening(entry)) {
+                finishCoverage();
+                presence = null;
+            } else {
+                const range = capture(entry.scene, Date.now());
+                void saveScene(entry.scene, range).catch(reportError);
+            }
+        }
+
+        async function adoptPending(scene, now) {
+            const db = await open();
+            const range = IDBKeyRange.bound([scene.room, untimed, scene.startedAt], [scene.room, untimed, now, []]);
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(['chats', 'records'], 'readwrite');
+                let adopted = 0;
+                for (const name of ['chats', 'records']) {
+                    const request = tx.objectStore(name).index('sceneTime').openCursor(range);
+                    request.onsuccess = () => {
+                        const cursor = request.result;
+                        if (!cursor) return;
+                        cursor.update({ ...cursor.value, sceneId: scene.id });
+                        adopted++;
+                        cursor.continue();
+                    };
+                }
+                tx.oncomplete = () => resolve(adopted);
+                tx.onabort = () => reject(tx.error);
+            });
+        }
+
+        function check(room, force = false) {
+            const entry = state(room);
+            if (!entry) return Promise.resolve(null);
+            if (entry.promise && !force) return entry.promise;
+            if (!force && Date.now() - entry.lastCheck < POLL_MS) return Promise.resolve(entry);
+            const epoch = ++entry.epoch;
+            entry.lastCheck = Date.now();
+            let timedOut;
+            const controller = new AbortController();
+            timedOut = setTimeout(() => controller.abort(), 6000);
+            const task = (async () => {
+                try {
+                    const url = 'https://api.live.bilibili.com/room/v1/Room/room_init?id=' + encodeURIComponent(room);
+                    const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal: controller.signal });
+                    const result = await response.json();
+                    if (entry !== roomState || epoch !== entry.epoch) return entry;
+                    const status = Number(result.data?.live_status);
+                    const startedAt = Number(result.data?.live_time) * 1000;
+                    if (result.code !== 0 || ![0, 1, 2].includes(status) || (status === 1 && !(startedAt > 0))) {
+                        throw new Error('Unknown Bilibili live status');
+                    }
+                    const now = Date.now();
+                    const prior = entry.scene || (await listScenes(room)).at(-1);
+                    if (entry !== roomState || epoch !== entry.epoch) return entry;
+                    if (status === 1) {
+                        const id = room + ':' + startedAt;
+                        if (prior?.id && prior.id !== id && !prior.endedAt) {
+                            await saveScene({ ...prior, endedAt: prior.lastLiveAt || now });
+                        }
+                        const scene = { id, room, startedAt, lastLiveAt: now, endedAt: 0 };
+                        const range = listening(entry) ? capture(scene, now, Math.max(startedAt, entry.listeningSince || now)) : null;
+                        const adopted = await adoptPending(scene, now);
+                        const saved = await saveScene(scene, range);
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        entry.scene = saved;
+                        entry.live = true;
+                        if (adopted) entry.adoption = (entry.adoption || 0) + 1;
+                    } else {
+                        const endedAt = entry.live ? now : prior?.lastLiveAt;
+                        const saved = prior && !prior.endedAt ? await saveScene({ ...prior, endedAt }) : prior;
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        entry.scene = saved || null;
+                        entry.live = false;
+                        presence = null;
+                    }
+                } catch (error) {
+                    if (entry === roomState && epoch === entry.epoch && Date.now() - (entry.scene?.lastLiveAt || 0) > reconnectWindow) {
+                        entry.live = null;
+                        if (!entry.scene) {
+                            const last = await listScenes(room).then(scenes => scenes.at(-1)).catch(() => null);
+                            if (entry === roomState && epoch === entry.epoch) entry.scene = last || null;
+                        }
+                    }
+                } finally {
+                    clearTimeout(timedOut);
+                    if (epoch === entry.epoch) {
+                        entry.promise = null;
+                        notifyUI('archive');
+                    }
+                }
+                return entry;
+            })();
+            entry.promise = task;
+            return task;
+        }
+
+        function signal(room, command) {
+            const entry = state(room);
+            if (!entry) return;
+            if (command === 'PREPARING') {
+                const now = Date.now();
+                const prior = entry.scene;
+                if (entry.live && prior) {
+                    const range = presence?.id === prior.id && now - presence.end <= reconnectWindow ? capture(prior, now) : null;
+                    entry.scene = { ...prior, endedAt: now };
+                    void saveScene(entry.scene, range).catch(reportError);
+                }
+                entry.live = false;
+                presence = null;
+                entry.epoch++;
+                entry.promise = null;
+                entry.lastCheck = now;
+                notifyUI('archive');
+                return;
+            }
+            entry.live = null;
+            void check(room, true);
+        }
+
+        function sceneFor(room, time) {
+            const entry = state(room);
+            if (!entry) return untimed;
+            if (entry.live && entry.scene && time >= entry.scene.startedAt) return entry.scene.id;
+            if (entry.scene?.endedAt && time >= entry.scene.startedAt && time <= entry.scene.endedAt) return entry.scene.id;
+            return untimed;
+        }
+
+        function flushChats() {
+            if (chatFlush || !chatQueue.length) return chatFlush;
+            const batch = chatQueue;
+            chatQueue = [];
+            chatFlush = (async () => {
+                try {
+                    const tagged = batch.map(item => ({ ...item, sceneId: item.sceneId || sceneFor(item.room, item.time) }));
+                    const db = await open();
+                    await new Promise((resolve, reject) => {
+                        const tx = db.transaction('chats', 'readwrite');
+                        const store = tx.objectStore('chats');
+                        for (const item of tagged) {
+                            const request = store.get(item.key);
+                            request.onsuccess = () => {
+                                const old = request.result;
+                                const sceneId = old?.sceneId && old.sceneId !== untimed ? old.sceneId : item.sceneId;
+                                store.put({ ...old, ...item, sceneId, time: old?.time || item.time });
+                            };
+                        }
+                        tx.oncomplete = resolve;
+                        tx.onabort = () => reject(tx.error);
+                    });
+                    chatError = '';
+                } catch (error) {
+                    chatQueue = batch.concat(chatQueue);
+                    reportError(error);
+                } finally {
+                    chatFlush = null;
+                    if (!chatError && chatQueue.length) queueMicrotask(flushChats);
+                }
+            })();
+            return chatFlush;
+        }
+
+        function archiveChat(room, record, sceneId) {
+            const { words, retained, ...values } = record;
+            chatQueue.push({ ...values, room, sceneId, key: record.archiveKey });
+            queueMicrotask(flushChats);
+        }
+
+        async function readChats(room, id, limit) {
+            do {
+                await flushChats();
+            } while (chatQueue.length && !chatError);
+            return read('chats', 'sceneTime', prefixRange([room, id]), limit);
+        }
+
+        async function exportChats(room, sceneId, label) {
+            await flushChats();
+            const db = await open();
+            const header = ['房间', '本机观察时间', '昵称', 'UID', '大航海', '荣耀等级', '粉丝牌', '弹幕', '表情'];
+            const chunks = ['\uFEFF', header.map(csvCell).join(','), '\r\n'];
+            const lines = [];
+            const count = await new Promise((resolve, reject) => {
+                let count = 0;
+                const tx = db.transaction('chats', 'readonly');
+                const request = tx.objectStore('chats').index('sceneTime').openCursor(prefixRange([room, sceneId]));
+                tx.onabort = () => reject(tx.error);
+                request.onsuccess = () => {
+                    const cursor = request.result;
+                    if (!cursor) {
+                        if (lines.length) chunks.push(lines.join(''));
+                        resolve(count);
+                        return;
+                    }
+                    const row = cursor.value;
+                    lines.push([
+                        room, new Date(row.time).toISOString(), row.user, row.uid || '',
+                        ['', '总督', '提督', '舰长'][row.guardLevel] || '普通',
+                        row.wealthLevel ? 'Lv' + row.wealthLevel : '',
+                        formatMedalCsv(row), row.text, row.emojis.map(emoji => emoji.name).join(' ')
+                    ].map(csvCell).join(',') + '\r\n');
+                    if (lines.length === 2000) chunks.push(lines.splice(0).join(''));
+                    count++;
+                    cursor.continue();
+                };
+            });
+            if (count) downloadBlob('B站弹幕-' + room + '-' + label + '.csv', new Blob(chunks, { type: 'text/csv;charset=utf-8' }));
+            return count;
+        }
+
+        async function hasData(room, id, kind) {
+            const db = await open();
+            return new Promise((resolve, reject) => {
+                const storeName = kind === 'chat' ? 'chats' : 'records';
+                const tx = db.transaction(storeName, 'readonly');
+                const request = tx.objectStore(storeName).index('sceneTime').count(prefixRange([room, id]));
+                request.onsuccess = () => resolve(request.result > 0);
+                tx.onabort = () => reject(tx.error);
+            });
+        }
+
+        function coverageText(entry) {
+            if (!entry?.scene) return entry?.live === false ? '当前未开播' : '正在确认直播场次…';
+            const scene = entry.scene;
+            const ranges = scene.coverage || [];
+            const label = '开播' + new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false });
+            if (!ranges.length) return label + '\n尚无已确认的采集时段';
+            const gaps = [];
+            if (scene.startedAt < ranges[0][0]) gaps.push([scene.startedAt, ranges[0][0]]);
+            for (let i = 1; i < ranges.length; i++) gaps.push([ranges[i - 1][1], ranges[i][0]]);
+            if (scene.endedAt > ranges.at(-1)[1]) gaps.push([ranges.at(-1)[1], scene.endedAt]);
+            const format = ([from, to]) => formatCompactDateTime(from) + '–' + formatCompactDateTime(to);
+            return label + (entry.live === false ? '·已下播' : entry.live === null ? '·直播状态待确认' : '')
+                + '\n采集 ' + ranges.map(format).join('、')
+                + (gaps.length ? '\n未采集 ' + gaps.map(format).join('、') : '');
+        }
+
+        if (IS_LIVE_HOST) {
+            window.addEventListener('pagehide', () => { void flushChats(); finishCoverage(); });
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) { void flushChats(); finishCoverage(); }
+                else if (roomState?.room) void check(roomState.room);
+            });
+        }
+
+        return { open, read, prefixRange, state, activate, check, signal, sceneFor, listScenes,
+            markListening,
+            archiveChat, flushChats, readChats, hasData, exportChats, untimed, coverageText, error: () => chatError };
+    })();
+
+
     const ChatStatsModule = (() => {
         const LIST_SEL = '#chat-items, #chat-history-list, .chat-history-list';
         const ROW_SEL = '.chat-item[data-danmaku], .chat-item.danmaku-item, .chat-item.chat-emoticon, .danmaku-item[data-danmaku]';
@@ -2347,6 +2753,7 @@
         let active = false;
         let liveNotifyTimer = null;
         let dictionaryRevision = 0;
+        let feedEpoch = 0;
 
         function scheduleLiveNotify() {
             if (liveNotifyTimer) return;
@@ -2356,6 +2763,15 @@
             }, 220);
         }
 
+        function resetStore(sceneId = '', started = Date.now()) {
+            idRecords = new Map();
+            store = room ? {
+                sceneId, records: [], first: 0, total: 0, started,
+                guardDanmaku: 0, userCounts: new Map(), wordCounts: new Map(),
+                unclassifiedGuards: new Map(), resolvedGuards: new Map()
+            } : null;
+        }
+
         function switchRoom(id) {
             observer?.disconnect();
             observer = null;
@@ -2363,12 +2779,43 @@
             room = id;
             UserBadgeCache.setIdentityRoom(id);
             seenNodes = new WeakMap();
-            idRecords = new Map();
-            store = id ? {
-                records: [], first: 0, total: 0, started: Date.now(),
-                guardDanmaku: 0, userCounts: new Map(), wordCounts: new Map(),
-                unclassifiedGuards: new Map(), resolvedGuards: new Map()
-            } : null;
+            resetStore();
+            LiveArchive.activate(id);
+        }
+
+        async function syncArchiveScene() {
+            const state = LiveArchive.state(room);
+            const scene = state?.scene;
+            const adoption = state?.adoption || 0;
+            if (!scene || (store?.sceneId === scene.id && store.adoption === adoption
+                && (!store.retryAt || Date.now() < store.retryAt))) return;
+            const targetRoom = room;
+            if (store?.sceneId !== scene.id) resetStore(scene.id, scene.startedAt);
+            const target = store;
+            target.adoption = adoption;
+            target.retryAt = 0;
+            try {
+                const saved = await LiveArchive.readChats(targetRoom, scene.id, LIMIT);
+                if (store !== target) return;
+                const arrivals = target.records.slice(target.first);
+                const merged = new Map();
+                for (const row of saved) merged.set(row.key, {
+                    ...row, archiveKey: row.key, retained: true,
+                    words: extractWords(row.text, row.imageOnly)
+                });
+                for (const row of arrivals) merged.set(row.archiveKey, row);
+                resetStore(scene.id, scene.startedAt);
+                store.adoption = adoption;
+                const ordered = [...merged.values()].sort((a, b) => a.time - b.time).slice(-LIMIT);
+                for (const row of ordered) appendChat(row);
+                store.viewEpoch = ++feedEpoch;
+                notifyUI('chat');
+            } catch (error) {
+                if (store === target) {
+                    target.retryAt = Date.now() + 20000;
+                    showToast('本场弹幕历史读取失败，稍后重试', 'warn');
+                }
+            }
         }
 
         function userKeyOf(r) {
@@ -2442,14 +2889,17 @@
                     old.record.id = m.id;
                     idRecords.set(m.id, old.record);
                 }
-                if (old.record?.retained) {
-                    if (m.emojis.length) old.record.emojis = m.emojis;
-                    if (m.guardLevel && !guardLevelFor(old.record)) {
+                if (old.record) {
+                    const archived = old.record;
+                    const betterEmojis = m.emojis.length && JSON.stringify(m.emojis) !== JSON.stringify(archived.emojis);
+                    if (betterEmojis) archived.emojis = m.emojis;
+                    if (archived.retained && archived.sceneId === store.sceneId && m.guardLevel && !guardLevelFor(archived)) {
                         countUnclassified(old.record.uid, -1);
                         old.record.guardLevel = m.guardLevel;
                         store.guardDanmaku++;
                         scheduleLiveNotify();
                     }
+                    if (betterEmojis || enriched) LiveArchive.archiveChat(room, archived, archived.sceneId);
                 }
                 return;
             }
@@ -2458,15 +2908,30 @@
                 return;
             }
 
-            const record = { ...m, time: Date.now(), retained: true };
+            const state = LiveArchive.state(room);
+            if (state?.live === false && !state.promise) {
+                seenNodes.set(row, { key });
+                return;
+            }
+            void syncArchiveScene();
+            const now = Date.now();
+            const sceneId = state?.live && now >= state.scene?.startedAt ? state.scene.id : '';
+            const archiveKey = room + ':' + (m.id ? 'dmid:' + m.id : 'local:' + crypto.randomUUID());
+            const record = { ...m, time: now, sceneId, archiveKey, retained: Boolean(sceneId) };
+            LiveArchive.archiveChat(room, record, sceneId);
+            seenNodes.set(row, { key, record });
+            if (sceneId && store.sceneId === sceneId) appendChat(record);
+            scheduleLiveNotify();
+        }
+
+        function appendChat(record) {
             store.records.push(record);
             store.total++;
             if (guardLevelFor(record)) store.guardDanmaku++;
             else countUnclassified(record.uid, 1);
             countUser(record, 1);
             countWords(record.words, 1);
-            if (m.id) idRecords.set(m.id, record);
-            seenNodes.set(row, { key, record });
+            if (record.id) idRecords.set(record.id, record);
             if (store.records.length - store.first > LIMIT) {
                 const removed = store.records[store.first];
                 store.records[store.first++] = null;
@@ -2482,7 +2947,6 @@
                     store.first = 0;
                 }
             }
-            scheduleLiveNotify();
         }
 
         function bind() {
@@ -2495,6 +2959,7 @@
             if (next === listEl) return;
             observer?.disconnect();
             listEl = next;
+            LiveArchive.markListening(room, 'dom', Boolean(listEl));
             if (!listEl) return;
 
             listEl.querySelectorAll(ROW_SEL).forEach(row => observeRow(row, true));
@@ -2534,6 +2999,8 @@
             return {
                 room,
                 connected: Boolean(listEl?.isConnected),
+                sceneId: store?.sceneId || '',
+                viewEpoch: store?.viewEpoch || 0,
                 total: store?.total || 0,
                 retained: store ? store.records.length - store.first : 0
             };
@@ -2647,7 +3114,7 @@
                 rank,
                 wordRank,
                 wordSampleCount,
-                rankWindow: { room, since, first: store.total - wordSampleCount + 1, last: store.total },
+                rankWindow: { room, sceneId: store.sceneId, viewEpoch: store.viewEpoch || 0, since, first: store.total - wordSampleCount + 1, last: store.total },
                 customWordCount: customWordsList.length,
                 ignoreWordCount: customIgnoreSet.size
             };
@@ -2659,6 +3126,7 @@
                 user: record.user,
                 uid: record.uid,
                 text: record.text,
+                emojis: record.emojis.map(emoji => ({ ...emoji, ...describeEmoji(emoji), rawName: emoji.name })),
                 wealthLevel: badge.wealthLevel,
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
@@ -2672,7 +3140,8 @@
             const state = getFeedState();
             const items = [];
             let matched = 0;
-            if (!store || (rankFilter && rankFilter.room !== room)) return { ...state, matched, items };
+            if (!store || (rankFilter && (rankFilter.room !== room || rankFilter.sceneId !== store.sceneId
+                || rankFilter.viewEpoch !== (store.viewEpoch || 0)))) return { ...state, matched, items };
             const { records, first, total } = store;
             const term = normalize(query).toLowerCase();
 
@@ -2705,11 +3174,7 @@
                 }
                 matched++;
                 if (matched > offset && items.length < limit) {
-                    const item = feedItem(record, badge || undefined);
-                    if (rankFilter?.aliases) {
-                        item.emojis = record.emojis.filter(emoji => rankFilter.aliases.has(emojiAlias(emoji))).map(describeEmoji);
-                    }
-                    items.push(item);
+                    items.push(feedItem(record, badge || undefined));
                 }
                 if (uid && items.length >= limit) break;
             }
@@ -2782,37 +3247,12 @@
             notifyUI('chat');
         }
 
-        function exportCsv() {
-            const count = store ? store.records.length - store.first : 0;
-            if (!room || !store || count <= 0) {
-                showToast('暂无可导出的弹幕记录', 'warn');
-                return;
-            }
-            const cells = [['房间', '本机观察时间', '昵称', 'UID', '大航海', '荣耀等级', '粉丝牌', '弹幕', '表情']];
-            for (let i = store.first; i < store.records.length; i++) {
-                const r = store.records[i];
-                const badge = UserBadgeCache.resolve(r.uid, r.user, r, room);
-                cells.push([
-                    room,
-                    new Date(r.time).toISOString(),
-                    r.user,
-                    r.uid || '',
-                    GUARD_LABELS[badge.guardLevel] || '普通',
-                    badge.wealthLevel ? `Lv${badge.wealthLevel}` : '',
-                    formatMedalCsv(badge),
-                    r.text,
-                    r.emojis.map(emoji => emoji.name).join(' ')
-                ]);
-            }
-            downloadCsv(`B站弹幕-${room}-${Date.now()}.csv`, cells);
-            showToast(`已导出 ${count} 条弹幕 CSV`, 'success');
-        }
-
         function start() {
             if (active) return;
             active = true;
             bind();
             onRouteChange(bind);
+            uiSubscribers.add(() => { void syncArchiveScene(); });
             gmWatch(CUSTOM_WORDS_KEY, () => {
                 compileCustomDict(gmGet(CUSTOM_WORDS_KEY, ''), gmGet(IGNORE_WORDS_KEY, ''));
                 recomputeAllWords();
@@ -2825,6 +3265,8 @@
             });
             setInterval(() => {
                 bind();
+                if (room) void LiveArchive.check(room);
+                void LiveArchive.flushChats();
                 notifyUI('chat');
             }, 1500);
         }
@@ -2841,8 +3283,7 @@
             setCustomDict,
             addDictWords,
             removeDictWord,
-            getWordInitialLetter,
-            exportCsv
+            getWordInitialLetter
         };
     })();
 
@@ -3202,30 +3643,7 @@
             notifyUI('records');
         }
 
-        function openDatabase() {
-            if (database) return database;
-            database = new Promise((resolve, reject) => {
-                const request = indexedDB.open('bili-toolbox-live-records', 1);
-                request.onupgradeneeded = () => {
-                    const records = request.result.createObjectStore('records', { keyPath: 'key' });
-                    records.createIndex('roomTime', ['room', 'time', 'key']);
-                    records.createIndex('roomKindTime', ['room', 'kind', 'time', 'key']);
-                };
-                request.onsuccess = () => {
-                    const db = request.result;
-                    db.onversionchange = () => {
-                        db.close();
-                        database = null;
-                    };
-                    resolve(db);
-                };
-                request.onerror = () => reject(request.error);
-            }).catch(error => {
-                database = null;
-                throw error;
-            });
-            return database;
-        }
+        const openDatabase = LiveArchive.open;
 
         function timestamp(raw) {
             const time = Number(raw);
@@ -3426,19 +3844,21 @@
         async function writeRecords(room, records) {
             if (!records.length) return;
             try {
+                const tagged = records.map(record => ({ ...record, sceneId: LiveArchive.sceneFor(room, record.time) }));
                 const db = await openDatabase();
                 await new Promise((resolve, reject) => {
                     const tx = db.transaction('records', 'readwrite');
                     tx.oncomplete = resolve;
                     tx.onabort = () => reject(tx.error);
                     const store = tx.objectStore('records');
-                    for (const item of records) {
+                    for (const item of tagged) {
                         const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
                         const record = identity?.uidInferred ? { ...item, ...identity } : item;
                         if (record.kind === 'guard') {
                             const req = store.get(record.key);
                             req.onsuccess = () => {
                                 const existing = req.result;
+                                if (existing?.sceneId && existing.sceneId !== LiveArchive.untimed) record.sceneId = existing.sceneId;
                                 // 已有实付价（USER_TOAST_MSG/V2）时，不被 GUARD_BUY 原价覆盖
                                 if (existing?.priceExact && !record.priceExact) {
                                     store.put({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });
@@ -3486,38 +3906,15 @@
             });
         }
 
-        async function readAllForRoom(room, kind = 'all') {
-            const db = await openDatabase();
-            const prefix = kind === 'all' ? [room] : [room, kind];
-            const range = IDBKeyRange.bound(prefix, [...prefix, []]);
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction('records', 'readonly');
-                const index = tx.objectStore('records').index(kind === 'all' ? 'roomTime' : 'roomKindTime');
-                const request = index.getAll(range);
-                request.onerror = () => reject(request.error);
-                tx.onabort = () => reject(tx.error);
-                request.onsuccess = () => resolve(request.result || []);
-            });
+        async function readSceneRecords(room, sceneId) {
+            if (!sceneId) return [];
+            const rows = await LiveArchive.read('records', 'sceneTime', LiveArchive.prefixRange([room, sceneId]));
+            return cleanAndDedupeRoomRecords(rows);
         }
 
-        async function readUserRecords(room, uid) {
-            const db = await openDatabase();
-            const range = IDBKeyRange.bound([room], [room, []]);
-            const records = await new Promise((resolve, reject) => {
-                const matches = [];
-                const tx = db.transaction('records', 'readonly');
-                const request = tx.objectStore('records').index('roomTime').openCursor(range, 'prev');
-                tx.onabort = () => reject(tx.error);
-                tx.oncomplete = () => resolve(matches);
-                request.onsuccess = () => {
-                    const cursor = request.result;
-                    if (!cursor) return;
-                    const item = cursor.value;
-                    if (item.kind === 'guard' || UserBadgeCache.recordIdentity(item).uid === uid) matches.push(item);
-                    cursor.continue();
-                };
-            });
-            return cleanAndDedupeRoomRecords(records).filter(record => record.uid === uid);
+        async function readUserRecords(room, sceneId, uid) {
+            const records = await readSceneRecords(room, sceneId);
+            return records.filter(record => record.uid === uid);
         }
 
         function exportRecordsCsv(room, records, filePrefix = 'B站记录') {
@@ -3550,16 +3947,16 @@
             showToast(`已导出 ${records.length} 条记录 CSV`, 'success');
         }
 
-        function recordKindRange(room, kind) {
-            const prefix = [room, kind];
+        function recordKindRange(room, sceneId, kind) {
+            const prefix = [room, sceneId, kind];
             return IDBKeyRange.bound(prefix, [...prefix, []]);
         }
 
-        function countRoomRecords(index, room, kinds, done) {
+        function countRoomRecords(index, room, sceneId, kinds, done) {
             let remaining = kinds.length;
             const total = { count: 0, visibleCount: 0 };
             for (const kind of kinds) {
-                const range = recordKindRange(room, kind);
+                const range = recordKindRange(room, sceneId, kind);
                 const request = kind === 'guard' ? index.getAll(range) : index.count(range);
                 request.onsuccess = () => {
                     if (kind === 'guard') {
@@ -3575,21 +3972,21 @@
             }
         }
 
-        async function manageRoomRecords(room, kinds, expected = null) {
+        async function manageRoomRecords(room, sceneId, kinds, expected = null) {
             const db = await openDatabase();
             const result = await new Promise((resolve, reject) => {
                 const tx = db.transaction('records', expected === null ? 'readonly' : 'readwrite');
-                const index = tx.objectStore('records').index('roomKindTime');
+                const index = tx.objectStore('records').index('sceneKindTime');
                 let counts = { count: 0, visibleCount: 0 };
                 let deleted = false;
                 tx.onabort = () => reject(tx.error);
                 tx.oncomplete = () => resolve({ ...counts, deleted });
-                countRoomRecords(index, room, kinds, current => {
+                countRoomRecords(index, room, sceneId, kinds, current => {
                     counts = current;
                     if (!expected || counts.count !== expected.count || counts.visibleCount !== expected.visibleCount) return;
                     deleted = true;
                     for (const kind of kinds) {
-                        const request = index.openCursor(recordKindRange(room, kind));
+                        const request = index.openCursor(recordKindRange(room, sceneId, kind));
                         request.onsuccess = () => {
                             const cursor = request.result;
                             if (!cursor) return;
@@ -3617,6 +4014,8 @@
         }
 
         function parseBody(room, body, records) {
+            const sceneSignal = body.match(/"cmd"\s*:\s*"(LIVE|PREPARING)(?:["\:])/);
+            if (sceneSignal) { LiveArchive.signal(room, sceneSignal[1]); return; }
             if (Config.get('emoteDebug') && /"cmd"\s*:\s*"[^"]*(?:GIFT|GUARD|TOAST|SUPER_CHAT)/i.test(body)) {
                 const m = body.match(/"cmd"\s*:\s*"([^"]+)"/);
                 if (m) console.log(LOG_PREFIX, '收到直播事件:', m[1]);
@@ -3632,6 +4031,7 @@
                 } catch { /* ignore */ }
                 return;
             }
+            if (!Config.get('liveRecordsEnabled')) return;
             if (!/"cmd"\s*:\s*"(?:SEND_GIFT|SEND_GIFT_V2|COMBO_SEND|SUPER_CHAT_MESSAGE|GUARD_BUY|USER_TOAST_MSG|USER_TOAST_MSG_V2)(?:["\:])/.test(body)) return;
             try {
                 const parsed = JSON.parse(body);
@@ -3675,7 +4075,6 @@
         }
 
         async function receive(room, data) {
-            if (!Config.get('liveRecordsEnabled')) return;
             const records = [];
             try {
                 if (typeof data === 'string') parseBody(room, data, records);
@@ -3911,11 +4310,14 @@
 
                     socket.addEventListener('open', () => {
                         connected.set(room, (connected.get(room) || 0) + 1);
+                        if (room === getLiveRoomId() && !LiveArchive.state(room)) LiveArchive.activate(room);
+                        LiveArchive.markListening(room, 'ws', true);
                         ensureGiftCatalog(room);
                         refresh();
                     });
                     socket.addEventListener('close', () => {
                         connected.set(room, Math.max(0, (connected.get(room) || 0) - 1));
+                        LiveArchive.markListening(room, 'ws', Boolean(connected.get(room)));
                         refresh();
                     });
                     socket.addEventListener('message', event => void receive(room, event.data));
@@ -4056,7 +4458,7 @@
             install,
             startDomFallback,
             readPage,
-            readAllForRoom: async (room, kind = 'all') => cleanAndDedupeRoomRecords(await readAllForRoom(room, kind)),
+            readSceneRecords,
             exportRecordsCsv,
             manageRoomRecords,
             readUserRecords,
@@ -6249,6 +6651,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 .wrap[data-theme="dark"] .timeline-dialog { background: #1b2233; color: #e2e8f0; }
 .warning-pill { color: #914700; background: #fef3c7; }
 .dm-win-foot { flex-wrap: wrap; }
+.archive-scope { padding: 4px 12px; white-space: pre-wrap; max-height: 80px; overflow: auto; }
+.export-scene-select { width: 100%; }
 .feed-emote { width: 25px; height: 25px; object-fit: contain; vertical-align: middle; margin-left: 4px; }
 `;
         shadow.appendChild(style);
@@ -6585,7 +6989,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         const chatCsvBtn = el('button', {
             className: 'btn btn-blue',
             type: 'button',
-            onClick: () => ChatStatsModule.exportCsv()
+            onClick: () => void openSceneExport('chat')
         }, '导出弹幕CSV');
 
         const paneChat = el('div', { className: 'tab-pane', hidden: activeTab !== 'chat' },
@@ -6647,6 +7051,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         let dmLastRenderTotal = 0;
         const DM_FEED_LIMIT = 1000;
         let dmRoom = '';
+        let dmScene = '';
+        let dmViewEpoch = -1;
         let dmRankFilter = null;
         let dmRankOffset = 0;
         let latestRankWindow = null;
@@ -6798,8 +7204,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         const dmFootCsvBtn = el('button', {
             className: 'btn btn-sm btn-blue',
             type: 'button',
-            onClick: () => ChatStatsModule.exportCsv()
-        }, '导出全部弹幕CSV');
+            onClick: () => void openSceneExport('chat')
+        }, '选择场次导出CSV');
 
         const dmWinHead = el('header', { className: 'dm-win-head', title: '拖动标题栏可自由移动窗口' },
             el('div', { className: 'dm-win-title-group' },
@@ -6884,7 +7290,9 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         }
 
         function openDmWinForRank(label, filter) {
-            if (!latestRankWindow || latestRankWindow.room !== ChatStatsModule.getFeedState().room) return;
+            const state = ChatStatsModule.getFeedState();
+            if (!latestRankWindow || latestRankWindow.room !== state.room || latestRankWindow.sceneId !== state.sceneId
+                || latestRankWindow.viewEpoch !== state.viewEpoch) return;
             setDmSearchScope('text');
             dmGuardFilter = 'all';
             for (const [k, btn] of dmGuardBtns) btn.classList.toggle('active', k === 'all');
@@ -7407,6 +7815,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         // =====================================================================
         const RECORDS_PAGE_SIZE = 20;
         let recordsRoom = '';
+        let recordsScene = '';
         let recordsRevision = -1;
         let recordsRequest = 0;
         let recordsLoading = false;
@@ -7585,7 +7994,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
             const exportBtn = el('button', {
                 className: 'btn btn-sm btn-blue', type: 'button',
-                onClick: () => LiveRecordsModule.exportRecordsCsv(recordsRoom, filteredCache, exportPrefix)
+                onClick: () => void openSceneExport(tabId, () => {
+                    const term = searchInput.value.trim().toLowerCase();
+                    return {
+                        prefix: exportPrefix,
+                        apply: rows => filterRecords(rows, { term, subKind, minAmount, sortMode })
+                    };
+                })
             }, '导出筛选CSV');
             const clearStatus = el('p', { className: 'card-sub', role: 'status' });
             const clearLabelText = tabId === 'sc' ? '醒目留言记录' : '礼物与大航海记录';
@@ -7604,17 +8019,18 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 className: 'btn btn-sm btn-danger', type: 'button',
                 onClick: async () => {
                     const target = recordsRoom;
-                    if (!target || target !== getLiveRoomId()) return;
+                    const sceneId = recordsScene;
+                    if (!target || target !== getLiveRoomId() || !sceneId) return;
                     const request = ++managementRequest;
                     clearBtn.disabled = true;
                     try {
-                        const result = await LiveRecordsModule.manageRoomRecords(target, allowedKinds, clearScope);
-                        if (request !== managementRequest || target !== recordsRoom || target !== getLiveRoomId()) return;
+                        const result = await LiveRecordsModule.manageRoomRecords(target, sceneId, allowedKinds, clearScope);
+                        if (request !== managementRequest || target !== recordsRoom || target !== getLiveRoomId() || sceneId !== recordsScene) return;
                         if (result.deleted) {
                             resetClear();
                             pageIndex = 1;
                             void loadRoomRecords(false);
-                            showToast(`已清空房间${target}的${result.count}条本地${clearLabelText}`, 'success');
+                            showToast(`已清空房间${target}本场的${result.count}条本地${clearLabelText}`, 'success');
                         } else if (!result.count) {
                             resetClear();
                             clearStatus.textContent = '该房间没有此类本地记录。';
@@ -7626,7 +8042,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                             clearBtn.textContent = `确认清空${count}条本地记录`;
                             const explanation = result.count === result.visibleCount ? ''
                                 : `页面合并重复或过滤无效记录后显示${visible}条。`;
-                            clearStatus.textContent = `${changed ? '记录数量已变化，请重新确认。' : ''}本次将删除房间${target}的全部${count}条本地${clearLabelText}，包含筛选结果以外的记录。${explanation}`;
+                            clearStatus.textContent = `${changed ? '记录数量已变化，请重新确认。' : ''}本次将删除房间${target}本场的全部${count}条本地${clearLabelText}，包含筛选结果以外的记录。${explanation}`;
                             cancelClearBtn.hidden = false;
                         }
                     } catch {
@@ -7641,7 +8057,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             cancelClearBtn.addEventListener('click', resetClear);
             const recordManagement = el('details', { className: 'fold' },
                 el('summary', {}, '记录管理'),
-                el('p', { className: 'card-sub' }, `管理当前房间的全部${clearLabelText}。`),
+                el('p', { className: 'card-sub' }, `管理本场直播的全部${clearLabelText}。`),
                 clearStatus,
                 el('div', { className: 'btn-row' }, clearBtn, cancelClearBtn)
             );
@@ -7649,10 +8065,9 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 if (!recordManagement.open) resetClear();
             });
 
-            function applyAndRender() {
+            function filterRecords(records, { term, subKind, minAmount, sortMode }) {
                 const kindSet = new Set(allowedKinds);
-                const term = searchInput.value.trim().toLowerCase();
-                let list = recordsAllCache.filter(item => {
+                const list = records.filter(item => {
                     if (!kindSet.has(item.kind)) return false;
                     if (subKind !== 'all' && item.kind !== subKind) return false;
                     const p = recordPriceValue(item);
@@ -7674,6 +8089,12 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     list.sort((a, b) => b.time - a.time || String(b.key).localeCompare(String(a.key)));
                 }
 
+                return list;
+            }
+
+            function applyAndRender() {
+                const term = searchInput.value.trim().toLowerCase();
+                const list = filterRecords(recordsAllCache, { term, subKind, minAmount, sortMode });
                 filteredCache = list;
 
                 let totalYuan = 0;
@@ -7689,7 +8110,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     el('span', {}, leftSummary),
                     el('span', { className: 'summary-money' }, `合计${formatYuan(totalYuan) || '¥0'}${list.some(item => item.possibleDuplicate) ? ' · 含疑似重复' : ''}`)
                 );
-                exportBtn.disabled = list.length === 0;
+                exportBtn.disabled = !recordsRoom;
 
                 const totalPages = Math.max(1, Math.ceil(list.length / RECORDS_PAGE_SIZE));
                 if (pageIndex > totalPages) pageIndex = totalPages;
@@ -7873,7 +8294,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             searchPlaceholder: '搜索礼物名、舰长/提督/总督、用户名或UID…',
             exportPrefix: 'B站礼物大航海',
             clearLabel: '清空礼物',
-            emptyAllText: '本直播间暂无礼物或大航海记录。',
+            emptyAllText: '本场直播暂无礼物或大航海记录。',
             footerNote: '默认记录全部送礼（含免费/背包礼物）与大航海；清空礼物不影响SC。',
             extraSettingsCard: el('div', { className: 'card' },
                 el('details', { className: 'fold' },
@@ -7901,8 +8322,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             searchPlaceholder: '搜索醒目留言内容关键词、用户名或UID…',
             exportPrefix: 'B站醒目留言SC',
             clearLabel: '清空SC',
-            emptyAllText: '本直播间暂无醒目留言(SC)记录。',
-            footerNote: '支持按留言正文关键词、用户昵称或UID全房搜索；清空SC不影响礼物。',
+            emptyAllText: '本场直播暂无醒目留言(SC)记录。',
+            footerNote: '支持按留言正文关键词、用户昵称或UID在本场搜索；清空SC不影响礼物。',
             extraSettingsCard: null
         });
 
@@ -7988,6 +8409,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             ...(IS_LIVE_HOST ? [paneLike, paneChat, paneGifts, paneSc, paneEvents, paneEmote] : [paneEmote])
         );
 
+        const archiveScope = el('div', { className: 'archive-scope card-sub', hidden: !IS_LIVE_HOST });
         const panel = el('section', {
             id: 'panel',
             hidden: true,
@@ -8010,6 +8432,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             ),
             tabBar,
             toastEl,
+            archiveScope,
             body,
             ...['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'].map(dir =>
                 el('div', { className: `rz-handle rz-${dir}`, dataset: { dir }, title: dir === 'se' ? '拖动边缘或边角调整窗口大小' : '' })
@@ -8101,11 +8524,12 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         async function openUserTimeline(roomId, uid, user) {
             if (!roomId || roomId !== getLiveRoomId()) return;
             const request = ++timelineRequest;
+            const sceneId = LiveArchive.state(roomId)?.scene?.id;
             timelineRoom = roomId;
             timelinePage = 0;
             timelineItems = [];
             timelineTitle.textContent = user || '个人记录';
-            timelineScope.textContent = `房间${roomId}·UID${uid}·本地送礼、大航海、SC与最近${TIMELINE_CHAT_LIMIT}条匹配弹幕`;
+            timelineScope.textContent = `房间${roomId}·UID${uid}·本场送礼、大航海、SC与最近${TIMELINE_CHAT_LIMIT}条匹配弹幕`;
             timelineCount.textContent = '正在读取…';
             timelineList.replaceChildren();
             timelinePrev.disabled = true;
@@ -8115,11 +8539,12 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             let records = [];
             let failed = false;
             try {
-                records = await LiveRecordsModule.readUserRecords(roomId, uid);
+                records = await LiveRecordsModule.readUserRecords(roomId, sceneId, uid);
             } catch {
                 failed = true;
             }
-            if (request !== timelineRequest || !timelineDialog.open || roomId !== getLiveRoomId()) return;
+            if (request !== timelineRequest || !timelineDialog.open || roomId !== getLiveRoomId()
+                || LiveArchive.state(roomId)?.scene?.id !== sceneId) return;
             const messages = ChatStatsModule.getFeedState().room === roomId
                 ? ChatStatsModule.getFeed({ uid, limit: TIMELINE_CHAT_LIMIT }).items : [];
             timelineItems = [...records, ...messages.map(message => ({ ...message, kind: 'chat' }))]
@@ -8128,7 +8553,101 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             if (failed) timelineScope.textContent += '·读取礼物与SC历史失败';
         }
 
-        wrap.append(panel, danmakuWin, dictWin, capsule, timelineDialog);
+        let exportRoom = '';
+        let exportRequest = 0;
+        let selectedExports = [];
+        const exportStatus = el('p', { className: 'archive-scope card-sub', role: 'status' });
+        const exportSelect = el('select', { className: 'input export-scene-select', 'aria-label': '直播场次' });
+        const exportTitle = el('h2', { id: 'export-scene-title' }, '选择导出场次');
+        const exportAction = el('button', { className: 'btn btn-blue', type: 'button', disabled: true }, '导出CSV');
+        const exportDialog = el('dialog', { className: 'timeline-dialog', 'aria-labelledby': 'export-scene-title' },
+            el('div', { className: 'card-head' }, exportTitle, el('button', {
+                className: 'btn btn-sm', type: 'button', onClick: () => exportDialog.close()
+            }, '关闭')),
+            exportSelect, exportStatus, exportAction
+        );
+        exportDialog.addEventListener('close', () => { if (!exportDialog.open) exportRequest++; });
+
+        function sceneFileLabel(time) {
+            const date = new Date(time);
+            const pad = number => String(number).padStart(2, '0');
+            return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
+                + '_' + [pad(date.getHours()), pad(date.getMinutes()), pad(date.getSeconds())].join('-');
+        }
+
+        function updateExportSelection() {
+            const scene = selectedExports.find(item => item.id === exportSelect.value);
+            exportAction.disabled = !scene;
+            exportStatus.textContent = scene?.startedAt ? LiveArchive.coverageText({
+                scene, live: scene.endedAt ? false : null
+            }) : scene ? '这些记录采集时未能确认直播场次。' : '请选择一场直播。';
+        }
+        exportSelect.addEventListener('change', updateExportSelection);
+
+        async function openSceneExport(kind, selection) {
+            const room = getLiveRoomId();
+            if (!room) return;
+            const request = ++exportRequest;
+            exportRoom = room;
+            exportTitle.textContent = '选择导出场次·' + (kind === 'chat' ? '弹幕' : kind === 'sc' ? 'SC' : '礼物与大航海');
+            selectedExports = [];
+            exportAction.disabled = true;
+            exportSelect.disabled = true;
+            exportSelect.replaceChildren();
+            exportStatus.textContent = '正在读取场次…';
+            if (!exportDialog.open) exportDialog.showModal();
+            let filter;
+            exportAction.onclick = async () => {
+                const scene = selectedExports.find(item => item.id === exportSelect.value);
+                if (!scene || request !== exportRequest) return;
+                exportStatus.textContent = '正在生成CSV…';
+                exportAction.disabled = true;
+                exportSelect.disabled = true;
+                try {
+                    if (kind === 'chat') {
+                        const count = await LiveArchive.exportChats(room, scene.id, scene.label);
+                        if (request === exportRequest) exportStatus.textContent = count ? '已导出' + count + '条弹幕。' : '这场直播没有弹幕归档。';
+                    } else {
+                        const records = await LiveRecordsModule.readSceneRecords(room, scene.id);
+                        const rows = filter.apply(records);
+                        if (request !== exportRequest) return;
+                        LiveRecordsModule.exportRecordsCsv(room, rows, filter.prefix + '-' + scene.label);
+                        exportStatus.textContent = rows.length ? '已导出' + rows.length + '条记录。' : '所选场次没有符合当前筛选条件的记录。';
+                    }
+                } catch {
+                    if (request === exportRequest) exportStatus.textContent = '读取归档或导出失败。';
+                } finally {
+                    if (request === exportRequest) {
+                        exportAction.disabled = false;
+                        exportSelect.disabled = false;
+                    }
+                }
+            };
+
+            try {
+                if (kind === 'chat') await LiveArchive.flushChats();
+                const scenes = (await LiveArchive.listScenes(room)).reverse();
+                const choices = scenes.map(scene => ({ ...scene, label: sceneFileLabel(scene.startedAt) }));
+                if (await LiveArchive.hasData(room, LiveArchive.untimed, kind)) {
+                    choices.push({ id: LiveArchive.untimed, label: '未识别场次' });
+                }
+                if (request !== exportRequest) return;
+                selectedExports = choices;
+                exportSelect.replaceChildren(el('option', { value: '' }, '请选择一场直播'),
+                    ...choices.map(scene => el('option', { value: scene.id },
+                        scene.startedAt ? new Date(scene.startedAt).toLocaleString('zh-CN', { hour12: false })
+                            + (scene.id === LiveArchive.state(room)?.scene?.id ? '（本场面板）' : '') : scene.label
+                    )));
+                exportSelect.value = '';
+                exportSelect.disabled = !choices.length;
+                exportStatus.textContent = choices.length ? '请选择一场直播。' : '该房间暂无归档场次。';
+                if (selection) filter = selection();
+            } catch {
+                if (request === exportRequest) exportStatus.textContent = '读取归档场次失败。';
+            }
+        }
+
+        wrap.append(panel, danmakuWin, dictWin, capsule, timelineDialog, exportDialog);
         let topWinZ = 3;
         panel.addEventListener('pointerdown', () => { panel.style.zIndex = String(++topWinZ); });
         danmakuWin.addEventListener('pointerdown', () => { danmakuWin.style.zIndex = String(++topWinZ); });
@@ -8497,6 +9016,54 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             likeToggleBtn.className = enabled ? 'btn' : 'btn btn-primary';
         }
 
+        function renderDanmakuContent(record) {
+            const names = new Map();
+            const pending = (record.emojis || []).filter(emoji => emoji.image);
+            for (const emoji of pending) {
+                for (const label of new Set([emoji.id, emoji.name, emoji.rawName].filter(Boolean).map(liveEmojiName))) {
+                    if (!names.has(label)) names.set(label, []);
+                    names.get(label).push(emoji);
+                }
+            }
+            const used = new Set();
+            const nodes = [];
+            function icon(emoji, fallback) {
+                const img = el('img', {
+                    className: 'feed-emote', src: emoji.image, alt: fallback, title: fallback, loading: 'lazy'
+                });
+                img.addEventListener('error', () => img.replaceWith(document.createTextNode(fallback)), { once: true });
+                return img;
+            }
+            const text = String(record.text || '');
+            const imageCode = pending.some(emoji => [emoji.id, emoji.name, emoji.rawName]
+                .filter(Boolean).some(label => liveEmojiName(label) === liveEmojiName(text)));
+            const tokens = imageCode && !text.includes('[') ? [{ 0: text, index: 0 }] : text.matchAll(/\[[^\[\]\r\n]{1,150}\]/g);
+            let end = 0;
+            for (const match of tokens) {
+                nodes.push(document.createTextNode(text.slice(end, match.index)));
+                const token = match[0];
+                const tokenId = liveEmojiId(token).toLowerCase();
+                const candidates = names.get(liveEmojiName(token)) || [];
+                const emoji = candidates.find(candidate => !used.has(candidate)
+                    && [candidate.id, candidate.rawName].filter(Boolean).some(value => liveEmojiId(value).toLowerCase() === tokenId))
+                    || candidates.find(candidate => !used.has(candidate) && !/^(?:upower|up)_\d+_/i.test(tokenId));
+                if (emoji) {
+                    used.add(emoji);
+                    nodes.push(icon(emoji, token));
+                } else {
+                    const catalog = EmoteModule.lookupLiveEmoji({ id: tokenId, name: token });
+                    if (catalog?.image) nodes.push(icon(catalog, token));
+                    else nodes.push(document.createTextNode(token));
+                }
+                end = match.index + token.length;
+            }
+            nodes.push(document.createTextNode(text.slice(end)));
+            for (const emoji of pending) {
+                if (!used.has(emoji)) nodes.push(icon(emoji, emoji.name || emoji.rawName || '表情'));
+            }
+            return nodes;
+        }
+
         function makeDanmakuRow(record) {
             const guard = record.guardLevel;
             const names = ['', '总督', '提督', '舰长'];
@@ -8507,21 +9074,21 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 record.user ? userTimelineButton(record, 'feed-user', dmRoom) : null,
                 record.uid ? el('span', { className: 'feed-uid' }, `UID${record.uid}`) : null,
                 record.user ? document.createTextNode(': ') : null,
-                document.createTextNode(record.text),
-                ...(record.emojis || []).filter(emoji => emoji.image).map(emoji => el('img', {
-                    className: 'feed-emote', src: emoji.image, alt: emoji.name, title: emoji.name, loading: 'lazy'
-                }))
+                ...renderDanmakuContent(record)
             );
         }
 
         function renderDanmakuWin(force = false) {
             if (!IS_LIVE_HOST || !dmWinOpen) return;
             const state = ChatStatsModule.getFeedState();
-            if (dmRoom !== state.room) {
+            if (dmRoom !== state.room || dmScene !== state.sceneId || dmViewEpoch !== state.viewEpoch) {
                 dmRoom = state.room;
+                dmScene = state.sceneId;
+                dmViewEpoch = state.viewEpoch;
                 dmLastRenderTotal = 0;
                 dmFeedEl.replaceChildren();
-                if (dmRankFilter && dmRankFilter.room !== dmRoom) dmRankFilter = null;
+                if (dmRankFilter && (dmRankFilter.room !== dmRoom
+                    || dmRankFilter.sceneId !== dmScene || dmRankFilter.viewEpoch !== dmViewEpoch)) dmRankFilter = null;
                 dmPendingCount = 0;
                 dmNewBanner.hidden = true;
                 force = true;
@@ -8532,7 +9099,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             dmWinCountPill.className = `status-pill ${dmWinPaused ? 'warn' : (state.connected ? 'ok live-dot' : 'blue')}`;
             dmWinPauseBtn.disabled = Boolean(dmRankFilter);
             dmBackToLive.hidden = !dmRankFilter;
-            dmFootCsvBtn.disabled = !state.retained;
+            dmFootCsvBtn.disabled = !state.room;
 
             const delta = Math.max(0, state.total - dmLastRenderTotal);
             if (!force && (dmRankFilter || !delta)) return;
@@ -8723,19 +9290,20 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 }
             }
 
-            chatCsvBtn.disabled = !snap.retained;
+            chatCsvBtn.disabled = !snap.room;
         }
 
         async function loadRoomRecords(manual = false, sourceTab = '') {
             if (!recordsRoom) return;
             const request = ++recordsRequest;
             const room = recordsRoom;
-            recordsRevision = LiveRecordsModule.status(room).revision;
+            recordsRevision = recordViewRevision(room, LiveRecordsModule.status(room));
+            const scene = recordsScene;
             recordsLoading = true;
             giftBoard.setLoading();
             scBoard.setLoading();
             try {
-                const all = await LiveRecordsModule.readAllForRoom(room, 'all');
+                const all = await LiveRecordsModule.readSceneRecords(room, scene);
                 if (request !== recordsRequest) return;
                 recordsAllCache = all;
                 giftBoard.applyAndRender();
@@ -8743,12 +9311,12 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 if (manual) {
                     if (sourceTab === 'gifts') {
                         const giftCount = all.filter(x => x.kind === 'gift' || x.kind === 'guard').length;
-                        showToast(`已刷新，本房间礼物与大航海共 ${giftCount} 条`, 'info');
+                        showToast(`已刷新，本场礼物与大航海共 ${giftCount} 条`, 'info');
                     } else if (sourceTab === 'sc') {
                         const scCount = all.filter(x => x.kind === 'sc').length;
-                        showToast(`已刷新，本房间醒目留言共 ${scCount} 条`, 'info');
+                        showToast(`已刷新，本场醒目留言共 ${scCount} 条`, 'info');
                     } else {
-                        showToast(`已刷新，本房间共 ${all.length} 条记录`, 'info');
+                        showToast(`已刷新，本场共${all.length} 条记录`, 'info');
                     }
                 }
             } catch (error) {
@@ -8761,18 +9329,24 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 if (request === recordsRequest) {
                     recordsLoading = false;
                     // 若加载期间有新礼物入库导致版本号推进，立即补刷一次
-                    if (recordsRoom && LiveRecordsModule.status(recordsRoom).revision !== recordsRevision) {
+                    if (recordsRoom && recordViewRevision(recordsRoom, LiveRecordsModule.status(recordsRoom)) !== recordsRevision) {
                         void loadRoomRecords(false);
                     }
                 }
             }
         }
 
+        function recordViewRevision(room, status) {
+            return status.revision + ':' + (LiveArchive.state(room)?.adoption || 0);
+        }
+
         function renderRecordsPane() {
             const room = getLiveRoomId();
-            if (room !== recordsRoom) {
+            const sceneId = LiveArchive.state(room)?.scene?.id || '';
+            if (room !== recordsRoom || sceneId !== recordsScene) {
                 recordsRequest++;
                 recordsRoom = room;
+                recordsScene = sceneId;
                 recordsRevision = -1;
                 recordsLoading = false;
                 recordsAllCache = [];
@@ -8783,7 +9357,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             giftBoard.updateStatus(st);
             scBoard.updateStatus(st);
 
-            if (room && !recordsLoading && recordsRevision !== st.revision) {
+            if (room && !recordsLoading && recordsRevision !== recordViewRevision(room, st)) {
                 void loadRoomRecords(false);
             }
         }
@@ -8888,8 +9462,24 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             }
         }
 
+        let archiveRenderedScene;
+        let archiveRenderedLive;
+        let archiveRenderedError;
+
         function renderAll() {
             syncFormControls();
+            if (IS_LIVE_HOST) {
+                const entry = LiveArchive.state(getLiveRoomId());
+                const error = LiveArchive.error();
+                if (!archiveScope.textContent || entry?.scene !== archiveRenderedScene
+                    || entry?.live !== archiveRenderedLive || error !== archiveRenderedError) {
+                    archiveRenderedScene = entry?.scene;
+                    archiveRenderedLive = entry?.live;
+                    archiveRenderedError = error;
+                    const scope = LiveArchive.coverageText(entry);
+                    archiveScope.textContent = error ? scope + '\n' + error : scope;
+                }
+            }
             renderCapsuleAndHeader();
             if (dmWinOpen) renderDanmakuWin(false);
             if (dictWinOpen) renderDictWin(false);
@@ -8906,6 +9496,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             if (target && host.parentElement !== target) target.appendChild(host);
             if (IS_LIVE_HOST) {
                 if (timelineDialog.open && timelineRoom !== getLiveRoomId()) timelineDialog.close();
+                if (exportDialog.open && exportRoom !== getLiveRoomId()) exportDialog.close();
                 const inRoom = isLiveRoomHostFrame();
                 capsule.hidden = !inRoom;
                 if (!inRoom && panelOpen) setPanelOpen(false);
