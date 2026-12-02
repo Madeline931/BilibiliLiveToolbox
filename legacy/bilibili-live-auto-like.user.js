@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name           Bilibili直播自动点赞
 // @description    Bilibili进入直播间后自动点赞.
-// @version        1.3.1
+// @version        1.3.3
 // @author         Yiero
-// @run-at         document-body
+// @run-at         document-end
+// @noframes
 // @match          https://live.bilibili.com/*
 // @icon           https://www.bilibili.com/favicon.ico
 // @tag            bilibili
@@ -59,68 +60,21 @@
 ==/UserConfig== */
 (function() {
   "use strict";
-  const returnElement = (selector, options, resolve, reject) => {
-    setTimeout(() => {
-      const element = options.parent.querySelector(selector);
-      if (!element) return void reject(new Error(`Element "${selector}" not found`));
-      resolve(element);
-    }, 1e3 * options.delayPerSecond);
-  };
-  const getElementByTimer = (selector, options, resolve, reject) => {
-    const intervalDelay = 100;
-    let intervalCounter = 0;
-    const maxIntervalCounter = Math.ceil(1e3 * options.timeoutPerSecond / intervalDelay);
-    const timer = window.setInterval(() => {
-      if (++intervalCounter > maxIntervalCounter) {
-        clearInterval(timer);
-        returnElement(selector, options, resolve, reject);
-        return;
-      }
-      const element = options.parent.querySelector(selector);
-      if (element) {
-        clearInterval(timer);
-        returnElement(selector, options, resolve, reject);
-      }
-    }, intervalDelay);
-  };
-  const getElementByMutationObserver = (selector, options, resolve, reject) => {
-    const timer = options.timeoutPerSecond && window.setTimeout(() => {
-      observer.disconnect();
-      reject(new Error(`Element "${selector}" not found within ${options.timeoutPerSecond} seconds`));
-    }, 1e3 * options.timeoutPerSecond);
-    const observeElementCallback = (mutations) => {
-      mutations.forEach((mutation) => {
-        mutation.addedNodes.forEach((addNode) => {
-          if (addNode.nodeType !== Node.ELEMENT_NODE) return;
-          const addedElement = addNode;
-          const element = addedElement.matches(selector) ? addedElement : addedElement.querySelector(selector);
-          if (element) {
-            timer && clearTimeout(timer);
-            returnElement(selector, options, resolve, reject);
-          }
-        });
-      });
-    };
-    const observer = new MutationObserver(observeElementCallback);
-    observer.observe(options.parent, {
-      subtree: true,
-      childList: true
+  const logTag = "[B站直播诊断 · 点赞 1.3.3]";
+  let likeStatus = "正在读取设置";
+  console.info(logTag, likeStatus);
+  try {
+    GM_registerMenuCommand("查看直播脚本状态", () => {
+      const panelStatus = (id) => document.getElementById(id) ? "已挂载" : "未发现入口";
+      window.alert([
+        "点赞脚本 v1.3.3 · " + location.pathname,
+        "点赞：" + likeStatus,
+        "弹幕统计：" + panelStatus("emote-lab-chat-stats"),
+        "活动提醒：" + panelStatus("emote-lab-events")
+      ].join("\n"));
     });
-    return true;
-  };
-  function elementWaiter(selector, options) {
-    const elementWaiterOptions = {
-      parent: document,
-      timeoutPerSecond: 20,
-      delayPerSecond: 0.5,
-      ...options
-    };
-    return new Promise((resolve, reject) => {
-      const targetElement = elementWaiterOptions.parent.querySelector(selector);
-      if (targetElement) return void returnElement(selector, elementWaiterOptions, resolve, reject);
-      if (MutationObserver) return void getElementByMutationObserver(selector, elementWaiterOptions, resolve, reject);
-      getElementByTimer(selector, elementWaiterOptions, resolve, reject);
-    });
+  } catch (error) {
+    console.warn(logTag, "诊断菜单注册失败", error);
   }
   const getButtonNumber = (button) => {
     switch (button) {
@@ -330,7 +284,7 @@
       return gmMenuCommand;
     }
     static unregisterMenuCommand(id) {
-      GM_unregisterMenuCommand(id);
+      if (id) GM_unregisterMenuCommand(id);
     }
   }
   const random = (min, max) => {
@@ -418,6 +372,24 @@
   const MAX_LIKE_NUMBER = maxLikeNumberStore.value;
   const handleLike = (likeButton, roomId, container) => {
     const roomKey = String(roomId);
+    let timer;
+    let feedbackTimer;
+    let generation = 0;
+    let stopped = false;
+    const withCounter = (action) => typeof navigator.locks?.request === "function"
+      ? navigator.locks.request("bilibili-live-auto-like:daily-counter", action)
+      : Promise.resolve().then(action);
+    const todayCounter = (now) => {
+      const date = getToday(now);
+      const stored = maxLikeCounterStore.get();
+      return stored.date === date ? stored : { date, total: 0, room: {} };
+    };
+    const resetButton = document.createElement("button");
+    resetButton.type = "button";
+    resetButton.textContent = "重置今日点赞";
+    resetButton.title = "清零本房间今日脚本计数，重新开始自动点赞";
+    resetButton.style.cssText = "margin-inline:6px;padding:3px 8px;border:1px solid #ccd7de;border-radius:12px;background:#fff;color:#425965;font:12px/1.5 sans-serif;cursor:pointer";
+    likeButton.after(resetButton);
     let menuDate;
     const updateLikeMenu = (counter) => {
       gmMenuCommand.batch(() => {
@@ -425,38 +397,94 @@
           `房间 ${roomId} 点赞数: ${counter.room[roomKey] || 0}`, () => {}
         ).create(
           `${counter.date} 点赞总数: ${counter.total}`, () => {}
-        );
+        ).create("重置本房间今日点赞", resetToday);
       });
       menuDate = counter.date;
     };
-    const likeNext = () => {
+    const schedule = (delay) => {
+      clearTimeout(timer);
+      const active = generation;
+      timer = setTimeout(() => runTick(active), delay);
+    };
+    const likeNext = (active) => {
+      if (stopped || active !== generation || getRoomId() !== roomId || likeButton.isConnected === false) return;
       const now = new Date();
-      const today = getToday(now);
-      let counter = maxLikeCounterStore.get();
-      if (counter.date !== today) {
-        counter = { date: today, total: 0, room: {} };
+      const counter = todayCounter(now);
+      if (menuDate !== counter.date) {
         maxLikeCounterStore.set(counter);
+        updateLikeMenu(counter);
       }
-      if (menuDate !== today) updateLikeMenu(counter);
 
       const roomCount = counter.room[roomKey] || 0;
       if (roomCount >= MAX_LIKE_NUMBER) {
+        likeStatus = "本房间已达到今日上限（" + roomCount + " 次）";
         // 达到上限后，等到本地时间的下一个午夜再检查。
         const nextMidnight = new Date(now);
         nextMidnight.setHours(24, 0, 0, 0);
-        setTimeout(likeNext, Math.max(0, nextMidnight.getTime() - Date.now()));
+        schedule(Math.max(0, nextMidnight.getTime() - Date.now()));
         return;
       }
-      if (!propSelectorList.some((selector) => container.querySelector(selector))) {
+      const visiblePanel = propSelectorList.some((selector) => {
+        const panel = container.querySelector(selector);
+        return panel && panel.getClientRects().length > 0 && getComputedStyle(panel).visibility === "visible";
+      });
+      if (!visiblePanel) {
         simulateClick(likeButton);
         counter.room[roomKey] = roomCount + 1;
         counter.total += 1;
         maxLikeCounterStore.set(counter);
+        likeStatus = "运行中，本房间今日已触发 " + counter.room[roomKey] + " 次点击";
         updateLikeMenu(counter);
+      } else {
+        likeStatus = "聊天区有交互面板，暂缓点赞";
       }
-      setTimeout(likeNext, random(LIKE_MIN_DELAY, LIKE_MAX_DELAY));
+      schedule(random(LIKE_MIN_DELAY, LIKE_MAX_DELAY));
     };
-    likeNext();
+    const runTick = (active) => withCounter(() => likeNext(active)).catch(error => {
+      if (stopped || active !== generation) return;
+      likeStatus = "执行失败：" + String(error?.message || error);
+      console.error(logTag, likeStatus);
+      schedule(Math.max(LIKE_MAX_DELAY, 5000));
+    });
+    async function resetToday() {
+      if (stopped || resetButton.disabled || getRoomId() !== roomId) return;
+      resetButton.disabled = true;
+      try {
+        await withCounter(() => {
+          if (stopped || getRoomId() !== roomId) return;
+          const counter = todayCounter(new Date());
+          const oldCount = counter.room[roomKey] || 0;
+          counter.total = Math.max(0, counter.total - oldCount);
+          counter.room[roomKey] = 0;
+          maxLikeCounterStore.set(counter);
+          generation++;
+          updateLikeMenu(counter);
+          schedule(random(LIKE_MIN_DELAY, LIKE_MAX_DELAY));
+          resetButton.textContent = "本房间已重置";
+        });
+      } catch (error) {
+        console.error(error);
+        resetButton.textContent = "重置失败，可重试";
+      } finally {
+        resetButton.disabled = false;
+        clearTimeout(feedbackTimer);
+        feedbackTimer = setTimeout(() => { resetButton.textContent = "重置今日点赞"; }, 1800);
+      }
+    }
+    resetButton.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void resetToday();
+    });
+    void runTick(generation);
+    return () => {
+      stopped = true;
+      generation++;
+      clearTimeout(timer);
+      clearTimeout(feedbackTimer);
+      resetButton.remove();
+      gmMenuCommand.reset();
+    };
   };
   const showLikeAnimation = showLikeAnimationStore.value;
   const showLikeCountText = showLikeCountTextStore.value;
@@ -472,30 +500,37 @@
     return Number(roomId);
   };
   const isOnlyLikeFollow = onlyLikeFollowStore.value;
-  const main = async () => {
-    const liveRoomContainer = document.querySelector(".live-room-app");
-    if (!liveRoomContainer) {
-      console.info(`[Bilibili Live Auto Like] \u52A0\u8F7D\u6D3B\u52A8\u9875\u9762...`);
-      return;
-    }
-    const likeBtn = await elementWaiter(".like-btn");
-    const container = document.querySelector("#chat-control-panel-vm");
-    if (!likeBtn || !container) {
-      return;
-    }
-    addBlockStyle();
-    if (isOnlyLikeFollow) {
-      const isFollowing = !document.querySelector(".not-yet-follow");
-      if (!isFollowing) return;
-    }
+  let session;
+  let styled = false;
+  function syncRoom() {
     const roomId = getRoomId();
-    if (!roomId) {
-      console.error(`[Bilibili Live Auto Like] \u9519\u8BEF\u83B7\u53D6\u623F\u95F4\u53F7, \u83B7\u5F97\u7A7A\u5185\u5BB9`);
+    const likeBtn = document.querySelector(".like-btn");
+    const container = document.querySelector("#chat-control-panel-vm");
+    const waiting = !roomId ? "等待进入数字房间" :
+      !likeBtn ? "等待网页点赞按钮（.like-btn）" :
+      !container ? "等待聊天控制栏（#chat-control-panel-vm）" :
+      isOnlyLikeFollow && document.querySelector(".not-yet-follow") ? "仅点赞已关注主播，当前房间已暂停" : "";
+    if (session && !waiting && session.roomId === roomId &&
+        session.likeBtn === likeBtn && session.container === container) return;
+    if (session) {
+      session.stop();
+      session = null;
+    }
+    if (waiting) {
+      likeStatus = waiting;
       return;
     }
-    handleLike(likeBtn, roomId, container);
-  };
-  main().catch((error) => {
-    console.error(error);
-  });
+    likeStatus = "已找到点赞按钮和聊天控制栏";
+    if (!styled) { addBlockStyle(); styled = true; }
+    session = {roomId, likeBtn, container, stop: handleLike(likeBtn, roomId, container)};
+  }
+  function checkRoom() {
+    try { syncRoom(); }
+    catch (error) {
+      likeStatus = "初始化失败：" + String(error?.message || error);
+      console.error(logTag, likeStatus);
+    }
+  }
+  checkRoom();
+  setInterval(checkRoom, 1500);
 })();

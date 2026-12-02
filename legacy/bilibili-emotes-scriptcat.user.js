@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         B站 粉丝团表情(UP_系列） + 充电表情（UPOWER_系列)增强
-// @version      2.3.3
+// @version      2.3.4
 // @description  动态~详情页~使用粉丝团表情和充电表情，直播间使用充电表情。哦对了,关注犬绒mofu你会一直顺
 // @author       大D老师
 // @match        https://www.bilibili.com/*
@@ -418,24 +418,38 @@
             return scope;
         }
 
-        function startLoad(url) {
+        function routeRoomId() {
+            return window.location.pathname.match(/^\/(?:blanc\/)?(\d+)\/?$/)?.[1];
+        }
+
+        function startLoad(url, force = false) {
             const current = roomScope();
-            const routeId = current.pathname.match(/^\/(?:blanc\/)?(\d+)\/?$/)?.[1];
-            const roomId = url?.searchParams.get('room_id') || routeId;
+            const roomId = url?.searchParams.get('room_id') || current.panelRoomId || routeRoomId();
             if (!/^\d+$/.test(roomId || '')) return null;
+            if (url) {
+                current.panelRoomId = roomId;
+                if (document.body && !reloadButton.isConnected) document.body.append(reloadButton, feedback);
+            }
 
             const known = current.rooms.get(roomId);
-            if (known && (known.pending || known.finished || known.retryAt > Date.now())) return known;
+            if (!force && known && (known.pending || known.pkg || known.retryAt > Date.now())) return known;
 
             const csrf = getCsrf();
-            if (!csrf) return null;
-
-            const entry = { scope: current, pkg: null };
+            const entry = csrf ? { scope: current, pkg: null } : null;
+            if (known) {
+                known.superseded = true;
+                for (const [alias, previous] of current.rooms) {
+                    if (previous !== known) continue;
+                    if (entry) current.rooms.set(alias, entry);
+                    else current.rooms.delete(alias);
+                }
+            }
+            if (!entry) return null;
             current.rooms.set(roomId, entry);
             entry.pending = loadLivePackage(roomId, csrf).then(result => {
-                if (!result) return;
+                if (!result || entry.superseded || current !== roomScope()) return;
+                entry.received = true;
                 entry.pkg = result.pkg;
-                entry.finished = true;
                 if (!current.rooms.has(result.canonicalId)) current.rooms.set(result.canonicalId, entry);
             }).catch(error => {
                 if (CONFIG.debug) console.warn('[B站表情增强] 直播间表情加载失败', error);
@@ -447,7 +461,7 @@
         }
 
         function activePackage(entry) {
-            return entry?.scope === roomScope() ? entry.pkg : null;
+            return entry && !entry.superseded && entry.scope === roomScope() ? entry.pkg : null;
         }
 
         async function waitForPackage(entry) {
@@ -582,8 +596,60 @@
             }
         }
 
-        startLoad();
-        onRouteChange(() => startLoad());
+        const reloadButton = document.createElement('button');
+        reloadButton.type = 'button';
+        reloadButton.textContent = '重载本房间充电表情';
+        reloadButton.style.cssText = 'position:fixed;right:16px;bottom:78px;z-index:9999;padding:6px 12px;border:1px solid #ccd7de;border-radius:16px;background:#fff;color:#344a55;font:13px/1.5 sans-serif;cursor:pointer';
+        const feedback = document.createElement('span');
+        feedback.setAttribute('role', 'status');
+        feedback.style.cssText = 'position:fixed;right:16px;bottom:114px;z-index:9999;max-width:min(300px,85vw);padding:7px 12px;border-radius:6px;background:#263942;color:white;font:13px/1.5 sans-serif;pointer-events:none';
+        feedback.hidden = true;
+        let feedbackTimer;
+        function notify(message) {
+            clearTimeout(feedbackTimer);
+            feedback.textContent = message;
+            feedback.hidden = false;
+            feedbackTimer = setTimeout(() => { feedback.hidden = true; }, 6500);
+        }
+        reloadButton.addEventListener('click', async () => {
+            const current = roomScope();
+            if (reloadButton.disabled) return;
+            const entry = startLoad(null, true);
+            if (!entry) return notify('未取得房间或登录信息，请确认已登录并进入直播间。');
+            reloadButton.disabled = true;
+            reloadButton.textContent = '正在加载充电表情…';
+            try {
+                await entry.pending;
+                if (current !== roomScope() || entry.superseded) return;
+                if (entry.pkg) notify('已加载 ' + entry.pkg.emoticons.length + ' 个充电表情。请关闭并重新打开表情面板。');
+                else notify(entry.received ? '本次未解析到充电表情，可以再次重载。' : '本次请求未成功，可以再次重载。');
+            } finally {
+                if (current === roomScope()) {
+                    reloadButton.disabled = false;
+                    reloadButton.textContent = '重载本房间充电表情';
+                }
+            }
+        });
+        let displayedScope;
+        function updateRoom() {
+            const current = roomScope();
+            if (displayedScope !== current) {
+                displayedScope = current;
+                reloadButton.disabled = false;
+                reloadButton.textContent = '重载本房间充电表情';
+                feedback.hidden = true;
+            }
+            if (document.body && (routeRoomId() || current.panelRoomId)) {
+                if (!reloadButton.isConnected) document.body.append(reloadButton, feedback);
+            } else {
+                reloadButton.remove();
+                feedback.remove();
+            }
+            startLoad();
+        }
+        updateRoom();
+        if (!document.body) document.addEventListener('DOMContentLoaded', updateRoom, { once: true });
+        onRouteChange(updateRoom);
     }
 
     // ================= mid 探测 =================
