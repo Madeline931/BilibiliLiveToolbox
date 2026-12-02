@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.3.2
+// @version      1.3.3
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与醒目留言(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -419,6 +419,26 @@
     const UserBadgeCache = (() => {
         const byUid = new Map();
         const byName = new Map();
+        const sessionUids = new Map();
+        let identityRoom = '';
+        let identityStarted = 0;
+
+        function setIdentityRoom(room) {
+            if (identityRoom === room) return;
+            identityRoom = room;
+            identityStarted = Date.now();
+            sessionUids.clear();
+        }
+
+        function recordIdentity(record) {
+            const uid = String(record.uid || '').trim();
+            if (/^[1-9]\d*$/.test(uid)) return { uid, uidInferred: Boolean(record.uidInferred) };
+            const observedUid = sessionUids.get(String(record.user || '').trim());
+            if (observedUid && record.room === identityRoom && record.time >= identityStarted) {
+                return { uid: observedUid, uidInferred: true };
+            }
+            return { uid: '', uidInferred: false };
+        }
 
         function cleanBadge(raw, explicitUid = '') {
             if (!raw || typeof raw !== 'object') {
@@ -461,7 +481,19 @@
             };
         }
 
-        function remember(uid, user, badge, room = '') {
+        function remember(uid, user, badge, room = '', observeIdentity = true) {
+            const observedUid = String(uid || '').trim();
+            const name = String(user || '').trim();
+            if (observeIdentity && room && room === getLiveRoomId() && /^[1-9]\d*$/.test(observedUid)
+                && name && name !== '未知用户') {
+                setIdentityRoom(room);
+                if (!sessionUids.has(name)) {
+                    sessionUids.set(name, observedUid);
+                    if (sessionUids.size > 4000) sessionUids.delete(sessionUids.keys().next().value);
+                } else if (sessionUids.get(name) !== observedUid) {
+                    sessionUids.set(name, null);
+                }
+            }
             const roomKey = String(room || '');
             const cleaned = cleanBadge(badge && roomKey && badge.guardLevel && !badge.guardRoom
                 ? { ...badge, guardRoom: roomKey } : badge, uid);
@@ -484,15 +516,16 @@
             return merged;
         }
 
-        function resolve(uid, user, ownBadge, room = '') {
+        function resolve(uid, user, ownBadge, room = '', observeIdentity = true) {
             const roomKey = String(room || '');
             const own = cleanBadge(ownBadge && roomKey && ownBadge.guardLevel && !ownBadge.guardRoom
                 ? { ...ownBadge, guardRoom: roomKey } : ownBadge, uid);
             const uidKey = own?.uid || (uid ? String(uid).trim() : '');
             const nameKey = user ? String(user).trim().toLowerCase() : '';
-            const cached = (uidKey && byUid.get(uidKey)) || (nameKey && byName.get(nameKey)) || null;
+            const named = nameKey && byName.get(nameKey);
+            const cached = (uidKey && byUid.get(uidKey)) || (named && (!uidKey || !named.uid || named.uid === uidKey) ? named : null);
             const merged = merge(cached, own, roomKey);
-            if (own) remember(uidKey, user, merged, roomKey);
+            if (own) remember(uidKey, user, merged, roomKey, observeIdentity);
             if (!merged) return { uid: '', wealthLevel: 0, medalName: '', medalLevel: 0, medalGuard: 0, guardLevel: 0 };
             const effectiveGuard = (merged.guardLevel > 0 && (!roomKey || !merged.guardRoom || merged.guardRoom === roomKey))
                 ? merged.guardLevel : 0;
@@ -506,7 +539,7 @@
             };
         }
 
-        return { remember, resolve };
+        return { remember, resolve, recordIdentity, setIdentityRoom };
     })();
 
     function parseGuardNumber(raw) {
@@ -2313,6 +2346,7 @@
         let idRecords = new Map();
         let active = false;
         let liveNotifyTimer = null;
+        let dictionaryRevision = 0;
 
         function scheduleLiveNotify() {
             if (liveNotifyTimer) return;
@@ -2327,11 +2361,13 @@
             observer = null;
             listEl = null;
             room = id;
+            UserBadgeCache.setIdentityRoom(id);
             seenNodes = new WeakMap();
             idRecords = new Map();
             store = id ? {
                 records: [], first: 0, total: 0, started: Date.now(),
-                guardDanmaku: 0, userCounts: new Map(), wordCounts: new Map()
+                guardDanmaku: 0, userCounts: new Map(), wordCounts: new Map(),
+                unclassifiedGuards: new Map(), resolvedGuards: new Map()
             } : null;
         }
 
@@ -2350,6 +2386,28 @@
             else store.userCounts.set(uk, next);
         }
 
+        function countUnclassified(uid, delta) {
+            if (!uid || uid === '0') return;
+            const count = (store.unclassifiedGuards.get(uid) || 0) + delta;
+            if (count > 0) store.unclassifiedGuards.set(uid, count);
+            else store.unclassifiedGuards.delete(uid);
+        }
+
+        function resolveGuardFromWs(eventRoom, badge) {
+            const { uid, guardLevel } = badge;
+            if (!store || eventRoom !== room || !uid || !guardLevel) return;
+            const pending = store.unclassifiedGuards.get(uid) || 0;
+            if (!pending) return;
+            store.guardDanmaku += pending;
+            store.unclassifiedGuards.delete(uid);
+            store.resolvedGuards.set(uid, guardLevel);
+            scheduleLiveNotify();
+        }
+
+        function guardLevelFor(record) {
+            return record.guardLevel || store.resolvedGuards.get(record.uid) || 0;
+        }
+
         function countWords(words, delta) {
             for (const word of words) {
                 const next = (store.wordCounts.get(word) || 0) + delta;
@@ -2359,6 +2417,7 @@
         }
 
         function recomputeAllWords() {
+            dictionaryRevision++;
             if (!store) return;
             store.wordCounts.clear();
             for (let i = store.first; i < store.records.length; i++) {
@@ -2383,8 +2442,14 @@
                     old.record.id = m.id;
                     idRecords.set(m.id, old.record);
                 }
-                if (old.record?.retained && m.emojis.length) {
-                    old.record.emojis = m.emojis;
+                if (old.record?.retained) {
+                    if (m.emojis.length) old.record.emojis = m.emojis;
+                    if (m.guardLevel && !guardLevelFor(old.record)) {
+                        countUnclassified(old.record.uid, -1);
+                        old.record.guardLevel = m.guardLevel;
+                        store.guardDanmaku++;
+                        scheduleLiveNotify();
+                    }
                 }
                 return;
             }
@@ -2396,7 +2461,8 @@
             const record = { ...m, time: Date.now(), retained: true };
             store.records.push(record);
             store.total++;
-            if (record.guardLevel >= 1 && record.guardLevel <= 3) store.guardDanmaku++;
+            if (guardLevelFor(record)) store.guardDanmaku++;
+            else countUnclassified(record.uid, 1);
             countUser(record, 1);
             countWords(record.words, 1);
             if (m.id) idRecords.set(m.id, record);
@@ -2406,8 +2472,10 @@
                 store.records[store.first++] = null;
                 removed.retained = false;
                 if (removed.id) idRecords.delete(removed.id);
-                if (removed.guardLevel >= 1 && removed.guardLevel <= 3) store.guardDanmaku = Math.max(0, store.guardDanmaku - 1);
+                if (guardLevelFor(removed)) store.guardDanmaku--;
+                else countUnclassified(removed.uid, -1);
                 countUser(removed, -1);
+                if (removed.uid && !store.userCounts.has(userKeyOf(removed))) store.resolvedGuards.delete(removed.uid);
                 countWords(removed.words, -1);
                 if (store.first === 1000) {
                     store.records = store.records.slice(store.first);
@@ -2595,7 +2663,7 @@
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
-                guardLevel: badge.guardLevel || 0
+                guardLevel: guardLevelFor(record) || badge.guardLevel || 0
             };
         }
 
@@ -2625,7 +2693,7 @@
 
                 const badge = (term || guardFilter !== 'all')
                     ? UserBadgeCache.resolve(record.uid, record.user, record, room) : null;
-                const guard = badge?.guardLevel || 0;
+                const guard = guardLevelFor(record) || badge?.guardLevel || 0;
                 if (guardFilter === 'any' && !guard) continue;
                 if (guardFilter !== 'all' && guardFilter !== 'any' && guard !== Number(guardFilter)) continue;
                 if (term) {
@@ -2766,6 +2834,8 @@
             bind,
             getSnapshot,
             getFeedState,
+            getDictionaryRevision: () => dictionaryRevision,
+            resolveGuardFromWs,
             getFeed,
             getCustomDict,
             setCustomDict,
@@ -3362,7 +3432,9 @@
                     tx.oncomplete = resolve;
                     tx.onabort = () => reject(tx.error);
                     const store = tx.objectStore('records');
-                    for (const record of records) {
+                    for (const item of records) {
+                        const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
+                        const record = identity?.uidInferred ? { ...item, ...identity } : item;
                         if (record.kind === 'guard') {
                             const req = store.get(record.key);
                             req.onsuccess = () => {
@@ -3440,11 +3512,12 @@
                 request.onsuccess = () => {
                     const cursor = request.result;
                     if (!cursor) return;
-                    if (String(cursor.value.uid || '') === uid) matches.push(cursor.value);
+                    const item = cursor.value;
+                    if (item.kind === 'guard' || UserBadgeCache.recordIdentity(item).uid === uid) matches.push(item);
                     cursor.continue();
                 };
             });
-            return cleanAndDedupeRoomRecords(records);
+            return cleanAndDedupeRoomRecords(records).filter(record => record.uid === uid);
         }
 
         function exportRecordsCsv(room, records, filePrefix = 'B站记录') {
@@ -3484,11 +3557,19 @@
 
         function countRoomRecords(index, room, kinds, done) {
             let remaining = kinds.length;
-            let total = 0;
+            const total = { count: 0, visibleCount: 0 };
             for (const kind of kinds) {
-                const request = index.count(recordKindRange(room, kind));
+                const range = recordKindRange(room, kind);
+                const request = kind === 'guard' ? index.getAll(range) : index.count(range);
                 request.onsuccess = () => {
-                    total += request.result;
+                    if (kind === 'guard') {
+                        const guards = request.result;
+                        total.count += guards.length;
+                        total.visibleCount += reconcileRoomRecords(guards).length;
+                    } else {
+                        total.count += request.result;
+                        total.visibleCount += request.result;
+                    }
                     if (--remaining === 0) done(total);
                 };
             }
@@ -3499,13 +3580,13 @@
             const result = await new Promise((resolve, reject) => {
                 const tx = db.transaction('records', expected === null ? 'readonly' : 'readwrite');
                 const index = tx.objectStore('records').index('roomKindTime');
-                let count = 0;
+                let counts = { count: 0, visibleCount: 0 };
                 let deleted = false;
                 tx.onabort = () => reject(tx.error);
-                tx.oncomplete = () => resolve({ count, deleted });
+                tx.oncomplete = () => resolve({ ...counts, deleted });
                 countRoomRecords(index, room, kinds, current => {
-                    count = current;
-                    if (expected === null || count !== expected) return;
+                    counts = current;
+                    if (!expected || counts.count !== expected.count || counts.visibleCount !== expected.visibleCount) return;
                     deleted = true;
                     for (const kind of kinds) {
                         const request = index.openCursor(recordKindRange(room, kind));
@@ -3544,7 +3625,10 @@
             if (/"cmd"\s*:\s*"DANMU_MSG(?:["\:])/.test(body)) {
                 try {
                     const dm = extractDanmuWsBadges(JSON.parse(body));
-                    if (dm) UserBadgeCache.remember(dm.uid, dm.user, dm, room);
+                    if (dm) {
+                        UserBadgeCache.remember(dm.uid, dm.user, dm, room);
+                        ChatStatsModule.resolveGuardFromWs(room, dm);
+                    }
                 } catch { /* ignore */ }
                 return;
             }
@@ -3843,10 +3927,11 @@
 
         function normalizeLegacyRecord(item) {
             if (!item) return item;
-            const badge = UserBadgeCache.resolve(item.uid, item.user, item, item.room);
+            const identity = UserBadgeCache.recordIdentity(item);
+            const badge = UserBadgeCache.resolve(identity.uid, item.user, item, item.room, false);
             let next = {
                 ...item,
-                uid: (item.uid && String(item.uid) !== '0') ? String(item.uid) : '',
+                ...identity,
                 wealthLevel: badge.wealthLevel,
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
@@ -3889,13 +3974,14 @@
             return aName && bName ? (aName === bName ? 1 : -1) : 0;
         }
 
-        function cleanAndDedupeRoomRecords(rawList) {
+        function reconcileRoomRecords(rawList) {
             const records = rawList.filter(item => item && !(item.kind === 'guard' && item.source === 'dom'
                 && !item.price && /^在主播|的直播间$/.test(String(item.user || ''))));
             const wsGuards = records.filter(r => r.kind === 'guard' && r.source !== 'dom');
             const groups = new Map();
             const dropped = new Set();
             const suspected = new Set();
+            const pairedIdentities = new Map();
             const matchedWs = new Set();
             const matchedDom = new Set();
             const guardWindow = 15000;
@@ -3909,21 +3995,30 @@
                     && !(record.orderId && other.orderId && record.orderId !== other.orderId));
             }
 
+            function pair(kept, duplicate) {
+                dropped.add(duplicate.key);
+                if ((!kept.uid || kept.uid === '0') && duplicate.uid && duplicate.uid !== '0') {
+                    pairedIdentities.set(kept.key, { uid: duplicate.uid, uidInferred: true });
+                }
+            }
+
             // 保留实付记录，并用互补的 WS 消息类型校验去重。
             wsGuards.sort((a, b) => Number(Boolean(b.priceExact)) - Number(Boolean(a.priceExact)) || b.time - a.time);
             for (const record of wsGuards) {
                 const candidates = nearbyGuards(record).filter(other => record.guardCommand && other.guardCommand
                     ? record.guardCommand !== other.guardCommand
-                    : Boolean(record.priceExact) !== Boolean(other.priceExact));
+                    : Boolean(record.priceExact) !== Boolean(other.priceExact))
+                    .filter(other => compareGuardIdentity(record, other) >= 0);
                 const exact = candidates.filter(other => compareGuardIdentity(record, other) === 2);
-                if (exact.length === 1 && !matchedWs.has(exact[0].key)) {
-                    matchedWs.add(exact[0].key);
-                    dropped.add(record.key);
+                const known = exact.length ? exact : candidates.filter(other => compareGuardIdentity(record, other) === 1);
+                if (known.length === 1 && !matchedWs.has(known[0].key)) {
+                    matchedWs.add(known[0].key);
+                    pair(known[0], record);
                     continue;
                 }
-                if (exact.length) {
+                if (candidates.length) {
                     suspected.add(record.key);
-                    for (const other of exact) suspected.add(other.key);
+                    for (const other of candidates) suspected.add(other.key);
                 }
                 const key = `${record.guardLevel || 3}|${Math.floor(record.time / guardWindow)}`;
                 if (!groups.has(key)) groups.set(key, []);
@@ -3932,12 +4027,14 @@
 
             for (const record of records) {
                 if (record.kind !== 'guard' || record.source !== 'dom') continue;
-                const candidates = nearbyGuards(record).filter(other => compareGuardIdentity(record, other) >= 0);
+                const candidates = nearbyGuards(record)
+                    .map(other => pairedIdentities.has(other.key) ? { ...other, ...pairedIdentities.get(other.key) } : other)
+                    .filter(other => compareGuardIdentity(record, other) >= 0);
                 const withUid = candidates.filter(other => compareGuardIdentity(record, other) === 2);
                 const known = withUid.length ? withUid : candidates.filter(other => compareGuardIdentity(record, other) === 1);
                 if (known.length === 1 && !matchedDom.has(known[0].key)) {
                     matchedDom.add(known[0].key);
-                    dropped.add(record.key);
+                    pair(known[0], record);
                 } else if (candidates.length) {
                     suspected.add(record.key);
                     for (const other of candidates) suspected.add(other.key);
@@ -3945,10 +4042,14 @@
             }
 
             return records.filter(record => !dropped.has(record.key)).map(record => {
-                const normalized = normalizeLegacyRecord(record);
-                if (suspected.has(record.key)) normalized.possibleDuplicate = true;
-                return normalized;
+                const identity = pairedIdentities.get(record.key);
+                const possibleDuplicate = suspected.has(record.key);
+                return identity || possibleDuplicate ? { ...record, ...identity, possibleDuplicate } : record;
             });
+        }
+
+        function cleanAndDedupeRoomRecords(rawList) {
+            return reconcileRoomRecords(rawList).map(normalizeLegacyRecord);
         }
 
         return {
@@ -6132,7 +6233,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
     width: min(560px, calc(100vw - 28px));
     max-height: min(690px, calc(100vh - 28px));
     padding: 16px;
-    border: 1px solid var(--line, #cbd5e1);
+    border: 1px solid var(--border);
     border-radius: 16px;
     background: #fff;
     color: #172033;
@@ -6143,7 +6244,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 .timeline-dialog h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
 .timeline-dialog .card-sub { margin: 0; }
 .timeline-list { overflow: auto; min-height: 64px; overscroll-behavior: contain; }
-.timeline-item { padding: 8px 2px; border-bottom: 1px solid var(--line, #cbd5e1); }
+.timeline-item { padding: 8px 2px; border-bottom: 1px solid var(--border); }
 .timeline-detail { margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wrap[data-theme="dark"] .timeline-dialog { background: #1b2233; color: #e2e8f0; }
 .warning-pill { color: #914700; background: #fef3c7; }
@@ -7507,21 +7608,25 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     const request = ++managementRequest;
                     clearBtn.disabled = true;
                     try {
-                        const result = await LiveRecordsModule.manageRoomRecords(target, allowedKinds, clearScope?.count ?? null);
+                        const result = await LiveRecordsModule.manageRoomRecords(target, allowedKinds, clearScope);
                         if (request !== managementRequest || target !== recordsRoom || target !== getLiveRoomId()) return;
                         if (result.deleted) {
                             resetClear();
                             pageIndex = 1;
                             void loadRoomRecords(false);
-                            showToast(`已清空房间 ${target} 的 ${result.count} 条${clearLabelText}`, 'success');
+                            showToast(`已清空房间${target}的${result.count}条本地${clearLabelText}`, 'success');
                         } else if (!result.count) {
                             resetClear();
                             clearStatus.textContent = '该房间没有此类本地记录。';
                         } else {
                             const changed = Boolean(clearScope);
-                            clearScope = { count: result.count };
-                            clearBtn.textContent = `确认清空 ${result.count.toLocaleString('zh-CN')} 条记录`;
-                            clearStatus.textContent = `${changed ? '记录数量已变化，请重新确认。' : ''}本次将删除房间 ${target} 的全部 ${result.count.toLocaleString('zh-CN')} 条${clearLabelText}，包含筛选结果以外的本地记录。`;
+                            clearScope = { count: result.count, visibleCount: result.visibleCount };
+                            const count = result.count.toLocaleString('zh-CN');
+                            const visible = result.visibleCount.toLocaleString('zh-CN');
+                            clearBtn.textContent = `确认清空${count}条本地记录`;
+                            const explanation = result.count === result.visibleCount ? ''
+                                : `页面合并重复或过滤无效记录后显示${visible}条。`;
+                            clearStatus.textContent = `${changed ? '记录数量已变化，请重新确认。' : ''}本次将删除房间${target}的全部${count}条本地${clearLabelText}，包含筛选结果以外的记录。${explanation}`;
                             cancelClearBtn.hidden = false;
                         }
                     } catch {
@@ -7661,7 +7766,9 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                         el('div', { className: 'rec-user-row' },
                             ...buildUserBadgeNodes(item),
                             userTimelineButton(item, 'rec-user', recordsRoom),
-                            item.uid ? el('span', { className: 'rec-uid' }, `UID${item.uid}`) : null
+                            item.uid ? el('span', { className: 'rec-uid',
+                                title: item.uidInferred ? '根据同房间本次会话的昵称或配对记录补全' : undefined
+                            }, `UID${item.uid}${item.uidInferred ? '（补全）' : ''}`) : null
                         ),
                         isSc
                             ? el('div', { className: 'rec-sc-bubble' }, item.text || '（无文字）')
@@ -7955,7 +8062,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             }
             return el('button', {
                 className: `${className} timeline-user`, type: 'button',
-                title: `查看 ${record.user}（UID ${uid}）在本房间的记录`,
+                title: `查看 ${record.user}（UID${uid}）在本房间的记录`,
                 onClick: () => void openUserTimeline(roomId, uid, record.user)
             }, record.user);
         }
@@ -7964,7 +8071,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const pageCount = Math.max(1, Math.ceil(timelineItems.length / TIMELINE_PAGE_SIZE));
             timelinePrev.disabled = timelinePage <= 0;
             timelineNext.disabled = timelinePage + 1 >= pageCount;
-            timelineCount.textContent = timelineItems.length ? `共 ${timelineItems.length} 条 · 第 ${timelinePage + 1}/${pageCount} 页` : '';
+            timelineCount.textContent = timelineItems.length ? `共${timelineItems.length}条·第${timelinePage + 1}/${pageCount}页` : '';
             const start = timelinePage * TIMELINE_PAGE_SIZE;
             const items = timelineItems.slice(start, start + TIMELINE_PAGE_SIZE);
             if (!items.length) {
@@ -7998,7 +8105,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             timelinePage = 0;
             timelineItems = [];
             timelineTitle.textContent = user || '个人记录';
-            timelineScope.textContent = `房间 ${roomId} · UID ${uid} · 本地送礼、大航海、SC 与最近 ${TIMELINE_CHAT_LIMIT} 条匹配弹幕`;
+            timelineScope.textContent = `房间${roomId}·UID${uid}·本地送礼、大航海、SC与最近${TIMELINE_CHAT_LIMIT}条匹配弹幕`;
             timelineCount.textContent = '正在读取…';
             timelineList.replaceChildren();
             timelinePrev.disabled = true;
@@ -8018,7 +8125,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             timelineItems = [...records, ...messages.map(message => ({ ...message, kind: 'chat' }))]
                 .sort((a, b) => b.time - a.time);
             renderTimeline();
-            if (failed) timelineScope.textContent += ' · 读取礼物与 SC 历史失败';
+            if (failed) timelineScope.textContent += '·读取礼物与SC历史失败';
         }
 
         wrap.append(panel, danmakuWin, dictWin, capsule, timelineDialog);
@@ -8432,8 +8539,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             if (!force && (dmWinPaused || !isDmNearBottom())) {
                 dmPendingCount = delta;
                 dmNewBanner.textContent = dmWinPaused
-                    ? `暂停期间收到 ${delta} 条弹幕，点击恢复`
-                    : `新收到 ${delta} 条弹幕，点击回到最新`;
+                    ? `暂停期间收到${delta}条弹幕，点击恢复`
+                    : `↓有${delta}条新弹幕，点击回到最下方`;
                 dmNewBanner.hidden = false;
                 return;
             }
@@ -8460,10 +8567,10 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 
             if (dmRankFilter) {
                 const remaining = feed.matched < dmRankFilter.expected ? ' · 部分记录已超出缓存或统计规则已更新' : '';
-                dmFootInfo.textContent = `${dmRankFilter.label} · 匹配 ${feed.matched} 条${remaining}`;
+                dmFootInfo.textContent = `${dmRankFilter.label} · 匹配${feed.matched}条${remaining}`;
             } else {
                 const shown = Math.min(DM_FEED_LIMIT, feed.matched);
-                dmFootInfo.textContent = `显示最新 ${shown}/${feed.matched} 条`;
+                dmFootInfo.textContent = `显示最新${shown}/${feed.matched}条`;
             }
 
             if (!append || dmFeedEl.firstElementChild?.classList.contains('empty-hint')) dmFeedEl.replaceChildren();
@@ -8481,10 +8588,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         }
 
         let nextChatRenderAt = 0;
+        let renderedDictionaryRevision = -1;
         function renderChatPane(force = true) {
             if (!IS_LIVE_HOST) return;
             const now = Date.now();
-            if (!force && now < nextChatRenderAt) return;
+            const dictionaryRevision = ChatStatsModule.getDictionaryRevision();
+            if (!force && dictionaryRevision === renderedDictionaryRevision && now < nextChatRenderAt) return;
+            renderedDictionaryRevision = dictionaryRevision;
             nextChatRenderAt = now + 1000;
             const rangeMins = getEffectiveRankRangeMinutes();
             const snap = ChatStatsModule.getSnapshot(rangeMins, rankBoardMode);
@@ -8562,7 +8672,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                                     el('span', { className: `rank-idx${topCls}` }, String(i + 1)),
                                     el('span', { className: 'rank-name' }, item.word)
                                 ),
-                                el('span', { className: 'rank-cnt' }, `${item.count} 条`)
+                                el('span', { className: 'rank-cnt' }, `${item.count}条`)
                             )
                         );
                     });
@@ -8606,7 +8716,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                                     item.image ? nameEl : null,
                                     item.type ? el('span', { className: 'rank-tag', dataset: { type: item.type } }, item.type) : null
                                 ),
-                                el('span', { className: 'rank-cnt' }, `${item.count} 条`)
+                                el('span', { className: 'rank-cnt' }, `${item.count}条`)
                             )
                         );
                     });
