@@ -6,6 +6,10 @@ const { join } = require('node:path');
 const { isSea, getAsset } = require('node:sea');
 const { CONFIG_SCHEMA } = require('./original-config.cjs');
 
+const {mergeEmojis} = require('./emojis.cjs');
+const normalizedName = s => String(s||'').normalize('NFKC').trim().toLowerCase();
+const samePerson = (a,b) => a.uid && b.uid ? a.uid===b.uid : named(a.user) && named(b.user) && normalizedName(a.user)===normalizedName(b.user);
+const normalizeDict = v => [...new Set(v.split(/[\s,，、;；]+/u).map(s=>s.trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-Hans-CN-u-co-pinyin')).join('\n');
 const kinds = ['gift', 'guard', 'sc'];
 const dictKeys = ['toolbox.customWords', 'toolbox.ignoreWords'];
 const defaultSettings = Object.fromEntries(Object.entries(CONFIG_SCHEMA).map(([key, value]) => [key, value.default]));
@@ -70,7 +74,7 @@ function mergeEvent(old, row) {
     for (const key of ['medalName', 'medalLevel', 'medalGuard', 'wealthLevel', 'guardLevel', 'orderId', 'stamp']) {
         if (!row[key] && old[key]) result[key] = old[key];
     }
-    if (!row.emojis?.length && old.emojis?.length) result.emojis = old.emojis;
+    if (row.emojis || old.emojis) result.emojis = mergeEmojis(old.emojis || [], row.emojis || []);
     if (old.priceExact && !row.priceExact) {
         Object.assign(result, { price: old.price, priceExact: true, unit: old.unit, guardCommand: old.guardCommand });
     } else if (row.price == null && old.price != null) {
@@ -87,6 +91,16 @@ class Archive {
         this.statements = new Map();
         this.change = Number(this.one("SELECT value FROM metadata WHERE key='revision'").value);
         this.dataVersion = 0;
+        if (!this.one("SELECT value FROM metadata WHERE key='chat-dedup-161'")) this.atomic(() => {
+            let after='';
+            for (;;) {
+                const rows=this.rows("SELECT key,payload FROM chats WHERE key>? AND key LIKE '%:local:%' ORDER BY key LIMIT 400",after);
+                if (!rows.length) break;
+                for (const raw of rows) if(this.one('SELECT key FROM chats WHERE key=?',raw.key)) this.upsert('chats',dataOf(raw));
+                after=rows.at(-1).key;
+            }
+            this.run("INSERT INTO metadata VALUES ('chat-dedup-161','1')");
+        });
     }
     sql(query) {
         if (!this.statements.has(query)) this.statements.set(query, this.db.prepare(query));
@@ -112,10 +126,17 @@ class Archive {
     canonical(room) {
         return this.one('SELECT room FROM room_aliases WHERE alias=?', room)?.room || room;
     }
+    remember(meta) {
+        if (!roomId(meta?.room)) return;
+        this.run("INSERT INTO anchor_history VALUES (?,?,?,?) ON CONFLICT(room) DO UPDATE SET uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE uid END,anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE anchorName END,lastUsedAt=excluded.lastUsedAt",this.canonical(String(meta.room)),roomId(meta.uid),str(meta.anchorName,200),Date.now());
+    }
+    history() { return this.rows("SELECT * FROM anchor_history ORDER BY lastUsedAt DESC LIMIT 200"); }
+    active(scene, now=Date.now()) { return !!scene && !scene.endedAt && now-(scene.coverage?.at(-1)?.[1]||0)<=60000; }
     watched() { return this.rows('SELECT * FROM monitored_rooms ORDER BY addedAt, room'); }
     watch(meta, enabled = true) {
         this.atomic(() => {
             if (meta.entered !== meta.room) this.addAlias(meta.entered, meta.room);
+            this.remember(meta);
             this.run('INSERT INTO monitored_rooms VALUES (?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=excluded.anchorName, title=excluded.title',
                 meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', Date.now());
         });
@@ -183,15 +204,42 @@ class Archive {
 
         if (table === 'chats') {
             if (!key.startsWith(room + ':dmid:') && !key.startsWith(room + ':local:')) return false;
-            row.emojis = Array.isArray(input.emojis) ? input.emojis.filter(emoji => emoji && typeof emoji === 'object').slice(0, 100) : [];
-            if (present(row.id) && String(row.id).length <= 150) {
-                const canonical = room + ':dmid:' + row.id;
-                if (key.startsWith(room + ':local:')) {
-                    this.run('DELETE FROM chats WHERE key=?', key);
-                    row.sourceKey = key;
-                }
-                key = canonical;
-                row.key = key;
+            row.emojis = mergeEmojis(Array.isArray(input.emojis) ? input.emojis.slice(0,100) : []);
+            const local = k => k.startsWith(room+':local:');
+            const original = key;
+            if (present(row.id) && String(row.id).length <= 150) key = room+':dmid:'+row.id;
+            else key = this.one('SELECT canonical FROM chat_aliases WHERE alias=?',key)?.canonical || key;
+            const own = this.one('SELECT payload FROM chats WHERE key=?',key);
+            const candidates = this.rows('SELECT key,payload FROM chats WHERE room=? AND text=? AND time BETWEEN ? AND ? AND key!=? ORDER BY ABS(time-?),key',room,row.text,time-5000,time+5000,key,time)
+                .filter(x=> (local(key)||local(x.key)) && (local(key)&&local(x.key)?Math.abs(dataOf(x).time-time)<=3000:true) && samePerson(row,dataOf(x)));
+            // Never merge two different platform message IDs. Choose nearest candidate and resolve retries through aliases.
+            const matches = local(key) ? candidates.filter(x=>!local(x.key)) : candidates.filter(x=>local(x.key));
+            const selected = matches[0] || (local(key)?candidates.find(x=>local(x.key)):null);
+            const merged = [];
+            if (original!==key && local(original)) {
+                const previous=this.one('SELECT payload FROM chats WHERE key=?',original);
+                if(previous) merged.push(dataOf(previous));
+            }
+            if (selected) {
+                if (local(key) && !local(selected.key)) {
+                    if (own) merged.push(dataOf(own));
+                    key=selected.key;
+                } else if(local(key)&&local(selected.key)) {
+                    if(own) merged.push(dataOf(own));
+                    key=selected.key;
+                } else merged.push(dataOf(selected));
+            }
+            const canonicalRow=this.one('SELECT payload FROM chats WHERE key=?',key);
+            let combined=merged.reduce((old,x)=>mergeEvent(old,x),null);
+            combined=mergeEvent(combined,row);
+            if(canonicalRow) combined=mergeEvent(dataOf(canonicalRow),combined);
+            Object.assign(row,combined,{key,id:local(key)?'':key.slice((room+':dmid:').length)});
+            if(!local(key)) row.time=canonicalRow?dataOf(canonicalRow).time:local(original)?row.time:time;
+            for(const alias of new Set([original,...merged.map(x=>x.key),...(selected?[selected.key]:[])])) {
+                if(alias===key || !local(alias)) continue;
+                this.run('UPDATE chat_aliases SET canonical=? WHERE canonical=?',key,alias);
+                this.run('INSERT INTO chat_aliases VALUES (?,?) ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical',alias,key);
+                this.run('DELETE FROM chats WHERE key=?',alias);
             }
         } else {
             if (!kinds.includes(row.kind) || !key.startsWith(room + '|' + row.kind + '|')) return false;
@@ -223,7 +271,7 @@ class Archive {
                 else row.key = key = old.key;
             }
         }
-        const built = mergeEvent(dataOf(old), row);
+        const built = table === 'chats' ? row : mergeEvent(dataOf(old), row);
         const payload = JSON.stringify(built);
         if (old?.payload === payload) return true;
         const columns = [key, room, built.sceneId, built.time, built.uid, built.user, built.text];
@@ -248,6 +296,13 @@ class Archive {
                     else rejected.push({ table, index, key: str(row?.key ?? row?.id, 180) });
                 });
             }
+            const delayKeys=['likeClickDelayMinRange','likeClickDelayMaxRange'];
+            const values=this.settings();
+            if(values[delayKeys[0]]>values[delayKeys[1]]) {
+                const last=(batch.settings||[]).filter(x=>delayKeys.includes(x.key)).at(-1);
+                if(last) {const other=delayKeys[1-delayKeys.indexOf(last.key)];
+                    this.run("INSERT INTO settings VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt,author=excluded.author,revision=excluded.revision",other,JSON.stringify(values[last.key]),Date.now(),'desktop',++this.change);}
+            }
         });
         if (Object.values(counts).some(Boolean)) this.dataVersion++;
         return { counts, rejected, revision: this.change };
@@ -256,7 +311,7 @@ class Archive {
         const key = row?.key;
         const old = typeof key === 'string' ? this.one('SELECT * FROM ' + table + ' WHERE key=?', key) : null;
         const value = table === 'settings' ? validSetting(key, row?.value)
-            : dictKeys.includes(key) && typeof row?.value === 'string' && row.value.length <= 65536 ? row.value : undefined;
+            : dictKeys.includes(key) && typeof row?.value === 'string' && row.value.length <= 65536 ? normalizeDict(row.value) : undefined;
         const author = str(row?.author || 'desktop', 80);
         const updatedAt = Math.min(millis(row?.updatedAt) || Date.now(), Date.now() + 120000);
         if (value === undefined) return false;
@@ -270,7 +325,7 @@ class Archive {
     }
     dictionary() {
         return { ...Object.fromEntries(dictKeys.map(key => [key, ''])),
-            ...Object.fromEntries(this.rows('SELECT key,value FROM custom_dict').map(row => [row.key, JSON.parse(row.value)])) };
+            ...Object.fromEntries(this.rows('SELECT key,value FROM custom_dict').map(row => [row.key, normalizeDict(JSON.parse(row.value))])) };
     }
     pull(since) {
         const queries = ['scenes', 'settings', 'custom_dict'].map(table => this.rows('SELECT * FROM ' + table + ' WHERE revision>? ORDER BY revision LIMIT 251', since)
@@ -294,4 +349,4 @@ class Archive {
     close() { this.db.close(); }
 }
 
-module.exports = { Archive, roomId, millis, defaultSettings, dictKeys, rangesUnion, dataOf };
+module.exports = { normalizeDict, Archive, roomId, millis, defaultSettings, dictKeys, rangesUnion, dataOf };

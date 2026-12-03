@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.6.0
-// @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与醒目留言(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
+// @version      1.6.1
+// @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
 // @match        https://space.bilibili.com/*
@@ -69,13 +69,13 @@
         default: true
 记录设置:
     liveRecordsEnabled:
-        title: 启用礼物与醒目留言本地记录
+        title: 启用礼物与SC本地记录
         description: 通过直播消息流自动将礼物与 SC 持久化保存到本浏览器 IndexedDB
         type: checkbox
         default: true
     ignoreFreeGifts:
         title: 忽略免费礼物（小心心 / 辣条 / 灯牌等）
-        description: 开启后仅记录付费金瓜子礼物与醒目留言（默认关闭以记录全部送礼）
+        description: 开启后仅记录付费金瓜子礼物与SC（默认关闭以记录全部送礼）
         type: checkbox
         default: false
 表情增强:
@@ -686,15 +686,15 @@
             }, el('span', { className: 'ub-gem', 'aria-hidden': 'true' }, '✦'), String(badge.wealthLevel)));
         }
         if (badge.medalName && badge.medalLevel > 0) {
-            const gPrefix = badge.medalGuard === 1 ? '总·' : badge.medalGuard === 2 ? '提·' : badge.medalGuard === 3 ? '舰·' : '';
             nodes.push(el('span', {
                 className: `ub-medal ${getMedalTierClass(badge.medalLevel)}`,
                 title: `粉丝勋章：${badge.medalName} Lv.${badge.medalLevel}`
             },
-                el('span', { className: 'ub-medal-name' }, gPrefix + badge.medalName),
+                el('span', { className: 'ub-medal-name' }, badge.medalName),
                 el('span', { className: 'ub-medal-lv' }, String(badge.medalLevel))
             ));
         }
+        if (badge.guardLevel >= 1 && badge.guardLevel <= 3) nodes.push(el("span", {className: "guard-role g" + badge.guardLevel}, ["","总督","提督","舰长"][badge.guardLevel]));
         return nodes;
     }
 
@@ -819,8 +819,8 @@
 
         async function queryGuardInfo(mid) {
             try {
-                const roomData = await requestJson(`https://api.live.bilibili.com/room/v1/Room/get_room_info?uid=${mid}`);
-                const roomId = roomData?.room_id;
+                const roomData = await requestJson(`https://api.live.bilibili.com/room/v1/Room/get_room_info_old?mid=${mid}`);
+                const roomId = roomData?.roomid || roomData?.room_id;
                 if (roomId) {
                     const info = await requestJson(`https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=${roomId}`);
                     if (info) {
@@ -2218,7 +2218,9 @@
             if (same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
             delay = remaining ? 120 : 8000;
         }
+        const host=()=>!IS_LIVE_HOST || isLiveRoomHostFrame();
         async function tick() {
+            if(running&&!host()){timer=null;scheduledAt=0;setTimeout(()=>schedule(0),1500);return;}
             timer = null;
             scheduledAt = 0;
             const connection = pair();
@@ -2240,7 +2242,7 @@
             timer = setTimeout(tick, Math.max(0, next - Date.now()));
         }
         function attach() {
-            if (running) return;
+            if (running || !host()) return;
             running = true;
             for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
                 if (prev !== next) track(entry, next, remote);
@@ -2303,11 +2305,31 @@
                 });
             } else await run();
         }
+        const dmCache=[],dmNodes=new WeakMap();
+        function rememberDanmu(room,parsed){
+            const info=parsed?.info;if(!Array.isArray(info))return;
+            const parse=x=>{try{return typeof x==='string'?JSON.parse(x):x||{};}catch{return {};}};
+            const meta=parse(info[0]?.[15]),extra=parse(meta.extra),data=parsed.data||{};
+            const id=[data.id_str,data.dmid_str,data.dmid,parsed.dmid,extra.dmid_str,extra.dmid,meta.dmid_str,meta.dmid,extra.id_str,parsed.msg_id].find(x=>x&&String(x)!=='0');
+            if(!id)return;
+            const now=Date.now();
+            dmCache.push({room:String(room),uid:String(info[2]?.[0]||''),user:String(info[2]?.[1]||''),text:String(info[1]||extra.content||'').trim(),id:String(id),at:now});
+            while(dmCache.length>500||dmCache[0]&&now-dmCache[0].at>10000)dmCache.shift();
+        }
+        function matchDanmu(room,uid,user,text,row){
+            const previous=row&&dmNodes.get(row);if(previous?.text===text&&previous?.room===room&&previous?.uid===uid)return previous.id;
+            const now=Date.now(),norm=s=>String(s||'').normalize('NFKC').trim().toLowerCase();
+            const i=dmCache.findIndex(d=>!d.used&&now-d.at<=5000&&d.room===String(room)&&d.text===String(text).trim()&&(d.uid&&uid?d.uid===String(uid):norm(d.user)===norm(user)));
+            if(i<0)return '';
+            dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text,id:dmCache[i].id});return dmCache[i].id;
+        }
         function card() {
             const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
+            const pill=el('span',{className:'status-pill'},'未配对');
+            const count=el('small',{},'0 条');
             const details = el('details', { className: 'desktop-sync' });
             const progress = el('progress', { hidden: true });
-            const bind = el('button', { type: 'button', className: 'action-btn', onClick: () => {
+            const bind = el('button', { type: 'button', className: 'btn btn-sm btn-primary', onClick: () => {
                 const input = window.prompt('输入本地桌面端端口', String(pair()?.port || 18765));
                 if (input === null) return;
                 const port = Number(input);
@@ -2321,16 +2343,19 @@
                 show({ text: '正在连接…' });
                 schedule(10);
             } }, '设置端口与 Token');
-            const upload = el('button', { type: 'button', className: 'action-btn',
+            const upload = el('button', { type: 'button', className: 'btn btn-sm btn-blue',
                 onClick: () => { void migrate(); } }, '迁移 IndexedDB 历史');
-            const disconnect = el('button', { type: 'button', className: 'action-btn', onClick: () => {
+            const disconnect = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
                 gmSet(pairingKey, null);
                 show({ text: '等待配对' });
             } }, '解除配对');
-            details.append(el('summary', {}, '本地桌面端同步'), status,
+            details.append(el('summary', {}, '本地桌面端同步',pill,count), status,
                 el('div', { className: 'desktop-sync-actions' }, bind, upload, disconnect), progress);
             const render = current => {
-                status.textContent = current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
+                pill.className='status-pill '+(current.text.startsWith('已连接')?'ok live-dot':pair()?'warn':'');
+                pill.textContent=current.text.startsWith('已连接')?'已连接':pair()?'待连接':'未配对';
+                count.textContent=current.sent+' 条';
+                status.textContent = (pair()?'127.0.0.1:'+pair().port+' · ':'')+current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
                 upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
                 upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';
                 disconnect.disabled = !pair() || current.migrating;
@@ -2342,7 +2367,7 @@
             render(state);
             return details;
         }
-        return { enqueue, success, attach, card, outbox };
+        return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu };
     })();
 
     const LiveArchive = (() => {
@@ -3212,7 +3237,7 @@
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
                 guardLevel: badge.guardLevel,
-                id: row.getAttribute('data-dmid') || row.getAttribute('data-msg-id') || '',
+                id: row.getAttribute('data-dmid') || row.getAttribute('data-msg-id') || LocalSyncModule.matchDanmu(room,uid,user,displayText,row) || '',
                 stamp: row.getAttribute('data-timestamp') || ''
             };
         }
@@ -3764,7 +3789,7 @@
     })();
 
     // =========================================================================
-    // 6. 模块四：礼物与醒目留言本地记录（IndexedDB + 免费过滤 + 导出/清空）
+    // 6. 模块四：礼物与SC本地记录（IndexedDB + 免费过滤 + 导出/清空）
     // =========================================================================
     const LiveRecordsModule = (() => {
         const PAGE_SIZE = 50;
@@ -4404,7 +4429,7 @@
                 const typeText = item.kind === 'guard'
                     ? `大航海·${item.text || GUARD_NAMES[item.guardLevel] || '舰长'}`
                     : item.kind === 'sc'
-                    ? '醒目留言'
+                    ? 'SC'
                     : (item.coinType === 'silver' ? '免费礼物' : '礼物');
                 rows.push([
                     room,
@@ -4508,7 +4533,9 @@
             // 从 WS DANMU_MSG 同步提取本房间大航海身份、荣耀等级与粉丝牌，补齐 DOM 缺省字段
             if (/"cmd"\s*:\s*"DANMU_MSG(?:["\:])/.test(body)) {
                 try {
-                    const dm = extractDanmuWsBadges(JSON.parse(body));
+                    const parsed = JSON.parse(body);
+                    LocalSyncModule.rememberDanmu(room,parsed);
+                    const dm = extractDanmuWsBadges(parsed);
                     if (dm) {
                         UserBadgeCache.remember(dm.uid, dm.user, dm, room);
                         ChatStatsModule.resolveGuardFromWs(room, dm);
@@ -5171,11 +5198,20 @@
     // 8. 统一 B站粉蓝毛玻璃 Shadow DOM 控制面板（v1.2.0 视觉重塑版）
     // =========================================================================
     const PANEL_CSS = `
-.desktop-sync { padding: 7px 12px; font-size: 12px; border-bottom: 1px solid var(--border); background: var(--input-bg); }
-.desktop-sync summary { font-weight: 700; cursor: pointer; }
-.desktop-sync .card-sub { margin-top: 4px; }
-.desktop-sync-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
-.desktop-sync progress { width: 100%; }
+.desktop-sync { margin: 6px 10px; padding: 8px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); backdrop-filter: blur(12px); }
+.desktop-sync summary { display:flex; align-items:center; gap:6px; cursor:pointer; font-weight:700; list-style:none; }
+.desktop-sync summary::before { content:"›"; color:var(--blue); font-size:16px; }
+.desktop-sync[open] summary::before { transform:rotate(90deg); }
+.desktop-sync summary .status-pill { margin-left:auto; }
+.desktop-sync .status-pill::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; }
+.desktop-sync .status-pill.ok::before { animation:sync-pulse 2s infinite; }
+@keyframes sync-pulse { 50%{opacity:.45;box-shadow:0 0 0 3px var(--ok-soft);} }
+.desktop-sync .btn-primary { color:#17142a; }
+.desktop-sync .card-sub { margin-top:8px; color:var(--text-2); overflow-wrap:anywhere; }
+.desktop-sync-actions { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+.desktop-sync progress { width:100%; height:6px; border:0; border-radius:9px; overflow:hidden; background:var(--glass-strong); }
+.desktop-sync progress::-webkit-progress-bar { background:var(--glass-strong); }
+.desktop-sync progress::-webkit-progress-value { background:linear-gradient(90deg,var(--pink),var(--blue)); }
 
 :host {
     all: initial;
@@ -6856,7 +6892,7 @@ textarea.input { resize: vertical; min-height: 62px; }
     background: linear-gradient(135deg, rgba(254, 235, 235, 0.96), rgba(254, 243, 199, 0.90));
 }
 
-/* SC 醒目留言 B站官方 6 档配色 (¥30蓝 / ¥50青蓝 / ¥100金黄 / ¥500暖橙 / ¥1000绯红 / ¥2000+深赤红) */
+/* SC SC B站官方 6 档配色 (¥30蓝 / ¥50青蓝 / ¥100金黄 / ¥500暖橙 / ¥1000绯红 / ¥2000+深赤红) */
 .rec-card.sc-t1 {
     border-left-color: #2A60B2;
     border-color: rgba(42, 96, 178, 0.42);
@@ -8411,7 +8447,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         }
 
         // =====================================================================
-        // Tab 3 & Tab 4: 独立「礼物/大航海」与「醒目留言 SC」概览页 + 可停靠/独立实时流窗口
+        // Tab 3 & Tab 4: 独立「礼物/大航海」与「SC SC」概览页 + 可停靠/独立实时流窗口
         // =====================================================================
         const REC_STREAM_LIMIT = 200;
         let recordsRoom = '';
@@ -8473,7 +8509,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const isScBoard = tabId === 'sc';
             const statusPill = el('span', { className: 'status-pill' }, '等待连接');
             const overviewCountVal = el('span', { className: 'rec-overview-val' }, '0条');
-            const overviewCountLbl = el('span', { className: 'rec-overview-lbl' }, isScBoard ? '本场醒目留言' : '本场记录·大航海0');
+            const overviewCountLbl = el('span', { className: 'rec-overview-lbl' }, isScBoard ? '本场SC' : '本场记录·大航海0');
             const overviewMoneyVal = el('span', { className: 'rec-overview-val money' }, '¥0');
             const overviewMoneyLbl = el('span', { className: 'rec-overview-lbl' }, '本场合计金额');
             const summaryStrip = el('div', { className: 'summary-strip' });
@@ -8744,7 +8780,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             );
 
             const clearStatus = el('p', { className: 'card-sub', role: 'status' });
-            const clearLabelText = isScBoard ? '醒目留言记录' : '礼物与大航海记录';
+            const clearLabelText = isScBoard ? 'SC记录' : '礼物与大航海记录';
             const cancelClearBtn = el('button', { className: 'btn btn-sm', type: 'button', hidden: true }, '取消');
 
             function resetClear() {
@@ -9082,7 +9118,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     boardYuan += recordPriceValue(item);
                 }
                 overviewCountVal.textContent = `${boardAll.length}条`;
-                overviewCountLbl.textContent = isScBoard ? '本场醒目留言' : `本场记录·大航海${boardGuards}`;
+                overviewCountLbl.textContent = isScBoard ? '本场SC' : `本场记录·大航海${boardGuards}`;
                 overviewMoneyVal.textContent = formatYuan(boardYuan) || '¥0';
                 overviewMoneyLbl.textContent = boardAll.some(x => x.possibleDuplicate) ? '本场合计·含疑似重复' : '本场合计金额';
                 updateLauncherBtn(boardAll.length);
@@ -9098,7 +9134,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     totalYuan += recordPriceValue(item);
                 }
                 const leftSummary = isScBoard
-                    ? `匹配${list.length}条醒目留言`
+                    ? `匹配${list.length}条SC`
                     : `匹配${list.length}条·大航海${guardCount}`;
                 summaryStrip.replaceChildren(
                     el('span', {}, leftSummary),
@@ -9269,7 +9305,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             tabId: 'sc',
             winId: 'sc-win',
             winTitle: '实时SC窗口',
-            cardTitle: '醒目留言(SC)记录',
+            cardTitle: 'SC(SC)记录',
             allowedKinds: ['sc'],
             subTabs: null,
             amountPresets: [[0, '全部金额'], [30, '≥¥30'], [50, '≥¥50'], [100, '≥¥100'], [500, '≥¥500']],
@@ -9281,10 +9317,10 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 ['#E54D4D', '¥1000+'],
                 ['#AB1A32', '¥2000+']
             ],
-            searchPlaceholder: '搜索醒目留言内容关键词、用户名或UID…',
-            exportPrefix: 'B站醒目留言SC',
+            searchPlaceholder: '搜索SC内容关键词、用户名或UID…',
+            exportPrefix: 'B站SCSC',
             clearLabel: '清空SC',
-            emptyAllText: '本场直播暂无醒目留言(SC)记录。',
+            emptyAllText: '本场直播暂无SC(SC)记录。',
             footerNote: '支持按留言正文关键词、用户昵称或UID在本场搜索；清空SC不影响礼物。',
             extraSettingsCard: null
         });
@@ -11142,7 +11178,6 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const names = ['', '总督', '提督', '舰长'];
             return el('div', { className: guard ? `feed-line guard-${guard}` : 'feed-line' },
                 el('span', { className: 'feed-time' }, formatClock(record.time)),
-                guard ? el('span', { className: `guard-role g${guard}` }, names[guard]) : null,
                 ...buildUserBadgeNodes(record),
                 record.user ? userTimelineButton(record, 'feed-user', dmRoom) : null,
                 record.uid ? el('span', { className: 'feed-uid' }, `UID${record.uid}`) : null,
@@ -11392,7 +11427,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                         showToast(`已刷新，本场礼物与大航海共${giftCount}条`, 'info');
                     } else if (sourceTab === 'sc') {
                         const scCount = all.filter(x => x.kind === 'sc').length;
-                        showToast(`已刷新，本场醒目留言共${scCount}条`, 'info');
+                        showToast(`已刷新，本场SC共${scCount}条`, 'info');
                     } else {
                         showToast(`已刷新，本场共${all.length}条记录`, 'info');
                     }
@@ -11402,7 +11437,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 recordsAllCache = [];
                 giftBoard.setError();
                 scBoard.setError();
-                console.warn(LOG_PREFIX, '读取礼物与醒目留言记录失败', error);
+                console.warn(LOG_PREFIX, '读取礼物与SC记录失败', error);
             } finally {
                 if (request === recordsRequest) {
                     recordsLoading = false;
@@ -11736,7 +11771,6 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
     }
 
     function bootDomFeatures() {
-        if (IS_TOP_WINDOW || isLiveRoomHostFrame()) LocalSyncModule.attach();
         if (IS_LIVE_HOST) {
             const tryStartLive = () => {
                 if (!isLiveRoomHostFrame()) {
@@ -11744,6 +11778,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     AutoLikeModule.syncRoom();
                     return;
                 }
+                LocalSyncModule.attach();
                 AutoLikeModule.start();
                 ChatStatsModule.start();
                 LiveRecordsModule.startDomFallback();
@@ -11757,6 +11792,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             setTimeout(tryStartLive, 1200);
             setTimeout(tryStartLive, 3500);
         } else if (IS_TOP_WINDOW) {
+            LocalSyncModule.attach();
             panelApi = mountControlPanel();
             rebuildMenuCommands();
         }

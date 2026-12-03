@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS chats (
 );
 CREATE INDEX IF NOT EXISTS chats_room_time ON chats(room, time, key);
 CREATE INDEX IF NOT EXISTS chats_room_scene_time ON chats(room, sceneId, time, key);
+CREATE INDEX IF NOT EXISTS chats_room_text_time ON chats(room,text,time);
+CREATE TABLE IF NOT EXISTS chat_aliases (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_aliases_target ON chat_aliases(canonical);
+CREATE TABLE IF NOT EXISTS anchor_history (room TEXT PRIMARY KEY, uid TEXT NOT NULL DEFAULT '', anchorName TEXT NOT NULL DEFAULT '', lastUsedAt INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chats_room_uid_time ON chats(room, uid, time, key);
 
 CREATE TABLE IF NOT EXISTS records (

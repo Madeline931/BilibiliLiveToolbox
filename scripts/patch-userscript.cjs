@@ -11,7 +11,7 @@ function replace(before, after) {
     if (index === -1 || js.indexOf(before, index + 1) !== -1) throw Error('Userscript anchor not unique: ' + before.slice(0, 100));
     js = js.slice(0, index) + after + js.slice(index + before.length);
 }
-replace('// @version      1.5.3', '// @version      1.6.0');
+replace('// @version      1.5.3', '// @version      1.6.1');
 replace('// @grant        GM_addStyle', '// @grant        GM_addStyle\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// @connect      localhost');
 
 replace('    const LiveArchive = (() => {', bridge + '\n\n    const LiveArchive = (() => {');
@@ -37,16 +37,35 @@ replace('                                    store.put({ ...record, price: exist
 '                                    commit({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });\n                                } else {\n                                    commit(record);\n                                }\n                            };\n                        } else {\n                            commit(record);');
 replace('coinType, price, bagValued: isBagValued\n', 'coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true\n');
 replace('bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text))', 'bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId');
-replace('    function bootDomFeatures() {\n        if (IS_LIVE_HOST)', '    function bootDomFeatures() {\n        if (IS_TOP_WINDOW || isLiveRoomHostFrame()) LocalSyncModule.attach();\n        if (IS_LIVE_HOST)');
+replace('                AutoLikeModule.start();','                LocalSyncModule.attach();\n                AutoLikeModule.start();');
+replace('        } else if (IS_TOP_WINDOW) {\n            panelApi = mountControlPanel();','        } else if (IS_TOP_WINDOW) {\n            LocalSyncModule.attach();\n            panelApi = mountControlPanel();');
+replace("            const gPrefix = badge.medalGuard === 1 ? '总·' : badge.medalGuard === 2 ? '提·' : badge.medalGuard === 3 ? '舰·' : '';\n",'');
+replace('gPrefix + badge.medalName','badge.medalName');
+replace('        return nodes;\n    }\n\n    function formatMedalCsv','        if (badge.guardLevel >= 1 && badge.guardLevel <= 3) nodes.push(el("span", {className: "guard-role g" + badge.guardLevel}, ["","总督","提督","舰长"][badge.guardLevel]));\n        return nodes;\n    }\n\n    function formatMedalCsv');
+replace("                guard ? el('span', { className: \`guard-role g\${guard}\` }, names[guard]) : null,\n",'');
+replace("id: row.getAttribute('data-dmid') || row.getAttribute('data-msg-id') || '',","id: row.getAttribute('data-dmid') || row.getAttribute('data-msg-id') || LocalSyncModule.matchDanmu(room,uid,user,displayText,row) || '',");
+replace('const dm = extractDanmuWsBadges(JSON.parse(body));','const parsed = JSON.parse(body);\n                    LocalSyncModule.rememberDanmu(room,parsed);\n                    const dm = extractDanmuWsBadges(parsed);');
+js=js.replace(/醒目留言/g,'SC');
+js=js.replace('room/v1/Room/get_room_info?uid=', 'room/v1/Room/get_room_info_old?mid=').replace('const roomId = roomData?.room_id;', 'const roomId = roomData?.roomid || roomData?.room_id;');
+js=js.replace(/!used.has\(candidate\) && \[candidate.id, candidate.rawName\]/g,'[candidate.id, candidate.rawName]');
 replace("        const panel = el('section', {", "        const localSyncCard = LocalSyncModule.card();\n        const panel = el('section', {");
 replace('        function mountHost() {', '        panel.insertBefore(localSyncCard, panel.children[2] || null);\n\n        function mountHost() {');
 const quote = String.fromCharCode(96);
 const style = [
-    '.desktop-sync { padding: 7px 12px; font-size: 12px; border-bottom: 1px solid var(--border); background: var(--input-bg); }',
-    '.desktop-sync summary { font-weight: 700; cursor: pointer; }',
-    '.desktop-sync .card-sub { margin-top: 4px; }',
-    '.desktop-sync-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }',
-    '.desktop-sync progress { width: 100%; }'
+    '.desktop-sync { margin: 6px 10px; padding: 8px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); backdrop-filter: blur(12px); }',
+    '.desktop-sync summary { display:flex; align-items:center; gap:6px; cursor:pointer; font-weight:700; list-style:none; }',
+    '.desktop-sync summary::before { content:"›"; color:var(--blue); font-size:16px; }',
+    '.desktop-sync[open] summary::before { transform:rotate(90deg); }',
+    '.desktop-sync summary .status-pill { margin-left:auto; }',
+    '.desktop-sync .status-pill::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; }',
+    '.desktop-sync .status-pill.ok::before { animation:sync-pulse 2s infinite; }',
+    '@keyframes sync-pulse { 50%{opacity:.45;box-shadow:0 0 0 3px var(--ok-soft);} }',
+    '.desktop-sync .btn-primary { color:#17142a; }',
+    '.desktop-sync .card-sub { margin-top:8px; color:var(--text-2); overflow-wrap:anywhere; }',
+    '.desktop-sync-actions { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }',
+    '.desktop-sync progress { width:100%; height:6px; border:0; border-radius:9px; overflow:hidden; background:var(--glass-strong); }',
+    '.desktop-sync progress::-webkit-progress-bar { background:var(--glass-strong); }',
+    '.desktop-sync progress::-webkit-progress-value { background:linear-gradient(90deg,var(--pink),var(--blue)); }'
 ].join('\n');
 replace('    const PANEL_CSS = ' + quote, '    const PANEL_CSS = ' + quote + '\n' + style + '\n');
 writeFileSync(process.argv[3] || join(__dirname, '..', 'bilibili-live-toolbox.user.js'), js);

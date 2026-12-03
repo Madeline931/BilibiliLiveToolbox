@@ -22,7 +22,7 @@
     <div class="sidebar-section">
       <h2>监测房间 <span id="room-count" class="muted"></span></h2>
       <form id="room-form">
-        <input name="room" aria-label="添加房间号" placeholder="输入直播间号" inputmode="numeric" required pattern="[0-9]+">
+        <input name="room" autocomplete="off" aria-label="添加房间号" placeholder="输入直播间号" inputmode="numeric" required pattern="[0-9]+">
         <button class="primary square" aria-label="添加房间">＋</button>
       </form>
       <div id="room-list"></div>
@@ -50,11 +50,11 @@
         <button id="pause">暂停刷新</button>
       </div>
       <div class="streams">
-        <article class="glass stream"><h2>实时弹幕</h2><div id="live-chats" class="feed" aria-live="off"></div></article>
+        <article class="glass stream"><h2>实时弹幕</h2><div class="feed-wrap"><div id="live-chats" class="feed" aria-live="off"></div><button id="live-chats-jump" class="feed-jump" hidden>↓ 回到底部</button></div></article>
         <article class="glass stream">
-          <div class="section-head"><h2 id="record-title">礼物与大航海</h2><select id="live-amount" aria-label="金额分档"></select></div>
-          <div class="toggle-group" id="live-kind" aria-label="记录类型"><button data-kind="gifts" class="selected">礼物与大航海</button><button data-kind="sc">醒目留言</button><button data-kind="">全部</button></div>
-          <div id="live-records" class="feed" aria-live="off"></div>
+          <div class="section-head"><h2 id="record-title">礼物与大航海</h2><select id="live-amount" aria-label="金额分档"></select><span id="live-custom" class="amount-custom" hidden><label>最低 ¥ <input id="live-min" type="number" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="live-max" type="number" min="0" step="0.01" placeholder="不限"></label></span></div>
+          <div class="toggle-group" id="live-kind" aria-label="记录类型"><button data-kind="gifts" class="selected">礼物与大航海</button><button data-kind="sc">SC</button><button data-kind="">全部</button></div>
+          <div class="feed-wrap"><div id="live-records" class="feed" aria-live="off"></div><button id="live-records-jump" class="feed-jump" hidden>↓ 回到底部</button></div>
         </article>
       </div>
     </section>
@@ -69,7 +69,7 @@
           <label>开始 <input id="history-from" type="datetime-local"></label><label>结束 <input id="history-to" type="datetime-local"></label>
         </div>
         <p id="coverage" class="muted">选择单场直播可查看采集覆盖率与标题历史。</p>
-        <details id="scene-details" hidden><summary>标题变更与缺失时段</summary><ul id="title-history"></ul><ul id="coverage-gaps"></ul></details>
+        <details id="scene-details" hidden><summary>标题变更与缺失时段</summary><h3>标题记录</h3><ul id="title-history"></ul><h3>采集时段</h3><ul id="coverage-gaps"></ul></details>
       </section>
       <section id="kpis" class="kpis" aria-label="弹幕指标"></section>
       <article class="glass chart-card"><div class="section-head"><h2>近 10 分钟弹幕</h2><span id="chart-meta" class="muted"></span></div><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div></article>
@@ -80,10 +80,10 @@
       <article class="glass history-feed">
         <div class="section-head"><h2>归档记录</h2><div class="toolbar compact"><button id="export-chats">导出弹幕 CSV</button><button id="export-records">导出礼物与 SC CSV</button></div></div>
         <div class="toolbar"><input id="history-q" placeholder="按关键词或观众查询" aria-label="查询归档">
-          <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gifts">礼物与大航海</option><option value="sc">醒目留言</option><option value="records">全部礼物与 SC</option></select>
-          <select id="history-amount" aria-label="归档金额分档"></select>
+          <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gifts">礼物与大航海</option><option value="sc">SC</option><option value="records">全部礼物与 SC</option></select>
+          <select id="history-amount" aria-label="归档金额分档"></select><span id="history-custom" class="amount-custom" hidden><label>最低 ¥ <input id="history-min" type="number" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="history-max" type="number" min="0" step="0.01" placeholder="不限"></label></span>
           <button id="clear-rank" hidden>取消榜单筛选</button></div>
-        <div id="archive-feed" class="feed"></div><button id="archive-more" hidden>加载更早记录</button>
+        <div id="archive-feed" class="feed"></div><div class="toolbar compact"><button id="archive-more" hidden>加载更早</button><button id="archive-newer" hidden>加载更晚</button><button id="archive-order">正序 ↓</button></div>
       </article>
     </section>
     <section id="dictionary" class="view" hidden>
@@ -91,7 +91,7 @@
         <div class="section-head"><h2>全局词库</h2><span id="dict-size" class="muted"></span></div>
         <form id="dict-add" class="toolbar compact">
           <select name="kind" aria-label="词条类型"><option value="0">专属保留词</option><option value="1">屏蔽忽略词</option></select>
-          <input name="word" required maxlength="24" placeholder="输入一个词条" aria-label="词条">
+          <input name="word" required maxlength="65536" placeholder="输入词条，逗号分隔" aria-label="词条">
           <button class="primary">添加词条</button>
         </form>
         <div id="dict-index" class="letters" aria-label="词库首字母跳转"></div>
@@ -106,7 +106,7 @@
     <section id="emotes" class="view" hidden>
       <form id="emote-search" class="glass"><h2>粉丝团与充电表情</h2>
         <div class="toolbar"><select name="by" aria-label="查询类型"><option value="room">直播间号</option><option value="uid">主播 UID</option></select>
-        <input name="value" placeholder="请输入编号" aria-label="房间号或主播 UID" inputmode="numeric" pattern="[0-9]+" required>
+        <input name="value" autocomplete="off" placeholder="请输入编号" aria-label="房间号或主播 UID" inputmode="numeric" pattern="[0-9]+" required>
         <button class="primary">查询表情</button></div>
       </form>
       <div id="emote-results"></div>
@@ -135,7 +135,7 @@
   <dialog id="timeline-dialog">
     <div class="section-head"><h2 id="timeline-title">个人时间轴</h2><button data-close="timeline-dialog" aria-label="关闭">×</button></div>
     <label><input id="timeline-all" type="checkbox"> 跨房间与场次查询</label>
-    <div id="timeline-items" class="feed"></div><button id="timeline-more" hidden>加载更早记录</button>
+    <div id="timeline-items" class="feed"></div><div class="toolbar compact"><button id="timeline-more" hidden>加载更早</button><button id="timeline-newer" hidden>加载更晚</button><button id="timeline-order">正序 ↓</button></div>
   </dialog>
   <dialog id="account-dialog">
     <div class="section-head"><h2>B 站账号</h2><button data-close="account-dialog" aria-label="关闭">×</button></div>

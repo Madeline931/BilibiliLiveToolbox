@@ -43,14 +43,14 @@ test('patched v2 IndexedDB upgrades without loss, offline queue survives reload,
     let offline=false;
     const source=readFileSync(join(__dirname,'..','bilibili-live-toolbox.user.js'),'utf8');
     let body=source.slice(source.indexOf('    const LocalSyncModule = (() => {'),source.indexOf('    const ChatStatsModule = (() => {'));
-    body=body.replace('return { enqueue, success, attach, card, outbox };','return { enqueue, success, attach, card, outbox, tick, migrate };')
+    body=body.replace('return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu };','return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu, tick, migrate };')
         .replace('return { open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,','return { saveScene, adoptPending, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,');
     function harness(){
         watchers.clear();
         const ctx={indexedDB,IDBKeyRange,crypto:globalThis.crypto,CONFIG_SCHEMA,gmGet,gmSet,
             gmWatch:(key,fn)=>{if(!watchers.has(key))watchers.set(key,[]);watchers.get(key).push(fn);},
             Config:{get:key=>gmGet(CONFIG_SCHEMA[key].key,CONFIG_SCHEMA[key].default),set:(key,val)=>gmSet(CONFIG_SCHEMA[key].key,val)},
-            sanitizeConfigValue:(_key,val)=>val,IS_LIVE_HOST:true,window:{addEventListener(){}},document:{addEventListener(){}},navigator:{},
+            sanitizeConfigValue:(_key,val)=>val,IS_LIVE_HOST:true,isLiveRoomHostFrame:()=>true,window:{addEventListener(){}},document:{addEventListener(){}},navigator:{},
             queueMicrotask,setTimeout:()=>1,clearTimeout(){},notifyUI(){},console,LOG_PREFIX:'test',
             GM_xmlhttpRequest(opts){
                 if(offline){queueMicrotask(opts.onerror);return;}

@@ -14,24 +14,14 @@ const pageSize = p => Math.min(1000, Math.max(1, Math.floor(Number(p.get('limit'
 
 function csvValues(row, chat) {
     if (chat) return [row.room, new Date(row.time).toISOString(), row.user, row.uid,
-        guardNames[row.guardLevel] || '普通', level(row), medal(row), row.text, (row.emojis || []).map(e => e.name).join(' ')];
+        guardNames[row.guardLevel] || '普通', level(row), medal(row), row.text, (row.emojis || []).map(e => cleanName(e.name||e.rawName)).join(' ')];
     const recordType = row.kind === 'guard' ? '大航海·' + (row.text || guardNames[row.guardLevel] || '舰长')
-        : row.kind === 'sc' ? '醒目留言' : row.coinType === 'silver' ? '免费礼物' : '礼物';
+        : row.kind === 'sc' ? 'SC' : row.coinType === 'silver' ? '免费礼物' : '礼物';
     return [row.room, new Date(row.time).toISOString(), recordType, row.user, row.uid,
         level(row), medal(row), row.text, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
 }
 
-function emojiKey(emoji) {
-    if (emoji.id) return 'id:' + String(emoji.id).replace(/^\[|\]$/g, '').toLowerCase();
-    if (emoji.image) {
-        try {
-            const url = new URL(emoji.image, 'https://live.bilibili.com/');
-            if (/(^|\.)hdslb\.com$/i.test(url.hostname)) return 'image:hdslb.com' + url.pathname.replace(/@[^/]+$/, '');
-            return 'image:' + url.href;
-        } catch { /* use name */ }
-    }
-    return 'name:' + (emoji.name || '表情');
-}
+const {emojiKey,cleanName,cleanId,normalize} = require('./emojis.cjs');
 
 function scope(params, table, filters = true) {
     const clauses = [];
@@ -57,8 +47,11 @@ function scope(params, table, filters = true) {
             if (['gift','guard','sc'].includes(kind)) add('kind=?', kind);
             if (kind === 'gifts') add("kind IN ('gift','guard')");
             const lower = params.get('min'), upper = params.get('max');
-            if (lower != null && Number.isFinite(Number(lower))) add('price>=?', Number(lower));
-            if (upper != null && Number.isFinite(Number(upper))) add('price<?', Number(upper));
+            if (params.get('free')==='1') add("(kind='gift' AND (price=0 OR price IS NULL))");
+            else {
+                if (lower != null && lower.trim() !== '' && Number.isFinite(Number(lower))) add('price>=?', Number(lower));
+                if (upper != null && upper.trim() !== '' && Number.isFinite(Number(upper))) add(params.get('maxInclusive')==='1'?'price<=?':'price<?', Number(upper));
+            }
         }
     }
     return { where: clauses.length ? ' WHERE ' + clauses.join(' AND ') : '', args };
@@ -89,18 +82,26 @@ class Queries {
         this.wordCache.set(row.text, result);
         return result;
     }
+    matchRank(row, rank, aliases=this.emojiAliases) {
+        if (!rank) return true;
+        const target=rank.slice(2);
+        if(rank.startsWith('w:')) return this.tokens(row).includes(target);
+        if(rank.startsWith('e:')) return (row.emojis||[]).some(e=>emojiKey(e)===target || (e.id && 'id:'+cleanId(e.id)===target) || 'name:'+cleanName(e.name||e.rawName).toLowerCase()===target || aliases?.get(emojiKey(e))===target);
+        return true;
+    }
     page(table, params) {
         const { where, args } = scope(params, table);
-        const before = millis(params.get('before'));
-        const page = before ? (where ? ' AND ' : ' WHERE ') + '(time,key)<(?,?)' : '';
-        if (before) args.push(before, params.get('beforeKey') || '\uffff');
+        const asc=params.get('order')==='asc';
+        const before = millis(params.get('before')), after=millis(params.get('after'));
+        const page = before || after ? (where ? ' AND ' : ' WHERE ') + (before?'(time,key)<(?,?)':'(time,key)>(?,?)') : '';
+        if (before || after) args.push(before||after, params.get(before?'beforeKey':'afterKey') || (before?'\uffff':''));
         const rank = table === 'chats' ? params.get('rank') : null;
         const limit = pageSize(params);
         const items = [];
         let visited = 0;
         let cursor = null;
-        if (rank) this.dictionary();
-        const statement = this.archive.sql('SELECT payload FROM ' + table + where + page + ' ORDER BY time DESC,key DESC LIMIT ?');
+        if (rank) {this.dictionary(); if(rank.startsWith('e:')) this.ranks(params);}
+        const statement = this.archive.sql('SELECT payload FROM ' + table + where + page + ' ORDER BY time '+(asc?'ASC,key ASC':'DESC,key DESC')+' LIMIT ?');
         for (const raw of statement.iterate(...args, rank ? 30001 : limit + 1)) {
             const row = dataOf(raw);
             if (items.length === limit || ++visited > 30000) {
@@ -108,11 +109,8 @@ class Queries {
                 return { items, next: cursor ? [cursor.time, cursor.key] : null };
             }
             cursor = row;
-            if (rank) {
-                const target = rank.slice(2);
-                if (rank.startsWith('w:') && !this.tokens(row).includes(target)) continue;
-                if (rank.startsWith('e:') && !row.emojis.some(emoji => emojiKey(emoji) === target)) continue;
-            }
+            if(!this.matchRank(row,rank)) continue;
+            if(row.emojis) row.emojis=row.emojis.map(normalize);
             items.push(row);
         }
         return { items, next: null };
@@ -121,7 +119,7 @@ class Queries {
         const chat = this.page('chats', params);
         const rec = this.page('records', params);
         const rows = [...chat.items.map(row => ({ ...row, kind: 'chat' })), ...rec.items]
-            .sort((a, b) => b.time - a.time || (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
+            .sort((a,b)=>(params.get('order')==='asc'?1:-1)*(a.time-b.time||(a.key<b.key?-1:a.key>b.key?1:0)));
         const items = rows.slice(0, pageSize(params));
         const last = items.at(-1);
         return { items, next: last && (rows.length > items.length || chat.next || rec.next) ? [last.time, last.key] : null };
@@ -130,7 +128,7 @@ class Queries {
         const ranked = new URLSearchParams(params);
         ranked.delete('q');
         const window = params.get('window');
-        if (['5','10','30'].includes(window)) ranked.set('from', Math.max(millis(params.get('from')), end - Number(window) * 60000));
+        if (['5','10','30'].includes(window)) {ranked.set('from', Math.max(millis(params.get('from')), end - Number(window) * 60000));ranked.set('to',end);}
         return ranked;
     }
     stats(params, now = Date.now()) {
@@ -138,7 +136,9 @@ class Queries {
         const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT CASE WHEN uid!='' THEN 'uid:'||uid WHEN user!='' THEN 'name:'||user END) AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
         const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(price),0) AS totalYuan FROM records" + where, ...args);
         const scene = params.get('scene') ? dataOf(this.archive.one('SELECT payload FROM scenes WHERE id=?', params.get('scene'))) : null;
-        const end = millis(params.get('to')) || scene?.endedAt || now;
+        const latestScene=scene || (params.get('room')?this.archive.scenes(params.get('room'))[0]:null);
+        const active=this.archive.active(latestScene,now);
+        const end = millis(params.get('to')) || (active?now:scene?.endedAt || scene?.lastLiveAt || count.latest || latestScene?.lastLiveAt || now);
         const bucket = Math.floor(end / 60000) * 60000;
         const since = bucket - 9 * 60000;
         const bins = Array.from({ length: 10 }, (_unused, index) => ({ at: since + index * 60000, count: 0 }));
@@ -153,26 +153,33 @@ class Queries {
             rankFrom: millis(ranked.get('from')), rankTo: millis(ranked.get('to')) };
     }
     coverage(scene, end) {
-        const stop = scene.endedAt || end;
-        let cursor = scene.startedAt;
-        let covered = 0;
-        const gaps = [];
-        const intervals = rangesUnion(scene.coverage || []);
-        for (const [rawFrom, rawTo] of intervals) {
-            const from = Math.max(rawFrom, scene.startedAt), to = Math.min(rawTo, stop);
-            if (to <= from) continue;
-            if (from > cursor) gaps.push([cursor, from]);
-            covered += to - from;
-            cursor = to;
+        const stop=scene.endedAt||end;
+        const ranges=[];
+        for(const [a,b] of rangesUnion(scene.coverage||[])) {
+            const from=Math.max(a,scene.startedAt),to=Math.min(b,stop);
+            if(to<from) continue;
+            const last=ranges.at(-1);
+            if(last && from-last[1]<=60000) last[1]=Math.max(last[1],to);
+            else ranges.push([from,to]);
         }
-        if (stop > cursor) gaps.push([cursor, stop]);
-        return { ...scene, gaps, ratio: stop > scene.startedAt ? covered / (stop - scene.startedAt) : 0 };
+        if(ranges.length && !scene.endedAt && stop-ranges.at(-1)[1]<=60000) ranges.at(-1)[1]=stop;
+        const initial=ranges.length && ranges[0][0]>scene.startedAt?[scene.startedAt,ranges[0][0]]:!ranges.length?[scene.startedAt,stop]:null;
+        const gaps=[];
+        for(let i=1;i<ranges.length;i++) if(ranges[i][0]-ranges[i-1][1]>60000) gaps.push([ranges[i-1][1],ranges[i][0]]);
+        if(ranges.length && stop-ranges.at(-1)[1]>60000) gaps.push([ranges.at(-1)[1],stop]);
+        const covered=ranges.reduce((sum,[a,b])=>sum+b-a,0);
+        return {...scene,coverage:ranges,initial,gaps,ratio:stop>scene.startedAt?covered/(stop-scene.startedAt):0};
     }
     ranks(params) {
         this.dictionary();
         const { where, args } = scope(params, 'chats', false);
         const key = JSON.stringify([this.archive.dataVersion, where, args]);
-        if (this.rankCache.has(key)) return this.rankCache.get(key);
+        if(this.rankCache.has(key)){const cached=this.rankCache.get(key);this.emojiAliases=cached.aliases;return cached.value;}
+        const aliases=new Map();
+        const emojisForRow=row=>row.emojis||[];
+        const statement=this.archive.sql('SELECT payload FROM chats'+where+' ORDER BY time DESC,key DESC LIMIT 300000');
+        for(const raw of statement.iterate(...args)) for(const e of emojisForRow(dataOf(raw))) if(e.image){const k=emojiKey(e);for(const a of [e.id?'id:'+cleanId(e.id):null,'name:'+cleanName(e.name||e.rawName).toLowerCase()]) if(a){if(!aliases.has(a))aliases.set(a,k);else if(aliases.get(a)!==k)aliases.set(a,null);}}
+        this.emojiAliases=aliases;
         const entries = new Map();
         const terms = new Map();
         let sample = 0;
@@ -182,8 +189,9 @@ class Queries {
             for (const word of this.tokens(row)) terms.set(word, (terms.get(word) || 0) + 1);
             const seen = new Set();
             for (const emoji of row.emojis || []) {
-                const key = emojiKey(emoji);
-                if (!entries.has(key)) entries.set(key, { ...emoji, key, count: 0 });
+                const rawKey=emojiKey(emoji);
+                const key=aliases.get(rawKey)||rawKey;
+                if (!entries.has(key)) entries.set(key, { ...normalize(emoji), key, count: 0 });
                 const current = entries.get(key);
                 if (!seen.has(key)) current.count++;
                 if (!current.image && emoji.image) current.image = emoji.image;
@@ -195,11 +203,14 @@ class Queries {
         const emojiRank = [...entries.values()].sort((a, b) => b.count - a.count || String(a.name).localeCompare(String(b.name))).slice(0, 10);
         const value = { sample, wordRank, emojiRank };
         if (this.rankCache.size >= 16) this.rankCache.delete(this.rankCache.keys().next().value);
-        this.rankCache.set(key, value);
+        this.rankCache.set(key, {value,aliases});
         return value;
     }
     async export(table, params, response) {
         const chat = table === 'chats';
+        const rank=chat?params.get('rank'):null;
+        if(rank){this.dictionary();if(rank.startsWith('e:'))this.ranks(params);}
+        const aliases=this.emojiAliases;
         const { where, args } = scope(params, table);
         response.write('\uFEFF' + (chat ? chatColumns : recordColumns).map(cell).join(',') + '\r\n');
         let position = null;
@@ -210,7 +221,9 @@ class Queries {
             if (!rows.length) break;
             const last = rows.at(-1);
             position = [last.time, last.key];
-            const block = rows.map(raw => csvValues(dataOf(raw), chat).map(cell).join(',')).join('\r\n') + '\r\n';
+            const matched=rows.map(dataOf).filter(row=>this.matchRank(row,rank,aliases));
+            if(!matched.length) continue;
+            const block=matched.map(row=>csvValues(row,chat).map(cell).join(',')).join('\r\n')+'\r\n';
             if (!response.write(block)) {
                 const abort = new AbortController();
                 try {

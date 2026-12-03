@@ -1,17 +1,27 @@
 {
   "name": "bilibili-live-toolbox-desktop",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
   "description": "Local Bilibili live archive and ScriptCat bridge",
   "license": "GPL-3.0-only",
-  "engines": { "node": ">=24.8.0" },
+  "engines": {
+    "node": ">=24.8.0"
+  },
   "scripts": {
     "start": "node server/main.cjs --open",
     "test": "node --test --test-isolation=none tests/*.test.cjs",
     "build:sidecar": "node scripts/build-sidecar.cjs",
-    "build:windows": "npm run build:sidecar && tauri build",
+    "build:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1",
     "dev:desktop": "npm run build:sidecar && tauri dev"
   },
-  "dependencies": { "qrcode": "1.5.4", "ws": "8.21.0" },
-  "devDependencies": { "@tauri-apps/cli": "2.13.0", "esbuild": "0.27.7", "postject": "1.0.0-alpha.6", "fake-indexeddb": "6.2.8" }
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "ws": "8.21.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
+    "esbuild": "0.27.7",
+    "postject": "1.0.0-alpha.6",
+    "fake-indexeddb": "6.2.8"
+  }
 }

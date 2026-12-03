@@ -175,7 +175,9 @@
             if (same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
             delay = remaining ? 120 : 8000;
         }
+        const host=()=>!IS_LIVE_HOST || isLiveRoomHostFrame();
         async function tick() {
+            if(running&&!host()){timer=null;scheduledAt=0;setTimeout(()=>schedule(0),1500);return;}
             timer = null;
             scheduledAt = 0;
             const connection = pair();
@@ -197,7 +199,7 @@
             timer = setTimeout(tick, Math.max(0, next - Date.now()));
         }
         function attach() {
-            if (running) return;
+            if (running || !host()) return;
             running = true;
             for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
                 if (prev !== next) track(entry, next, remote);
@@ -260,11 +262,31 @@
                 });
             } else await run();
         }
+        const dmCache=[],dmNodes=new WeakMap();
+        function rememberDanmu(room,parsed){
+            const info=parsed?.info;if(!Array.isArray(info))return;
+            const parse=x=>{try{return typeof x==='string'?JSON.parse(x):x||{};}catch{return {};}};
+            const meta=parse(info[0]?.[15]),extra=parse(meta.extra),data=parsed.data||{};
+            const id=[data.id_str,data.dmid_str,data.dmid,parsed.dmid,extra.dmid_str,extra.dmid,meta.dmid_str,meta.dmid,extra.id_str,parsed.msg_id].find(x=>x&&String(x)!=='0');
+            if(!id)return;
+            const now=Date.now();
+            dmCache.push({room:String(room),uid:String(info[2]?.[0]||''),user:String(info[2]?.[1]||''),text:String(info[1]||extra.content||'').trim(),id:String(id),at:now});
+            while(dmCache.length>500||dmCache[0]&&now-dmCache[0].at>10000)dmCache.shift();
+        }
+        function matchDanmu(room,uid,user,text,row){
+            const previous=row&&dmNodes.get(row);if(previous?.text===text&&previous?.room===room&&previous?.uid===uid)return previous.id;
+            const now=Date.now(),norm=s=>String(s||'').normalize('NFKC').trim().toLowerCase();
+            const i=dmCache.findIndex(d=>!d.used&&now-d.at<=5000&&d.room===String(room)&&d.text===String(text).trim()&&(d.uid&&uid?d.uid===String(uid):norm(d.user)===norm(user)));
+            if(i<0)return '';
+            dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text,id:dmCache[i].id});return dmCache[i].id;
+        }
         function card() {
             const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
+            const pill=el('span',{className:'status-pill'},'未配对');
+            const count=el('small',{},'0 条');
             const details = el('details', { className: 'desktop-sync' });
             const progress = el('progress', { hidden: true });
-            const bind = el('button', { type: 'button', className: 'action-btn', onClick: () => {
+            const bind = el('button', { type: 'button', className: 'btn btn-sm btn-primary', onClick: () => {
                 const input = window.prompt('输入本地桌面端端口', String(pair()?.port || 18765));
                 if (input === null) return;
                 const port = Number(input);
@@ -278,16 +300,19 @@
                 show({ text: '正在连接…' });
                 schedule(10);
             } }, '设置端口与 Token');
-            const upload = el('button', { type: 'button', className: 'action-btn',
+            const upload = el('button', { type: 'button', className: 'btn btn-sm btn-blue',
                 onClick: () => { void migrate(); } }, '迁移 IndexedDB 历史');
-            const disconnect = el('button', { type: 'button', className: 'action-btn', onClick: () => {
+            const disconnect = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
                 gmSet(pairingKey, null);
                 show({ text: '等待配对' });
             } }, '解除配对');
-            details.append(el('summary', {}, '本地桌面端同步'), status,
+            details.append(el('summary', {}, '本地桌面端同步',pill,count), status,
                 el('div', { className: 'desktop-sync-actions' }, bind, upload, disconnect), progress);
             const render = current => {
-                status.textContent = current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
+                pill.className='status-pill '+(current.text.startsWith('已连接')?'ok live-dot':pair()?'warn':'');
+                pill.textContent=current.text.startsWith('已连接')?'已连接':pair()?'待连接':'未配对';
+                count.textContent=current.sent+' 条';
+                status.textContent = (pair()?'127.0.0.1:'+pair().port+' · ':'')+current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
                 upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
                 upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';
                 disconnect.disabled = !pair() || current.migrating;
@@ -299,5 +324,5 @@
             render(state);
             return details;
         }
-        return { enqueue, success, attach, card, outbox };
+        return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu };
     })();

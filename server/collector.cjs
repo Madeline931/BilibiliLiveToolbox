@@ -6,6 +6,7 @@ const { WebSocket } = require('ws');
 const { safeJSON, USER_AGENT } = require('./bilibili.cjs');
 const { createEventParser, extractDanmuWsBadges, timestamp } = require('./original-events.cjs');
 
+const {cleanName,cleanId}=require('./emojis.cjs');
 const maxFrame = 16 * 1024 * 1024;
 const liveCommands = new Set(['LIVE', 'PREPARING', 'ROOM_CHANGE']);
 
@@ -54,7 +55,7 @@ function asObject(value) {
     try { return safeJSON(value); } catch { return {}; }
 }
 
-function decodeChat(room, event, parser) {
+function decodeChat(room, event, parser, catalog = new Map()) {
     const info = event?.info;
     if (!Array.isArray(info)) return null;
     const header = Array.isArray(info[0]) ? info[0] : [];
@@ -66,7 +67,7 @@ function decodeChat(room, event, parser) {
     const user = String(entry[1] || meta.user?.base?.name || own.user || '未知用户');
     const badge = parser.UserBadgeCache.resolve(uid, user, own, room, false);
     const stamp = String(header[4] || extra.timestamp || '');
-    const explicit = [event.data?.dmid_str, event.data?.dmid, event.dmid, extra.dmid_str, extra.dmid, meta.dmid_str, meta.dmid, extra.id_str, event.msg_id]
+    const explicit = [event.data?.id_str, event.data?.dmid_str, event.data?.dmid, event.dmid, extra.dmid_str, extra.dmid, meta.dmid_str, meta.dmid, extra.id_str, event.msg_id]
         .find(value => value != null && !['0',''].includes(String(value)));
     const id = explicit == null ? '' : String(explicit);
     const text = String(info[1] || extra.content || '').trim();
@@ -74,9 +75,9 @@ function decodeChat(room, event, parser) {
     const add = (raw, value = {}) => {
         const candidate = String(value.emoticon_unique || value.id || value.emoji_id || raw || '');
         const emojiId = candidate.replace(/^\[(.*)\]$/, '$1');
-        const name = String(value.emoticon_name || value.emoji || value.name || raw || emojiId || '表情');
+        const name=cleanName(value.emoticon_name||value.emoji||value.name||raw||emojiId||'表情');
         const rawName = String(raw || name);
-        const image = String(value.url || value.img_url || value.emoji_url || '');
+        const image=String(value.url||value.img_url||value.emoji_url||value.image||catalog.get(cleanId(raw))?.image||catalog.get(cleanId(emojiId))?.image||'');
         const type = /^UPOWER_/i.test(emojiId) ? '充电' : /^UP_/i.test(emojiId) ? '粉丝团'
             : /^room_/i.test(emojiId) ? '房间' : '通用';
         const key = (emojiId || rawName).toLowerCase();
@@ -87,7 +88,7 @@ function decodeChat(room, event, parser) {
         if (value && typeof value === 'object') add(raw, value);
     }
     if (header[13]?.url) add(text, header[13]);
-    for (const match of text.matchAll(/\[(?:UPOWER|UP)_\d+_[^\]\n]{1,100}\]/gi)) add(match[0]);
+    for(const match of text.matchAll(/\[[^\]\n]{1,100}\]/g)) if(/^\[(?:UPOWER|UP)_/i.test(match[0])||catalog.has(cleanId(match[0]))) add(match[0],catalog.get(cleanId(match[0]))||{});
     const imageOnly = Boolean(header[13]?.url || extra.emoticon_unique || Number(extra.dm_type) === 1);
     if (!text && !emojiEntries.size) return null;
     const time = timestamp(stamp);
@@ -113,6 +114,8 @@ class RoomWorker {
         this.coveredFrom = 0;
         this.lastFrame = 0;
         this.queue = [];
+        this.catalog=new Map();
+        this.catalogAt=0;
         this.controller = new AbortController();
         this.scene = manager.archive.scenes(this.room)[0];
         this.loop = setInterval(() => void this.refresh(), 20000);
@@ -132,6 +135,7 @@ class RoomWorker {
             meta.title ||= this.entry.title || '';
             meta.anchorName ||= this.entry.anchorName || '';
             this.entry = { ...this.entry, ...meta };
+            if(meta.live) void this.refreshCatalog();
             this.owner.archive.run('UPDATE monitored_rooms SET title=?,anchorName=? WHERE room=?', meta.title, meta.anchorName, this.room);
             if (!meta.live) {
                 this.endScene(this.live ? Date.now() : this.scene?.lastLiveAt);
@@ -182,12 +186,25 @@ class RoomWorker {
         this.phase = this.authenticated ? '采集中' : '等待重连';
         this.owner.change('rooms', this.room);
     }
+    async refreshCatalog() {
+        if(this.catalogLoading||Date.now()-this.catalogAt<300000)return;
+        this.catalogLoading=true;
+        try {const result=await this.owner.bilibili.emotes({room:this.room});
+            for(const group of result.groups) for(const emoji of group.items) {
+                for(const name of [emoji.id,emoji.rawName,emoji.name]) if(name)this.catalog.set(cleanId(name),emoji);
+                const prefix=group.label==='充电'?'UPOWER':group.label==='粉丝团'?'UP':'';
+                if(prefix&&result.uid&&emoji.name)this.catalog.set(cleanId(prefix+'_'+result.uid+'_'+emoji.name),emoji);
+            }
+            if(result.groups.length)this.catalogAt=Date.now();
+        } catch {} finally {this.catalogLoading=false;}
+    }
     async connect() {
         if (this.connecting || this.socket || !this.live || this.controller.signal.aborted) return;
         this.connecting = true;
         this.phase = '正在认证';
         const signal = this.controller.signal;
         try {
+            void this.refreshCatalog();
             const auth = await this.owner.bilibili.danmu(this.room, signal);
             if (signal.aborted || !this.live) return;
             const node = auth.nodes[this.nodeIndex++ % auth.nodes.length];
@@ -255,7 +272,7 @@ class RoomWorker {
             }, 30000);
         } else if (this.authenticated && (op === 3 || op === 5)) {
             this.lastFrame = now;
-            if (op === 5) this.event(safeJSON(body.toString()));
+            if(op===5)try{this.event(safeJSON(body.toString()));}catch(error){this.report(error);}
         }
     }
     event(payload) {
@@ -281,7 +298,7 @@ class RoomWorker {
         if (!this.live) return;
         const sceneId = this.scene?.id || 'unassigned';
         if (command === 'DANMU_MSG') {
-            const chat = decodeChat(this.room, payload, this.parser);
+            const chat = decodeChat(this.room,payload,this.parser,this.catalog);
             if (chat) this.queue.push({ table: 'chats', row: { ...chat, sceneId } });
         } else if (this.owner.config.liveRecordsEnabled) {
             const rows = command === 'SEND_GIFT_V2' ? this.parser.extractSendGiftV2Records(this.room, payload)
@@ -368,8 +385,14 @@ class RoomManager {
         this.change('rooms', room);
     }
     statuses() {
-        return this.archive.watched().map(row => this.workers.get(row.room)?.status() ||
-            { ...row, enabled: Boolean(row.enabled), live: null, phase: '已暂停', error: '' });
+        const watched=new Map(this.archive.watched().map(row=>[row.room,row]));
+        return this.archive.rooms().flatMap(room=>{
+            const row=watched.get(room),worker=this.workers.get(room),scene=this.archive.scenes(room)[0];
+            if(worker && worker.authenticated)return [worker.status()];
+            if(this.archive.active(scene))return [{...row,room,watched:!!row,enabled:!!row?.enabled,live:true,phase:'脚本同步',anchorName:scene.anchorName||row?.anchorName||'',title:scene.title,sceneId:scene.id,error:''}];
+            if(worker)return [worker.status()];
+            return row?[{...row,enabled:!!row.enabled,live:null,phase:'已暂停',error:''}]:[];
+        });
     }
     restart() {
         this.stop();

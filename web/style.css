@@ -109,3 +109,18 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
 #token-form input{width:100%}
 @media(max-width:1080px){body{grid-template-columns:205px minmax(0,1fr)}main{padding:22px 17px 30px}}
 @media(max-width:745px){body{display:block}.sidebar{position:relative;top:0;height:auto;padding:14px;gap:10px}.sidebar nav{display:flex;flex-wrap:wrap}.sidebar-section{padding-top:6px}.sidebar-foot{display:flex;align-items:center;justify-content:space-between}.streams,.settings-grid{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}.topbar{align-items:start}.feed{max-height:420px}}
+
+.feed-wrap{position:relative;min-height:0}
+.feed-jump{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);background:var(--glass);border-color:var(--blue);border-radius:999px;box-shadow:var(--shadow);z-index:2}
+.history-input{position:relative;flex:1;min-width:0}
+.history-input input{width:100%}
+.history-suggestions{position:absolute;top:calc(100% + 4px);left:0;min-width:100%;width:max-content;max-width:280px;z-index:20;display:grid;gap:3px;padding:5px;background:var(--glass);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);backdrop-filter:blur(24px)}
+.history-suggestions button{text-align:left;white-space:normal;border:0;background:transparent;font-size:12px}
+.amount-custom{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:12px}
+.amount-custom input{width:85px;min-height:30px;padding:4px 6px}
+.section-head:has(.amount-custom){flex-wrap:wrap}
+.coverage-chip{display:inline-block;margin:4px;padding:5px 10px;border-radius:999px;background:color-mix(in srgb,var(--ok) 15%,var(--card));color:var(--ok)}
+.coverage-chip.gap{color:var(--gold);background:color-mix(in srgb,var(--gold) 15%,var(--card))}
+.chip-delete{min-height:0;padding:0 3px;margin-left:4px;border:0;background:transparent;color:var(--muted)}
+
+#room-form .history-suggestions{width:100%;max-width:100%}

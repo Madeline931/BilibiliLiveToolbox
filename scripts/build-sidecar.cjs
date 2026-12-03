@@ -30,6 +30,7 @@ async function main() {
     const executable = path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
     const injectOnly = process.argv[2] === '--inject';
     const stage = injectOnly ? path.resolve(process.argv[3]) : fs.mkdtempSync(path.join(project, 'sidecar-build-'));
+    try {
     const bundled = path.join(stage, 'server.cjs');
     const blob = path.join(stage, 'sea.blob');
     if (!injectOnly) {
@@ -49,6 +50,7 @@ async function main() {
     fs.mkdirSync(path.dirname(executable), { recursive: true });
     fs.copyFileSync(candidate, executable);
     console.log('Built ' + executable + ' (' + fs.statSync(executable).size + ' bytes)');
+    } finally { if (!injectOnly) fs.rmSync(stage,{recursive:true,force:true}); }
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

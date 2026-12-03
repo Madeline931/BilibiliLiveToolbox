@@ -1,14 +1,14 @@
-# B 站直播工具箱 v1.6.0
+# B 站直播工具箱 v1.6.1
 
 Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字段、分词、礼物解析及配色实现。
 
 ## 安装与使用
 
-1. 双击 `BilibiliLiveToolbox-1.6.0-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
+1. 双击 `BilibiliLiveToolbox-1.6.1-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
 2. 从开始菜单打开“直播工具箱”。网页端也可访问 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)。
 3. 在左栏添加房间号。可同时开启多个房间。通过“B 站账号”生成登录二维码或手动粘贴自己的 B 站登录 Cookie。登录成功后监控房间自动重连。
 4. 在“联动设置”复制配对 Token。使用脚本猫导入安装目录中的 `bilibili-live-toolbox.user.js`（也可使用单独提供的 JS 文件）。
-5. 确认脚本猫只启用一个同名脚本，在任意直播间打开原控制面板，展开“本地桌面端同步”，点击“设置端口与 Token”，端口填写 18765，再粘贴 Token。
+5. 确认脚本猫只启用一个同名脚本，在任意直播间打开原控制面板，展开“本地桌面端同步”，点击“设置端口与 Token”，端口填写 18765（或 TOOLBOX_PORT 设置的端口），再粘贴 Token。
 6. 点击“迁移 IndexedDB 历史”导入已有的全部浏览器归档。迁移期间可以继续接收直播记录。刷新后可继续未完成的迁移。
 7. 关闭桌面窗口进入托盘。右键托盘图标可以显示窗口、打开网页端或退出程序。
 
@@ -31,10 +31,10 @@ Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字
 
 ## 数据与安全
 
-- 默认服务地址 127.0.0.1:18765，网页与桌面共用 SQLite（WAL）、REST 与 WebSocket。启用局域网时额外开放 18766 端口，需要手动输入配对 Token，应在可信局域网使用。账号管理仍限制在本机。
+- 默认服务地址 127.0.0.1:18765，可在启动前设置 TOOLBOX_PORT（1024–65534），网页与桌面共用 SQLite（WAL）、REST 与 WebSocket。启用局域网时额外开放 18766 端口，需要手动输入配对 Token，应在可信局域网使用。账号管理仍限制在本机。
 - 默认归档目录为 `%LOCALAPPDATA%\BilibiliLiveToolbox`。其中 archive.sqlite 是数据文件，sync-token 为随机配对密钥，account.enc 为加密登录状态。优先 Windows DPAPI，若无法调用 DPAPI，则以独立本地密钥进行 AES-256-GCM 加密。
 - 同一场次覆盖区间合并，标题历史合并，同一 dmid/eventId/orderId 的数据幂等更新。原价上舰记录不能覆盖已保存的实付价。连击汇总在详细礼物记录到达后撤销，避免重复金额。
-- 无平台唯一 ID 的旧记录使用原有备用主键；无法唯一对应时保留记录，金额可能需要通过真实事件核对。没有历史数据的情况下，各榜单为零或空。
+- 双路弹幕按房间、身份、文本和短时间窗口合并：平台 ID 与本地记录 5 秒、本地记录之间 3 秒；不同平台 ID 不合并。旧库打开时一次性清理相同条件的历史重复项。短时间内同身份发送完全相同内容且无平台 ID 仍存在误合并可能。没有历史数据的情况下，各榜单为零或空。
 - 卸载保留归档与账号设置。备份数据库请先退出程序并复制整个数据目录。
 
 ## 本地编译
@@ -47,7 +47,7 @@ npm test
 npm run start
 ```
 
-npm run start 可使用 Node.js 24.8+ 直接打开浏览器模式，默认不必配置 Rust。编译桌面需要 Node.js 24.x、Rust stable、Microsoft C++ Build Tools（Desktop development with C++、Windows SDK）以及 WebView2。以下命令会将服务和资源打入 Node SEA 可执行文件，再用 Tauri v2 打包 NSIS 安装程序：
+npm run start 可使用 Node.js 24.8+ 直接打开浏览器模式。编译桌面需要 Node.js 24.x、Rust stable、Microsoft C++ Build Tools（Windows MSVC 目标）、WebView2 和 NSIS 3.11（makensis.exe 加入 PATH，或设置 NSIS_EXE 为其完整路径）。统一命令：
 
 ```powershell
 npm ci
@@ -55,21 +55,30 @@ npm test
 npm run build:windows
 ```
 
-默认目标为 x86_64-pc-windows-msvc（ARM64 Node 对应 aarch64-pc-windows-msvc）。如需指定其他本机目标，请同时设置 `TOOLBOX_TARGET` 与 Tauri 的 `--target`，Node 架构须一致。安装包一般出现在 `src-tauri/target/release/bundle/nsis` 或相应 target 目录。桌面窗口、内置后端与 WebView2Loader.dll 需要位于同一运行目录（GNU 目标）。
-
-当前交付的 x64 安装包使用 Rust GNU 目标与 Tauri v2.13.0，Node 24.22.3 SEA，通过 NSIS 3.11 生成当前用户安装程序。用户使用时无需安装 Node/Rust 开发环境。自定义安装脚本位于 `scripts/installer.nsi`，使用已生成的运行目录构建：
+该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.1-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
 
 ```powershell
-makensis /DAPP_DIR="C:\path\to\release" /DSOURCE_DIR="C:\path\to\source" /DOUT_FILE="C:\path\to\setup.exe" scripts\installer.nsi
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -OutputDirectory .\dist
 ```
+
+当前交付的 x64 安装包使用 GNU 目标、Tauri v2.13.0、Node 24.22.3 SEA 和 NSIS 3.11。安装后无需 Node/Rust。桌面窗口、后端和 WebView2Loader.dll 位于同一目录。退出托盘后端及网页模式再升级；安装/卸载检测 toolbox-server.exe。单实例桌面壳重复启动唤起原窗口；已有本应用本地网页服务时复用，同时避免误接其他占用端口的服务。
 
 复建脚本同步补丁（如需重新从原始 v1.5.3 应用）：
 
 ```powershell
-node scripts/reuse-original.cjs original-v1.5.3.user.js
 node scripts/patch-userscript.cjs original-v1.5.3.user.js
 node --check bilibili-live-toolbox.user.js
 ```
+
+## v1.6.1 使用体验
+
+- 房间及主播 UID 的输入历史保留数字与主播名称，对应查询模式分别展示。
+- 实时流旧上新下、差分更新、智能吸底；向上浏览时显示新消息回底按钮。脚本猫单路同步也显示实时场次。
+- 历史归档及个人时间轴可切换正序/倒序、加载更早或更晚；场次显示开始、结束或直播中。
+- 表情按图片地址归一，名称清除 UP/UPOWER 包装，重复 token 全部渲染。榜单筛选适用于 CSV。
+- 金额范围支持单边或包含端点的双边筛选；免费包括零和未知价格的礼物。粉丝牌与大航海徽章分离。
+- 标题历史区分初始标题与变更；首次未采集与中途缺失分离，60 秒以内轮询间隔合并。
+- 专属词支持逗号批量、删除、去重、拼音排序；联动点赞上下限联动校验。
 
 ## 联调验收
 

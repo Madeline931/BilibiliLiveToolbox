@@ -76,6 +76,14 @@ function createApp(options = {}) {
         if (room) dirty.get(type).add(room);
     };
     const rooms = new RoomManager(archive, bilibili, change);
+    let authRetry,lastAccount=null;
+    async function refreshAccount() {
+        const before=bilibili.status().account?.uid;
+        await bilibili.initialize();
+        const after=bilibili.status().account?.uid;
+        if(!stopped && after && after!==before && after!==lastAccount){lastAccount=after;rooms.restart();change('rooms');}
+        return bilibili.status();
+    }
     const broadcasts = setInterval(() => {
         for (const [type, affected] of dirty) {
             const payload = JSON.stringify({ type, rooms: [...affected], revision: archive.change });
@@ -185,7 +193,7 @@ function createApp(options = {}) {
             res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
             if (method === 'OPTIONS') { res.writeHead(204).end(); return; }
         }
-        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: '1.6.0' });
+        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: '1.6.1' });
         if (method === 'GET' && Object.hasOwn(assets, path)) {
             const [file, type] = assets[path];
             let contents = isSea() ? getAsset(file, 'utf8') : readFileSync(join(__dirname, '..', 'web', file), 'utf8');
@@ -218,7 +226,7 @@ function createApp(options = {}) {
             return reply(res, result);
         }
         if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
-            rooms: rooms.statuses(), archiveRooms: archive.rooms(), settings: archive.settings(), dictionary: queries.dictionary(),
+            rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
             lastSync, local, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null
         });
         if (method === 'GET' && path === '/api/network') return reply(res, network());
@@ -227,7 +235,7 @@ function createApp(options = {}) {
             if (typeof item.enabled !== 'boolean') throw errorOf('无效的网络开关');
             return reply(res, await setLan(item.enabled));
         }
-        if (method === 'GET' && path === '/api/rooms') return reply(res, { rooms: rooms.statuses(), archiveRooms: archive.rooms() });
+        if (method === 'GET' && path === '/api/rooms') return reply(res, { rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history() });
         if (method === 'POST' && path === '/api/rooms') {
             const item = await body(req);
             if (!roomId(item.room)) throw errorOf('请输入有效的数字房间号');
@@ -262,9 +270,11 @@ function createApp(options = {}) {
             await queries.export(table, params, res);
             return;
         }
-        if (method === 'GET' && path === '/api/emotes') return reply(res, await bilibili.emotes({
-            room: roomId(params.get('room')), uid: roomId(params.get('uid')) }));
-        if (method === 'GET' && path === '/api/account') return reply(res, bilibili.status());
+        if (method === 'GET' && path === '/api/emotes') {
+            const result=await bilibili.emotes({room:roomId(params.get('room')),uid:roomId(params.get('uid'))});
+            archive.remember(result);return reply(res,{...result,anchorHistory:archive.history()});
+        }
+        if (method === 'GET' && path === '/api/account') return reply(res, await refreshAccount());
         if (method === 'POST' && path === '/api/account/qr') return reply(res, await bilibili.qr());
         if (method === 'POST' && path === '/api/account/qr/status') {
             const item = await body(req);
@@ -294,7 +304,9 @@ function createApp(options = {}) {
                 try { await setLan(true); }
                 catch { lan = false; }
             }
-            void Promise.resolve(bilibili.initialize()).catch(() => {}).finally(() => { if (!stopped) rooms.start(); });
+            rooms.start();
+            void refreshAccount().catch(()=>{});
+            authRetry=setInterval(()=>void refreshAccount().catch(()=>{}),30000);authRetry.unref();
             return 'http://127.0.0.1:' + port;
         },
         close() {
@@ -303,6 +315,7 @@ function createApp(options = {}) {
             rooms.stop();
             clearInterval(broadcasts);
             clearInterval(ping);
+            clearInterval(authRetry);
             for (const ws of websocket.clients) ws.terminate();
             websocket.close();
             lanServer?.close();
@@ -327,7 +340,9 @@ function listen(server, port, host) {
 async function main() {
     const app = createApp({ directory: process.env.TOOLBOX_DATA_DIR });
     try {
-        const url = await app.start();
+        const port=Number(process.env.TOOLBOX_PORT||18765);
+        if(!Number.isInteger(port)||port<1024||port>65534)throw Error('TOOLBOX_PORT must be 1024–65534');
+        const url = await app.start(port);
         console.log('TOOLBOX_READY');
         if (process.argv.includes('--open') && process.platform === 'win32') {
             const browser = spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' });
@@ -349,7 +364,7 @@ async function main() {
         }
     } catch (error) {
         app.close();
-        console.error(error.message);
+        console.error(error.code==='EADDRINUSE'?'TOOLBOX_PORT occupied: '+(process.env.TOOLBOX_PORT||18765):error.message);
         process.exitCode = 1;
     }
 }

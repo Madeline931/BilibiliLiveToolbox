@@ -5,6 +5,7 @@ const { existsSync, readFileSync, writeFileSync, renameSync, rmSync } = require(
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const QRCode = require('qrcode');
+const {cleanName}=require('./emojis.cjs');
 const { roomId } = require('./db.cjs');
 
 const WEB = 'https://api.bilibili.com';
@@ -128,9 +129,15 @@ class Bilibili {
         return json.data;
     }
     async initialize() {
-        if (!this.cookies.SESSDATA) return;
-        try { this.account = await this.validate(this.cookies); }
-        catch (error) { this.authError = error.message; }
+        if (!this.cookies.SESSDATA || this.account) return;
+        if(this.initializing) return this.initializing;
+        const cookies=this.cookies;
+        this.initializing=(async()=>{
+            try {const account=await this.validate(cookies);if(this.cookies===cookies){this.account=account;this.authError='';}}
+            catch(error){if(this.cookies===cookies)this.authError=error.message;}
+            finally{this.initializing=null;}
+        })();
+        return this.initializing;
     }
     async validate(cookies) {
         if (!cookies.SESSDATA) throw Error('Cookie 缺少 SESSDATA');
@@ -244,16 +251,29 @@ class Bilibili {
             this.data(query(base + path, { platform: 'pc', room_id: room }), { signal }));
         return (await Promise.allSettled(requests)).filter(result => result.status === 'fulfilled').map(result => result.value);
     }
+    async anchor(uid) {
+        const data=await this.data(query(LIVE+'/room/v1/Room/get_room_info_old',{mid:uid}));
+        const room=roomId(data?.roomid||data?.room_id);
+        if(!room) return null;
+        const meta=await this.room(room).catch(()=>null);
+        return {...meta,room,uid:String(uid),anchorName:meta?.anchorName||data?.uname||''};
+    }
     async guardInfo(uid, room) {
         if (!this.cookies.SESSDATA) return { privilegeType: 0, medalLevel: 0 };
         if (!room) {
-            const data = await this.data(query(LIVE + '/room/v1/Room/get_room_info', { uid })).catch(() => null);
-            room = roomId(data?.room_id);
+            const data=await this.data(query(LIVE+'/room/v1/Room/get_room_info_old',{mid:uid})).catch(()=>null);
+            room=roomId(data?.roomid||data?.room_id);
         }
         if (room) {
             const info = await this.data(query(LIVE + '/xlive/web-room/v1/index/getInfoByUser', { room_id: room })).catch(() => null);
-            if (info) return { privilegeType: Number(info.privilegeType) || 0,
-                medalLevel: Number(info.fans_medal?.level ?? info.fansMedal?.level) || 0 };
+            if(info && (info.privilegeType!=null || info.fans_medal || info.fansMedal)) {
+                const guard={privilegeType:Number(info.privilegeType)||0,medalLevel:Number(info.fans_medal?.level??info.fansMedal?.level)||0};
+                if(guard.privilegeType||guard.medalLevel) return guard;
+                const wall=await this.data(query(LIVE+'/xlive/web-ucenter/user/MedalWall',{up_mid:uid,type:0})).catch(()=>null);
+                if(!wall) return guard;
+                const item=wall.list?.find(e=>String(e?.medal_info?.target_id)===String(uid))?.medal_info;
+                return {privilegeType:Number(item?.guard_level)||0,medalLevel:Number(item?.level)||0};
+            }
         }
         const wall = await this.data(query(LIVE + '/xlive/web-ucenter/user/MedalWall', { up_mid: uid, type: 0 })).catch(() => null);
         if (!wall) return null;
@@ -261,7 +281,7 @@ class Bilibili {
         return { privilegeType: Number(item?.guard_level) || 0, medalLevel: Number(item?.level) || 0 };
     }
     async emotes({ room, uid }) {
-        const meta = room ? await this.room(room) : null;
+        const meta=room?await this.room(room):roomId(uid)?await this.anchor(uid).catch(()=>null):null;
         uid = meta?.uid || uid;
         if (!roomId(uid)) throw Error('请输入房间号或主播 UID');
         const tasks = {
@@ -281,7 +301,7 @@ class Bilibili {
             if (result.status === 'rejected') errors.push({ label, message: result.reason.message });
             else groups.push(...emoteGroups(label, result.value, guard));
         }
-        return { uid, room: meta?.room, groups, errors };
+        return { uid, room: meta?.room, anchorName:meta?.anchorName||'', groups, errors };
     }
 }
 
@@ -292,7 +312,7 @@ function emoteGroups(label, payload, guard = null) {
         const locked = medals.length ? !medals.some(item => item.locked === false || item.locked === 0) : null;
         const items = rights.filter(item => item.right_type === 'emote').flatMap(item => item.list || [])
             .filter(item => typeof item.icon === 'string')
-            .map(item => ({ name: item.name, image: item.icon, locked }));
+            .map(item => ({ name:cleanName(item.name), rawName:item.name,id:item.emoticon_unique||item.id||'',image:item.icon,locked }));
         return items.length ? [{ label, name: '充电表情', items }] : [];
     }
     const out = [];
@@ -312,7 +332,7 @@ function emoteGroups(label, payload, guard = null) {
                         && guard.medalLevel >= level;
                     itemLock = !matched;
                 }
-                return [{ name: title, image, locked: itemLock }];
+                return [{ name:cleanName(title),rawName:row.text||row.emoji||row.emoticon_unique||title,id:row.emoticon_unique||row.emoji_id||row.id||'', image, locked:itemLock }];
             });
             if (items.length) out.push({ label, name: name || label, items: items.slice(0, 400) });
             else for (const row of value) visit(row, name, lock, depth + 1);

@@ -1,6 +1,9 @@
-Unicode True
+﻿Unicode True
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "StrFunc.nsh"
+${StrStr}
+${UnStrStr}
 !ifndef APP_DIR
 !error "Pass /DAPP_DIR=the compiled runtime directory."
 !endif
@@ -10,17 +13,18 @@ Unicode True
 !ifndef OUT_FILE
 !error "Pass /DOUT_FILE=an absolute installer filename."
 !endif
-Name "Bilibili Live Toolbox 1.6.0"
+Name "Bilibili Live Toolbox 1.6.1"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\BilibiliLiveToolbox"
 InstallDirRegKey HKCU "Software\BilibiliLiveToolbox" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
-VIProductVersion "1.6.0.0"
+VIProductVersion "1.6.1.0"
 VIAddVersionKey /LANG=2052 "ProductName" "Bilibili Live Toolbox"
 VIAddVersionKey /LANG=2052 "FileDescription" "Bilibili Live Toolbox Installer"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.6.0"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.6.1"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0"
 !define MUI_ICON "${SOURCE_DIR}\src-tauri\icons\toolbox.ico"
 !define MUI_UNICON "${SOURCE_DIR}\src-tauri\icons\toolbox.ico"
 !define MUI_ABORTWARNING
@@ -36,13 +40,25 @@ VIAddVersionKey /LANG=2052 "FileVersion" "1.6.0"
 
 Section "直播工具箱"
     SetShellVarContext current
+    nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq toolbox-server.exe" /FO CSV /NH'
+    Pop $1
+    Pop $2
+    ${If} $1 != 0
+        MessageBox MB_OK|MB_ICONEXCLAMATION "无法检查后台进程，请关闭工具箱后重新尝试。"
+        Abort
+    ${EndIf}
+    ${StrStr} $3 $2 "toolbox-server.exe"
+    ${If} $3 != ""
+        MessageBox MB_OK|MB_ICONEXCLAMATION "请先退出网页模式后端 toolbox-server.exe，再继续。"
+        Abort
+    ${EndIf}
     FindWindow $0 "" "B 站直播工具箱"
     ${If} $0 != 0
         MessageBox MB_OK|MB_ICONEXCLAMATION "请先通过托盘菜单退出直播工具箱，再重新安装。"
         Abort
     ${EndIf}
     SetOutPath "$INSTDIR"
-    SetOverwrite ifnewer
+    SetOverwrite on
     File "${APP_DIR}\bilibili-live-toolbox.exe"
     File "${APP_DIR}\toolbox-server.exe"
     File "${APP_DIR}\WebView2Loader.dll"
@@ -58,7 +74,7 @@ Section "直播工具箱"
     CreateShortCut "$SMPROGRAMS\Bilibili Live Toolbox\卸载.lnk" "$INSTDIR\uninstall.exe"
     WriteRegStr HKCU "Software\BilibiliLiveToolbox" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayName" "Bilibili Live Toolbox"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayVersion" "1.6.0"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayVersion" "1.6.1"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayIcon" "$INSTDIR\bilibili-live-toolbox.exe"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "InstallLocation" "$INSTDIR"
@@ -68,6 +84,18 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq toolbox-server.exe" /FO CSV /NH'
+    Pop $1
+    Pop $2
+    ${If} $1 != 0
+        MessageBox MB_OK|MB_ICONEXCLAMATION "无法检查后台进程，请关闭工具箱后重新尝试。"
+        Abort
+    ${EndIf}
+    ${UnStrStr} $3 $2 "toolbox-server.exe"
+    ${If} $3 != ""
+        MessageBox MB_OK|MB_ICONEXCLAMATION "请先退出网页模式后端 toolbox-server.exe，再继续。"
+        Abort
+    ${EndIf}
     FindWindow $0 "" "B 站直播工具箱"
     ${If} $0 != 0
         MessageBox MB_OK|MB_ICONEXCLAMATION "请先退出直播工具箱，再卸载。"

@@ -5,7 +5,7 @@ const selectAll = selector => Array.from(document.querySelectorAll(selector));
 const guardLabels = ['', '总督', '提督', '舰长'];
 const dictKeys = ['toolbox.customWords', 'toolbox.ignoreWords'];
 const tabs = {
-    live: ['实时监控', '查看当前直播的弹幕、礼物、大航海和醒目留言'],
+    live: ['实时监控', '查看当前直播的弹幕、礼物、大航海和SC'],
     history: ['历史复盘', '按房间、场次或时间范围查看归档'],
     dictionary: ['专属分词表', '调整高频词榜单使用的全局词库'],
     emotes: ['表情预览', '查询主播相关表情包和账号解锁状态'],
@@ -24,7 +24,7 @@ const labels = {
 let token = document.querySelector('meta[name=toolbox-token]').content || sessionStorage.getItem('toolbox-token') || '';
 const state = { tab: 'live', room: '', historyRoom: '', scene: '', kind: 'gifts', paused: false,
     rooms: [], archiveRooms: [], settings: {}, dictionary: {}, rank: '', rankBounds: [], account: null,
-    liveEpoch: 0, historyEpoch: 0, archiveEpoch: 0, timelineEpoch: 0, archiveNext: null, timelineNext: null };
+    liveEpoch: 0, historyEpoch: 0, archiveEpoch: 0, timelineEpoch: 0, archiveNext: null, timelineNext: null,archiveOrder:'asc',timelineOrder:'asc',anchorHistory:[] };
 const formatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 const money = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', maximumFractionDigits: 2 });
 const when = (value, opts) => value > 0 ? new Date(value).toLocaleString('zh-CN', opts) : '—';
@@ -96,12 +96,19 @@ function amountTier(row) {
 function fillAmounts(target, kind) {
     const values = kind === 'sc'
         ? [['0:50','¥50 以下'],['50:100','¥50–99.99'],['100:500','¥100–499.99'],['500:1000','¥500–999.99'],['1000:2000','¥1000–1999.99'],['2000:','¥2000 起']]
-        : [['0:0.001','免费'],['0.001:10','¥10 以下'],['10:50','¥10–49.99'],['50:200','¥50–199.99'],['200:1000','¥200–999.99'],['1000:','¥1000 起']];
-    $(target).replaceChildren(opt('', '全部金额'), ...values.map(([value, label]) => opt(value, label)));
+        : [['free','免费'],['0.001:10','¥10 以下'],['10:50','¥10–49.99'],['50:200','¥50–199.99'],['200:1000','¥200–999.99'],['1000:','¥1000 起']];
+    $(target).replaceChildren(opt('', '全部金额'), ...values.map(([value, label]) => opt(value, label)),opt('custom','自定义金额'));
+    const custom=$(target.replace('-amount','-custom'));if(custom)custom.hidden=true;
 }
-const limits = value => {
-    const [min, max] = value.split(':');
-    return { min, max };
+const limits = prefix => {
+    const value=$(prefix+'-amount').value;
+    $(prefix+'-custom').hidden=value!=='custom'||(prefix==='history'&&$('history-kind').value==='chats');
+    if(value==='free')return {free:1};
+    if(value==='custom'){
+        let min=$(prefix+'-min').value,max=$(prefix+'-max').value;
+        return {min,max,maxInclusive:1};
+    }
+    const [min,max]=value.split(':');return {min,max};
 };
 
 function rowCard(row) {
@@ -109,12 +116,12 @@ function rowCard(row) {
     const tier = chat ? '' : amountTier(row);
     const header = node('div', { class: 'row-head' });
     if (!chat) header.append(node('span', { class: 'rec-pill ' + tier },
-        row.kind === 'sc' ? '醒目留言' : row.kind === 'guard' ? guardLabels[row.guardLevel] || '大航海' : '礼物'));
+        row.kind === 'sc' ? 'SC' : row.kind === 'guard' ? '大航海' : '礼物'));
     header.append(node('button', { class: 'user', onClick: () => void openTimeline(row).catch(fail) }, row.user || '未知用户'));
     if (row.wealthLevel > 0) header.append(node('span', { class: 'ub-wealth wl-t' + Math.min(6, Math.floor(row.wealthLevel / 10)) }, '✦ ' + row.wealthLevel));
     if (row.medalName && row.medalLevel > 0) header.append(node('span', { class: 'ub-medal md-t' + Math.min(8, Math.floor(row.medalLevel / 10)) },
-        (['','总·','提·','舰·'][row.medalGuard] || '') + row.medalName + ' ' + row.medalLevel));
-    if (chat && guardLabels[row.guardLevel]) header.append(node('span', { class: 'rec-pill ' + guardTier(row.guardLevel) }, guardLabels[row.guardLevel]));
+        row.medalName + ' ' + row.medalLevel));
+    if (guardLabels[row.guardLevel]) header.append(node('span', { class: 'rec-pill ' + guardTier(row.guardLevel) }, guardLabels[row.guardLevel]));
     if (!chat && row.price != null) header.append(node('strong', { class: 'price' }, money.format(row.price)));
     header.append(node('time', { title: when(row.time) }, timeOnly(row.time)));
     const text = node('div');
@@ -122,30 +129,69 @@ function rowCard(row) {
         text.append(row.text || '—', row.kind !== 'sc' && row.quantity ? ' ×' + row.quantity + (row.unit || '') : '');
         if (row.bagValued || row.possibleDuplicate) text.append(node('small', {}, '　' + [row.bagValued && '背包估值', row.possibleDuplicate && '疑似重复'].filter(Boolean).join(' · ')));
     } else {
-        let content = row.imageOnly ? '' : row.text || '';
-        const emojis = row.emojis || [];
-        for (const emoji of emojis) {
-            const name = emoji.rawName || emoji.name;
-            const match = name && content.indexOf(name);
-            if (name && match >= 0 && safeImage(emoji.image)) {
-                text.append(content.slice(0, match), image(emoji));
-                content = content.slice(match + name.length);
-            }
+        const emojis=row.emojis||[];
+        const content=row.text||'';
+        const clean=v=>String(v||'').replace(/^\[|\]$/g,'').toLowerCase();
+        const map=new Map();
+        for(const emoji of emojis)for(const key of [emoji.rawName,emoji.id,emoji.name])if(key)map.set(clean(key),emoji);
+        let position=0;
+        const used=new Set();
+        for(const match of content.matchAll(/\[[^\]\n]+\]/g)){
+            text.append(content.slice(position,match.index));
+            const emoji=map.get(clean(match[0]));
+            const img=emoji&&image(emoji);
+            text.append(img||match[0]);if(img)used.add(emoji);
+            position=match.index+match[0].length;
         }
-        text.append(content);
-        for (const emoji of emojis) {
-            if (row.imageOnly || !(row.text || '').includes(emoji.rawName || emoji.name)) text.append(image(emoji) || node('span', { class: 'pill' }, emoji.name || '表情'));
-        }
+        if(!row.imageOnly||position)text.append(content.slice(position));
+        for(const emoji of emojis)if(!used.has(emoji)&&(row.imageOnly||!content.includes(emoji.rawName||emoji.name)))text.append(image(emoji)||node('span',{class:'pill'},emoji.name||'表情'));
+
     }
     return node('article', { class: 'row ' + (chat ? 'comment' : 'rec-card ' + tier) }, header, text);
 }
-function feed(target, rows, message, append = false) {
-    const element = $(target);
-    if (!append) element.replaceChildren();
-    if (!rows.length && !append) element.append(blank(message));
-    const fragment = document.createDocumentFragment();
-    for (const row of rows) fragment.append(rowCard(row));
-    element.append(fragment);
+const feedStates=new Map();
+function feed(target, rows, message, mode='replace', scope='') {
+    const el=$(target), live=target.startsWith('live-');
+    let old=feedStates.get(target)||{rows:[],nodes:new Map(),scope:'',unseen:0};
+    if(old.scope!==scope){old={rows:[],nodes:new Map(),scope,unseen:0};el.replaceChildren();}
+    const near=el.scrollHeight-el.scrollTop-el.clientHeight<70;
+    const scroll=el.scrollTop;
+    const visible=[...el.children].find(x=>x.getBoundingClientRect().bottom>el.getBoundingClientRect().top);
+    const topKey=visible?.dataset.key,offset=visible?visible.getBoundingClientRect().top:0;
+    let merged=mode==='replace'?rows:[...old.rows,...rows];
+    merged=[...new Map(merged.map(r=>[r.key,r])).values()];
+    const asc=live||target==='archive-feed'&&state.archiveOrder==='asc'||target==='timeline-items'&&state.timelineOrder==='asc';
+    merged.sort((a,b)=>(asc?1:-1)*(a.time-b.time||a.key.localeCompare(b.key)));
+    const keys=new Set(merged.map(r=>r.key));
+    const added=merged.filter(r=>!old.nodes.has(r.key)).length;
+    for(const [key,v] of old.nodes)if(!keys.has(key)){v.el.remove();old.nodes.delete(key);}
+    el.querySelector('.empty')?.remove();
+    let cursor=el.firstElementChild;
+    for(const row of merged){
+        const fingerprint=JSON.stringify(row);
+        let entry=old.nodes.get(row.key);
+        if(!entry||entry.fingerprint!==fingerprint){
+            const card=rowCard(row);card.dataset.key=row.key;
+            if(entry){if(cursor===entry.el)cursor=card;entry.el.replaceWith(card);}
+            entry={el:card,fingerprint};old.nodes.set(row.key,entry);
+        }
+        if(entry.el===cursor)cursor=cursor.nextElementSibling;
+        else el.insertBefore(entry.el,cursor);
+    }
+    if(!merged.length)el.append(blank(message));
+    old.rows=merged;feedStates.set(target,old);
+    if(live&&(near||!topKey)){if(added&&topKey)el.scrollTo({top:el.scrollHeight,behavior:'smooth'});else el.scrollTop=el.scrollHeight;old.unseen=0;}
+    else if(topKey&&old.nodes.has(topKey)){const anchor=old.nodes.get(topKey).el;el.scrollTop+=anchor.getBoundingClientRect().top-offset;}
+    else el.scrollTop=scroll;
+    if(live&&!near&&topKey)old.unseen+=added;
+    const jump=$(target+'-jump');
+    if(jump){jump.hidden=!old.unseen;jump.textContent='↓ 有 '+old.unseen+' 条新消息 / 回到底部';}
+}
+for(const target of ['live-chats','live-records']){
+    const el=$(target),jump=$(target+'-jump');
+    const reset=()=>{const s=feedStates.get(target);if(s)s.unseen=0;jump.hidden=true;};
+    jump.addEventListener('click',()=>{el.scrollTo({top:el.scrollHeight,behavior:'smooth'});reset();});
+    el.addEventListener('scroll',()=>{if(el.scrollHeight-el.scrollTop-el.clientHeight<70)reset();});
 }
 
 function showAccount() {
@@ -174,6 +220,7 @@ async function bootstrap() {
     $('account-open').hidden = $('account-settings').hidden = $('lan-toggle').disabled = !data.local;
     $('browser-open').hidden = !data.local;
     t('pair-address', 'http://127.0.0.1:' + data.network.port);
+    $('browser-open').href='http://127.0.0.1:'+data.network.port+'/';
     applyTheme();
     showAccount();
     renderRooms();
@@ -214,7 +261,7 @@ function renderRooms() {
             node('button', { 'aria-label': '移出监测列表', title: '移出监测列表，保留历史', onClick: () =>
                 void api('/api/rooms/' + item.room, { method: 'DELETE' }).then(refreshRooms).catch(fail) }, '×'));
         return node('div', { class: 'room' + (state.room === item.room ? ' selected' : '') },
-            title, edit, node('small', { class: 'room-caption', title: item.error || item.title }, item.room + ' · ' + phase));
+            title, item.watched===false?node('button',{class:'subtle',onClick:()=>void api('/api/rooms',{method:'POST',body:{room:item.room}}).then(refreshRooms).catch(fail)},'监测'):edit, node('small', { class: 'room-caption', title: item.error || item.title }, item.room + ' · ' + phase));
     });
     list.replaceChildren(...(cards.length ? cards : [blank('添加要监测的直播间。')]));
     const known = [...new Set([...state.rooms.map(item => item.room), ...state.archiveRooms])];
@@ -246,13 +293,19 @@ async function refreshLive(force = false) {
     const common = { room: room.room, scene: room.sceneId, q };
     const [chat, records] = await Promise.all([
         api(url('/api/chats', { ...common, guard: $('live-guard').value, limit: 1000 })),
-        api(url('/api/records', { ...common, kind: state.kind, ...limits($('live-amount').value), limit: 100 }))
+        api(url('/api/records', { ...common, kind: state.kind, ...limits('live'), limit: 100 }))
     ]);
     if (epoch !== state.liveEpoch || state.tab !== 'live' || state.paused && !force) return;
-    feed('live-chats', chat.items, q ? '没有匹配的弹幕。' : '本场尚未收到弹幕。');
-    feed('live-records', records.items, '当前筛选条件下暂无记录。');
+    feed('live-chats',chat.items,q?'没有匹配的弹幕。':'本场尚未收到弹幕。','replace',JSON.stringify([common,$('live-guard').value]));
+    feed('live-records',records.items,'当前筛选条件下暂无记录。','replace',JSON.stringify([common,state.kind,limits('live')]));
 }
 
+function sceneLabel(scene){
+    const fmt=(v,date=true)=>{const d=new Date(v);const pad=n=>String(n).padStart(2,'0');return (date?d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+' ':'')+timeOnly(v);};
+    const active=state.rooms.some(r=>r.sceneId===scene.id&&r.live)||(!scene.endedAt&&Date.now()-(scene.coverage?.at(-1)?.[1]||0)<=60000);
+    const end=scene.endedAt?fmt(scene.endedAt,new Date(scene.startedAt).toDateString()!==new Date(scene.endedAt).toDateString()):active?'直播中':'结束时间未记录';
+    return fmt(scene.startedAt)+' ~ '+end+' · '+(scene.title||'直播场次');
+}
 async function loadScenes() {
     const expectedRoom = state.historyRoom;
     const menu = $('history-scene');
@@ -260,7 +313,7 @@ async function loadScenes() {
     if (expectedRoom !== state.historyRoom) return;
     if (state.scene && state.scene !== 'unassigned' && !scenes.some(scene => scene.id === state.scene)) state.scene = '';
     menu.replaceChildren(opt('', '跨场次'), ...scenes.map(scene => opt(scene.id,
-        (scene.title || '直播场次') + ' · ' + when(scene.startedAt, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))),
+        sceneLabel(scene))),
         ...(expectedRoom ? [opt('unassigned', '未归入场次')] : []));
     menu.value = state.scene;
     await refreshHistory();
@@ -304,17 +357,20 @@ function renderStats(data, scopeKey) {
     $('scene-details').hidden = !scene;
     if (scene) {
         t('coverage', '开播 ' + when(scene.startedAt) + ' · 采集覆盖 ' + (scene.ratio * 100).toFixed(1) + '%');
-        $('title-history').replaceChildren(...(scene.titleHistory || []).map(item => node('li', {}, when(item.at) + '　' + item.title)));
-        $('coverage-gaps').replaceChildren(...(scene.gaps.length ? scene.gaps.map(([from, to]) => node('li', {}, '缺失 ' + when(from) + ' 至 ' + when(to))) : [node('li', {}, '已覆盖此场全部时间。')]));
+        $('title-history').replaceChildren(...(scene.titleHistory||[]).map((item,i)=>node('li',{},(i?'标题变更':'初始记录标题')+'（'+when(item.at)+'） '+item.title)));
+        const period=([a,b])=>when(a)+'–'+when(b);
+        $('coverage-gaps').replaceChildren(...(scene.initial?[node('li',{class:'coverage-chip gap'},'开播后尚未开始采集（'+period(scene.initial)+'）')]:[]),
+            ...(scene.coverage||[]).map(r=>node('li',{class:'coverage-chip ok'},'已采集时段 '+period(r))),
+            ...scene.gaps.map(r=>node('li',{class:'coverage-chip gap'},'中途采集断开/缺失 '+period(r))));
     } else t('coverage', '选择单场直播可查看采集覆盖率与标题历史。');
 }
-async function refreshHistory() {
+async function refreshHistory(updateFeed=true) {
     const epoch = ++state.historyEpoch;
     const params = historyParams();
     const data = await api(url('/api/stats', params));
     if (state.tab !== 'history' || epoch !== state.historyEpoch) return;
     renderStats(data, JSON.stringify(params));
-    await loadArchive();
+    if(updateFeed)await loadArchive();
 }
 function archiveFilters() {
     const params = historyParams();
@@ -325,19 +381,29 @@ function archiveFilters() {
         to = state.rankBounds[1] || to;
     }
     return { ...params, from, to, q: $('history-q').value.trim(), kind,
-        ...limits($('history-amount').value), rank: state.rank };
+        ...limits('history'), rank: state.rank };
 }
-async function loadArchive(more = false) {
-    const epoch = ++state.archiveEpoch;
-    const args = archiveFilters();
-    const chats = args.kind === 'chats';
-    const before = more ? state.archiveNext : null;
-    const data = await api(url(chats ? '/api/chats' : '/api/records',
-        { ...args, kind: ['chats','records'].includes(args.kind) ? '' : args.kind, before: before?.[0], beforeKey: before?.[1], limit: 80 }));
-    if (state.tab !== 'history' || epoch !== state.archiveEpoch) return;
-    state.archiveNext = data.next;
-    feed('archive-feed', data.items, '当前筛选条件下暂无归档。', more);
-    $('archive-more').hidden = !data.next;
+async function pagedFeed(prefix,target,path,args,epoch,mode,message){
+    const old=feedStates.get(target);
+    const ascending=state[prefix+'Order']==='asc';
+    const sorted=old?.rows||[];
+    const earlier=mode==='earlier', later=mode==='later';
+    const edge=earlier?(ascending?sorted[0]:sorted.at(-1)):(ascending?sorted.at(-1):sorted[0]);
+    const params={...args,limit:80,order:later?'asc':'desc'};
+    if(earlier){const cursor=state[prefix+'Earlier']||(edge?[edge.time,edge.key]:null);if(cursor){params.before=cursor[0];params.beforeKey=cursor[1];}}
+    if(later&&edge){params.after=edge.time;params.afterKey=edge.key;}
+    const data=await api(url(path,params));
+    if(epoch!==state[prefix+'Epoch'])return;
+    const scope=JSON.stringify([args,state[prefix+'Order']]);
+    feed(target,data.items,message,mode?'merge':'replace',scope);
+    if(!mode||earlier){state[prefix+'Earlier']=data.next;$(prefix+'-more').hidden=!data.next;}
+    $(prefix+'-newer').hidden=false;
+    state[prefix+'Next']=data.next;
+}
+async function loadArchive(mode='') {
+    const epoch=++state.archiveEpoch,args=archiveFilters(),chats=args.kind==='chats';
+    if(state.tab!=='history')return;
+    return pagedFeed('archive','archive-feed',chats?'/api/chats':'/api/records',{...args,kind:['chats','records'].includes(args.kind)?'':args.kind},epoch,mode,'当前筛选条件下暂无归档。');
 }
 async function download(type) {
     const params = archiveFilters();
@@ -358,21 +424,15 @@ async function openTimeline(row) {
     if (!$('timeline-dialog').open) $('timeline-dialog').showModal();
     await loadTimeline();
 }
-async function loadTimeline(more = false) {
-    const epoch = ++state.timelineEpoch;
-    const { identity, ...scope } = state.timeline;
-    const before = more ? state.timelineNext : null;
-    const data = await api(url('/api/timeline', {
-        ...identity, ...($('timeline-all').checked ? {} : scope), before: before?.[0], beforeKey: before?.[1], limit: 80 }));
-    if (epoch !== state.timelineEpoch) return;
-    state.timelineNext = data.next;
-    feed('timeline-items', data.items, '这个范围内没有记录。', more);
-    $('timeline-more').hidden = !data.next;
+async function loadTimeline(mode='') {
+    const epoch=++state.timelineEpoch;
+    const {identity,...scope}=state.timeline;
+    return pagedFeed('timeline','timeline-items','/api/timeline',{...identity,...($('timeline-all').checked?{}:scope)},epoch,mode,'这个范围内没有记录。');
 }
 
 let bulkDirty = false;
 function dictionaryWords(key) {
-    return sortWordsAlphaPinyin(String(state.dictionary[key] || '').split(/[\n\r,，;；]+/).map(word => word.trim()).filter(Boolean));
+    return sortWordsAlphaPinyin([...new Set(String(state.dictionary[key]||'').split(/[\s,，、;；]+/).map(w=>w.trim()).filter(Boolean))]);
 }
 function renderDictionary(highlight) {
     const groups = new Map();
@@ -395,7 +455,7 @@ function renderDictionary(highlight) {
     const panels = alphabet.filter(letter => groups.has(letter)).map(letter => {
         const chips = groups.get(letter).map(({ word, kind }) => node('span',
             { class: 'chip' + (highlight === word ? ' highlight' : ''), title: kind ? '忽略词' : '保留词' },
-            (kind ? '− ' : '') + word));
+            (kind ? '− ' : '') + word,node('button',{class:'chip-delete','aria-label':'删除 '+word,onClick:()=>void saveDictionary([edited(dictKeys[kind],dictionaryWords(dictKeys[kind]).filter(w=>w!==word).join('\n'))]).catch(fail)},'×')));
         return node('section', { id: 'dict-' + letter, class: 'dict-group' },
             node('h3', {}, letter), node('div', { class: 'chips' }, ...chips));
     });
@@ -409,6 +469,7 @@ function edited(key, value) {
 }
 function pushValues(batch) { return api('/api/sync/push', { method: 'POST', body: batch }); }
 async function saveDictionary(entries, highlight) {
+    entries=entries.map(e=>({...e,value:sortWordsAlphaPinyin([...new Set(e.value.split(/[\s,，、;；]+/).map(w=>w.trim()).filter(Boolean))]).join('\n')}));
     const result = await pushValues({ custom_dict: entries });
     if (result.rejected.length) throw Error('词库内容超出允许长度');
     for (const item of entries) state.dictionary[item.key] = item.value;
@@ -426,7 +487,12 @@ function renderSettings() {
         input.addEventListener('change', async () => {
             const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
             try {
-                const result = await pushValues({ settings: [edited(key, value)] });
+                const entries=[edited(key,value)], min='likeClickDelayMinRange',max='likeClickDelayMaxRange';
+                if(key===min&&value>state.settings[max])entries.push(edited(max,value));
+                if(key===max&&value<state.settings[min])entries.push(edited(min,value));
+                const result=await pushValues({settings:entries});
+                for(const e of entries)state.settings[e.key]=e.value;
+                if(entries.length>1)renderSettings();
                 if (result.rejected.length) throw Error('请填写有效设置');
                 state.settings[key] = value;
                 applyTheme();
@@ -462,7 +528,7 @@ function scheduleRefresh(delay = 900) {
     timer = setTimeout(() => {
         timer = null;
         if (state.tab === 'live') void refreshLive().catch(fail);
-        else if (state.tab === 'history' && !state.archiveNext) void refreshHistory().catch(fail);
+        else if (state.tab === 'history') void refreshHistory(false).catch(fail);
     }, delay);
 }
 let socket, retry = 800;
@@ -480,7 +546,7 @@ async function connectEvents() {
             if (message.type === 'rooms' || message.type === 'archive') void refreshRooms().catch(fail);
             if (message.type === 'archive') {
                 t('sync-state', '本地服务 · 归档已更新');
-                if (state.tab === 'history' && !state.archiveNext) void loadScenes().catch(fail);
+                if (state.tab === 'history') void refreshHistory(false).catch(fail);
             }
             if (message.type === 'events') scheduleRefresh();
             if (message.type === 'config') {
@@ -539,7 +605,7 @@ bindForm('dict-add', async ({ kind, word }, form) => {
     if (!cleaned) return;
     const key = dictKeys[Number(kind)];
     const list = dictionaryWords(key);
-    if (!list.some(item => item.toLowerCase() === cleaned.toLowerCase())) list.push(cleaned);
+    for(const w of cleaned.split(/[,，、;；\n]+/).map(w=>w.trim()).filter(Boolean)) if(!list.some(item=>item.toLowerCase()===w.toLowerCase()))list.push(w);
     await saveDictionary([edited(key, sortWordsAlphaPinyin(list).join('\n'))], cleaned);
     form.elements.word.value = '';
 });
@@ -550,6 +616,7 @@ bindForm('emote-search', async ({ by, value }) => {
     view.replaceChildren(blank('正在查询 B 站表情目录…'));
     try {
         const result = await api(url('/api/emotes', { [by]: value.trim() }));
+        state.anchorHistory=result.anchorHistory||state.anchorHistory;
         const cards = result.groups.map(group => node('article', { class: 'glass' }, node('h2', {}, group.label + ' · ' + group.name),
             node('div', { class: 'emote-grid' }, ...group.items.map(item => node('div', { class: 'emote-tile' },
                 image(item), item.name || '表情', node('small', {}, item.locked == null ? '状态未知' : item.locked ? '未解锁' : '已解锁'))))));
@@ -557,9 +624,10 @@ bindForm('emote-search', async ({ by, value }) => {
         view.replaceChildren(...(cards.length ? cards : [blank('没有返回可预览的表情。')]), ...errors);
     } catch (error) { view.replaceChildren(blank(error.message)); }
 });
-const openAccount = () => {
+const openAccount = async () => {
     if (!state.local) return;
     if (!$('account-dialog').open) $('account-dialog').showModal();
+    state.account=await api('/api/account');showAccount();
 };
 action('account-open', openAccount);
 action('account-settings', openAccount);
@@ -611,7 +679,7 @@ action('pause', () => {
     t('pause', state.paused ? '继续刷新' : '暂停刷新');
     if (!state.paused) return refreshLive();
 });
-for (const id of ['live-q','live-guard','live-amount']) action(id, () => refreshLive(true), id === 'live-q' ? 'input' : 'change');
+for (const id of ['live-q','live-guard','live-amount']) action(id, () => {limits('live');return refreshLive(true);}, id === 'live-q' ? 'input' : 'change');
 for (const button of selectAll('#live-kind button')) button.addEventListener('click', () => {
     state.kind = button.dataset.kind;
     for (const item of selectAll('#live-kind button')) item.classList.toggle('selected', button === item);
@@ -648,8 +716,34 @@ $('history-q').addEventListener('input', () => {
     historySearch = setTimeout(() => void loadArchive().catch(fail), 160);
 });
 action('clear-rank', () => { resetRank(); return loadArchive(); });
-action('archive-more', () => loadArchive(true));
-action('timeline-more', () => loadTimeline(true));
+action('archive-more',()=>loadArchive('earlier'));
+action('archive-newer',()=>loadArchive('later'));
+action('timeline-more',()=>loadTimeline('earlier'));
+action('timeline-newer',()=>loadTimeline('later'));
+for(const prefix of ['archive','timeline'])action(prefix+'-order',()=>{
+    state[prefix+'Order']=state[prefix+'Order']==='asc'?'desc':'asc';
+    t(prefix+'-order',state[prefix+'Order']==='asc'?'正序 ↓':'倒序 ↑');
+    return prefix==='archive'?loadArchive():loadTimeline();
+});
+for(const prefix of ['live','history']){
+    let timer;
+    for(const side of ['min','max'])$(prefix+'-'+side).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>void (prefix==='live'?refreshLive(true):loadArchive()).catch(fail),180);});
+}
+function suggestions(form, input, mode){
+    const wrap=node('div',{class:'history-input'});input.before(wrap);wrap.append(input);
+    const menu=node('div',{class:'history-suggestions',hidden:'hidden'});wrap.append(menu);
+    const show=()=>{
+        const key=mode(),v=input.value.trim();
+        const matches=(state.anchorHistory||[]).filter(r=>r[key]&&(!v||String(r[key]).includes(v)||String(r.anchorName).includes(v))).slice(0,12);
+        menu.replaceChildren(...matches.map(r=>node('button',{type:'button',onClick:()=>{input.value=r[key];menu.hidden=true;form.requestSubmit();}},r[key]+'（'+(r.anchorName||'主播名称待确认')+'）')));
+        menu.hidden=!matches.length;
+    };
+    input.addEventListener('focus',show);input.addEventListener('input',show);
+    form.addEventListener('focusout',()=>setTimeout(()=>{if(!wrap.contains(document.activeElement))menu.hidden=true;},120));
+    form.querySelector('select')?.addEventListener('change',()=>{input.value='';input.focus();show();});
+}
+suggestions($('room-form'),$('room-form').elements.room,()=> 'room');
+suggestions($('emote-search'),$('emote-search').elements.value,()=> $('emote-search').elements.by.value);
 action('timeline-all', () => loadTimeline(), 'change');
 action('export-chats', () => download('chats'));
 action('export-records', () => download('records'));
