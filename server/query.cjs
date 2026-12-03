@@ -21,7 +21,7 @@ function csvValues(row, chat) {
         level(row), medal(row), row.text, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
 }
 
-const {emojiKey,cleanName,cleanId,normalize} = require('./emojis.cjs');
+const {emojiKey,cleanName,cleanId,normalize,fullEmojiName} = require('./emojis.cjs');
 
 function scope(params, table, filters = true) {
     const clauses = [];
@@ -86,7 +86,7 @@ class Queries {
         if (!rank) return true;
         const target=rank.slice(2);
         if(rank.startsWith('w:')) return this.tokens(row).includes(target);
-        if(rank.startsWith('e:')) return (row.emojis||[]).some(e=>emojiKey(e)===target || (e.id && 'id:'+cleanId(e.id)===target) || 'name:'+cleanName(e.name||e.rawName).toLowerCase()===target || aliases?.get(emojiKey(e))===target);
+        if(rank.startsWith('e:')) return (row.emojis||[]).some(e=>emojiKey(e)===target || (e.id && 'id:'+cleanId(e.id)===target) || 'name:'+fullEmojiName(e).toLowerCase()===target || aliases?.get(emojiKey(e))===target);
         return true;
     }
     page(table, params) {
@@ -134,11 +134,14 @@ class Queries {
     stats(params, now = Date.now()) {
         const { where, args } = scope(params, 'chats', false);
         const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT CASE WHEN uid!='' THEN 'uid:'||uid WHEN user!='' THEN 'name:'||user END) AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
-        const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(price),0) AS totalYuan FROM records" + where, ...args);
+        const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(CASE WHEN kind='gift' THEN price ELSE 0 END),0) AS giftYuan,COALESCE(SUM(CASE WHEN kind='guard' THEN price ELSE 0 END),0) AS guardYuan,COALESCE(SUM(CASE WHEN kind='sc' THEN price ELSE 0 END),0) AS scYuan,MAX(time) AS latest FROM records" + where, ...args);
+        rec.totalYuan=rec.giftYuan+rec.guardYuan+rec.scYuan;
+        const latest=Math.max(count.latest||0,rec.latest||0)||null;
+        if(params.get('summary')==='1')return {...count,latest,records:rec};
         const scene = params.get('scene') ? dataOf(this.archive.one('SELECT payload FROM scenes WHERE id=?', params.get('scene'))) : null;
         const latestScene=scene || (params.get('room')?this.archive.scenes(params.get('room'))[0]:null);
         const active=this.archive.active(latestScene,now);
-        const end = millis(params.get('to')) || (active?now:scene?.endedAt || scene?.lastLiveAt || count.latest || latestScene?.lastLiveAt || now);
+        const end = millis(params.get('to')) || (active?now:scene?.endedAt || (scene?Math.max(scene.lastLiveAt||0,latest||0):latest) || latestScene?.lastLiveAt || now);
         const bucket = Math.floor(end / 60000) * 60000;
         const since = bucket - 9 * 60000;
         const bins = Array.from({ length: 10 }, (_unused, index) => ({ at: since + index * 60000, count: 0 }));
@@ -149,7 +152,7 @@ class Queries {
         const ranked = this.rankedParams(params, end);
         const rank = this.ranks(ranked);
         const coverage = scene ? this.coverage(scene, end) : null;
-        return { ...count, rate: bins.at(-1).count, bins, records: rec, ...rank, coverage,
+        return { ...count, latest, rate: bins.at(-1).count, bins, records: rec, ...rank, coverage,
             rankFrom: millis(ranked.get('from')), rankTo: millis(ranked.get('to')) };
     }
     coverage(scene, end) {
@@ -178,7 +181,7 @@ class Queries {
         const aliases=new Map();
         const emojisForRow=row=>row.emojis||[];
         const statement=this.archive.sql('SELECT payload FROM chats'+where+' ORDER BY time DESC,key DESC LIMIT 300000');
-        for(const raw of statement.iterate(...args)) for(const e of emojisForRow(dataOf(raw))) if(e.image){const k=emojiKey(e);for(const a of [e.id?'id:'+cleanId(e.id):null,'name:'+cleanName(e.name||e.rawName).toLowerCase()]) if(a){if(!aliases.has(a))aliases.set(a,k);else if(aliases.get(a)!==k)aliases.set(a,null);}}
+        for(const raw of statement.iterate(...args)) for(const e of emojisForRow(dataOf(raw))) if(e.image){const k=emojiKey(e);for(const a of [e.id?'id:'+cleanId(e.id):null,'name:'+fullEmojiName(e).toLowerCase()]) if(a){if(!aliases.has(a))aliases.set(a,k);else if(aliases.get(a)!==k)aliases.set(a,null);}}
         this.emojiAliases=aliases;
         const entries = new Map();
         const terms = new Map();

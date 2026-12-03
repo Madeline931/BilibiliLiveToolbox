@@ -43,8 +43,8 @@ test('patched v2 IndexedDB upgrades without loss, offline queue survives reload,
     let offline=false;
     const source=readFileSync(join(__dirname,'..','bilibili-live-toolbox.user.js'),'utf8');
     let body=source.slice(source.indexOf('    const LocalSyncModule = (() => {'),source.indexOf('    const ChatStatsModule = (() => {'));
-    body=body.replace('return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu };','return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu, tick, migrate };')
-        .replace('return { open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,','return { saveScene, adoptPending, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,');
+    body=body.replace('return { enqueue, success, attach, card, outbox, tombstones, rememberDanmu, matchDanmu, guard, isBlocked, rememberTombstones, matchesDeletion, queueDeletion, notifyDeleted };','return { enqueue, success, attach, card, outbox, tombstones, rememberDanmu, matchDanmu, guard, isBlocked, rememberTombstones, matchesDeletion, queueDeletion, notifyDeleted, tick, migrate };')
+        .replace('return { applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,','return { saveScene, adoptPending, applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,');
     function harness(){
         watchers.clear();
         const ctx={indexedDB,IDBKeyRange,crypto:globalThis.crypto,CONFIG_SCHEMA,gmGet,gmSet,
@@ -64,7 +64,7 @@ test('patched v2 IndexedDB upgrades without loss, offline queue survives reload,
     }
     let first=harness();
     db=await first.archive.open();
-    assert.equal(db.version,3);
+    assert.equal(db.version,4);
     assert.equal((await req(db.transaction('chats').objectStore('chats').getAll())).length,1);
     await first.bridge.migrate();
     assert.equal(app.archive.one('SELECT COUNT(*) AS count FROM chats').count,1);

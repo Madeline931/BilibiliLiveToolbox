@@ -1,10 +1,35 @@
-# B 站直播工具箱 v1.6.2
+# B 站直播工具箱 v1.6.3
 
 Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字段、分词、礼物解析及配色实现。
 
+
+## v1.6.3 新增功能
+
+### 归档管理与删除
+
+- 历史复盘 → 归档记录，或点击观众打开个人时间轴，使用记录行末的删除按钮；只删除所选记录。
+- 历史复盘选定房间及场次（包括未归入场次）后，点击「管理/删除本场数据」，选择清空弹幕、礼物与大航海、SC 或删除整场。整场删除包含场次信息；跨场次不提供批量删除。
+- 每次操作先向本地服务请求精确预览，再手动确认。批量删除默认备份，确认后显示各类型删除数量、JSON 路径和下载入口。
+- 默认备份目录：`%LOCALAPPDATA%\BilibiliLiveToolbox\backups`，文件名为 `delete-backup-<room>-<timestamp>-<id>.json`。备份中的 scenes、chats、records 为实际涉及物理删除的数据。备份落盘失败或待删数量变化则中止，需重新预览。
+- 正在采集的场次可分类清空；截止时间及之前的记录被拦截，之后的新记录继续采集。删除整场直播前必须暂停桌面及脚本猫两端采集，等场次不再活跃（通常为 60 秒），或待下播。删除场次不是停止采集的替代操作。
+- 删除及备份下载仅本机且需要本地 Token，局域网查看者没有删除入口。请把 SQLite、备份和配对令牌视作本地隐私数据。
+- **同时更新桌面端与脚本猫至 v1.6.3**。双向删除墓碑在 SQLite 与 IndexedDB 中持久化，覆盖离线重试、历史迁移、已知房间短号/长号及已合并弹幕别名。原脚本的清空礼物与大航海、清空 SC 会在离线时保留删除队列，重连后推送到桌面。
+- 墓碑本身及可选 JSON 备份不会随归档删除清空；单条弹幕的匹配信息用于识别不同来源的旧记录。不要手动删除墓碑表来清理数据；备份如需恢复，应在独立数据目录查看或按需另行处理，而非直接回传到保留墓碑的归档。
+- v1.6.2 或更早脚本不支持应用删除墓碑。升级桌面后也应升级全部配对浏览器并关闭旧脚本实例。
+
+### 直播和历史指标
+
+实时监控及历史复盘显示弹幕数、礼物营收、大航海营收、SC 营收、总营收，按房间与场次联动。历史复盘还支持跨场次与自定义时间范围。礼物和大航海可分别筛选及导出，金额筛选同步影响导出结果。营收为归档中已记录的人民币金额，不等同于平台实际结算或税后收入。
+
+### 表情与交互
+
+- 收藏集、装扮及套组前缀仅用于完整提示与原始 token 匹配，主显示名清洗为表情名，保护常见颜文字。聚合仍以规范化图片 URL 为优先，同名不同图不会合并。
+- 房间号及 UID 历史建议使用页面顶层浮层，滚动、调整窗口大小时重新定位或隐藏。表情预览提供清空结果入口。
+- 登录恢复后通过事件通知更新侧栏用户名；粉丝团权限优先解析真实房间字段，MedalWall 以当前登录账号为查询目标、按主播 UID 匹配。
+
 ## 安装与使用
 
-1. 双击 `BilibiliLiveToolbox-1.6.2-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
+1. 双击 `BilibiliLiveToolbox-1.6.3-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
 2. 从开始菜单打开“直播工具箱”。网页端也可访问 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)。
 3. 在左栏添加房间号。可同时开启多个房间。通过“B 站账号”生成登录二维码或手动粘贴自己的 B 站登录 Cookie。登录成功后监控房间自动重连。
 4. 在“联动设置”复制配对 Token。使用脚本猫导入安装目录中的 `bilibili-live-toolbox.user.js`（也可使用单独提供的 JS 文件）。
@@ -27,7 +52,7 @@ Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字
 | 表情 | 粉丝团/充电/直播间表情查询 | 原网页增强注入 |
 | 自动点赞、活动提醒 | 配置联动 | 原网页执行 |
 
-同步使用 GM_xmlhttpRequest 连接环回地址。浏览器数据库 v2 原位升级为 v3，保留 scenes/chats/records，新增持久的 desktopOutbox。离线时仍保留原脚本本地记录，配对后网络恢复自动重试。未配对期间的旧数据可通过迁移补齐。
+同步使用 GM_xmlhttpRequest 连接环回地址。浏览器数据库 v2/v3 原位升级为 v4，保留 scenes/chats/records，新增持久的 desktopOutbox。离线时仍保留原脚本本地记录，配对后网络恢复自动重试。未配对期间的旧数据可通过迁移补齐。
 
 ## 数据与安全
 
@@ -55,7 +80,7 @@ npm test
 npm run build:windows
 ```
 
-该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.2-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
+该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.3-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -OutputDirectory .\dist

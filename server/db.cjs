@@ -7,6 +7,8 @@ const { isSea, getAsset } = require('node:sea');
 const { CONFIG_SCHEMA } = require('./original-config.cjs');
 
 const {mergeEmojis} = require('./emojis.cjs');
+const D = require('./deletions.cjs');
+const {randomUUID}=require('node:crypto');
 const {parseCustomList, sortWordsAlphaPinyin} = require('./words.cjs');
 const normalizedName = s => String(s||'').normalize('NFKC').trim().toLowerCase();
 const samePerson = (a,b) => a.uid && b.uid ? a.uid===b.uid : named(a.user) && named(b.user) && normalizedName(a.user)===normalizedName(b.user);
@@ -157,7 +159,9 @@ class Archive {
         });
     }
     addAlias(alias, room) {
+        if(alias===room||this.canonical(alias)===room)return;
         this.run('INSERT INTO room_aliases VALUES (?,?) ON CONFLICT(alias) DO UPDATE SET room=excluded.room', alias, room);
+        D.rehome(this,alias,room);
         for (const table of ['scenes', 'chats', 'records']) {
             const pk = table === 'scenes' ? 'id' : 'key';
             let after = '';
@@ -190,6 +194,7 @@ class Archive {
             const row = { ...input, room, id, startedAt, coverage: Array.isArray(input.coverage) ? input.coverage : [],
                 lastLiveAt: Math.max(millis(input.lastLiveAt), startedAt),
                 endedAt: millis(input.endedAt) ? Math.max(millis(input.endedAt), startedAt) : 0 };
+            if(D.deleted(this,'scenes',row))return true;
             const old = this.one('SELECT payload FROM scenes WHERE id=?', id);
             const built = mergeScene(dataOf(old), row);
             const payload = JSON.stringify(built);
@@ -197,8 +202,14 @@ class Archive {
             this.run('INSERT INTO scenes VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET lastLiveAt=excluded.lastLiveAt,endedAt=excluded.endedAt,revision=excluded.revision,payload=excluded.payload',
                 id, room, startedAt, built.lastLiveAt, built.endedAt, ++this.change, payload);
             if (!old) {
-                for (const t of ['chats', 'records']) this.run("UPDATE " + t + " SET sceneId=?,payload=json_set(payload,'$.sceneId',?) WHERE room=? AND sceneId='unassigned' AND time BETWEEN ? AND ?",
-                    id, id, room, startedAt, built.endedAt || built.lastLiveAt + 60000);
+                for (const t of ['chats', 'records']) {
+                    const bounds=[room,startedAt,built.endedAt||built.lastLiveAt+60000];
+                    if(this.one("SELECT 1 AS yes FROM deletions WHERE room=? AND sceneId=? AND scope='scene' LIMIT 1",room,id)){
+                        const rows=this.rows("SELECT key,payload FROM "+t+" WHERE room=? AND sceneId='unassigned' AND time BETWEEN ? AND ?",...bounds);
+                        for(const r of rows) if(D.deleted(this,t,{...dataOf(r),sceneId:id}))this.run('DELETE FROM '+t+' WHERE key=?',r.key);
+                    }
+                    this.run("UPDATE " + t + " SET sceneId=?,payload=json_set(payload,'$.sceneId',?) WHERE room=? AND sceneId='unassigned' AND time BETWEEN ? AND ?",id,id,...bounds);
+                }
             }
             return true;
         }
@@ -215,7 +226,9 @@ class Archive {
         if (supplied !== room && String(row.sceneId || '').startsWith(supplied + ':')) {
             row.sceneId = room + row.sceneId.slice(supplied.length);
         }
+        const priorScope=row.sceneId;
         row.sceneId = this.scope(row, room);
+        if(D.deleted(this,table,row,[input.key]) || (priorScope==='unassigned'&&row.sceneId!=='unassigned'&&D.deleted(this,table,{...row,sceneId:'unassigned'},[input.key])))return true;
 
         if (table === 'chats') {
             if (!key.startsWith(room + ':dmid:') && !key.startsWith(room + ':local:')) return false;
@@ -224,6 +237,7 @@ class Archive {
             const original = key;
             if (present(row.id) && String(row.id).length <= 150) key = room+':dmid:'+row.id;
             else key = this.one('SELECT canonical FROM chat_aliases WHERE alias=?',key)?.canonical || key;
+            if(D.deleted(this,table,{...row,key},[original]))return true;
             const own = this.one('SELECT payload FROM chats WHERE key=?',key);
             const candidates = this.rows('SELECT key,payload FROM chats WHERE room=? AND text=? AND time BETWEEN ? AND ? AND key!=? ORDER BY ABS(time-?),key',room,row.text,time-5000,time+5000,key,time)
                 .filter(x=> (local(key)||local(x.key)) && (local(key)&&local(x.key)?Math.abs(dataOf(x).time-time)<=3000:true) && samePerson(row,dataOf(x)));
@@ -250,6 +264,7 @@ class Archive {
             if(canonicalRow) combined=mergeEvent(dataOf(canonicalRow),combined);
             Object.assign(row,combined,{key,id:local(key)?'':key.slice((room+':dmid:').length)});
             if(!local(key)) row.time=canonicalRow?dataOf(canonicalRow).time:local(original)?row.time:time;
+            if(D.deleted(this,table,row,[original,key,...merged.map(x=>x.key)]))return true;
             for(const alias of new Set([original,...merged.map(x=>x.key),...(selected?[selected.key]:[])])) {
                 if(alias===key || !local(alias)) continue;
                 this.run('UPDATE chat_aliases SET canonical=? WHERE canonical=?',key,alias);
@@ -298,7 +313,7 @@ class Archive {
         return true;
     }
     push(batch) {
-        const counts = { scenes: 0, chats: 0, records: 0, settings: 0, custom_dict: 0 };
+        const counts = { deletions: 0, scenes: 0, chats: 0, records: 0, settings: 0, custom_dict: 0 };
         const rejected = [];
         this.atomic(() => {
             const total = Object.keys(counts).reduce((sum, table) => sum + (Array.isArray(batch[table]) ? batch[table].length : 0), 0);
@@ -306,7 +321,7 @@ class Archive {
             for (const table of Object.keys(counts)) {
                 if (!Array.isArray(batch[table])) continue;
                 batch[table].forEach((row, index) => {
-                    const valid = table === 'settings' || table === 'custom_dict' ? this.setValue(table, row) : this.upsert(table, row);
+                    const valid = table==='deletions'?this.syncDeletion(row):table === 'settings' || table === 'custom_dict' ? this.setValue(table, row) : this.upsert(table, row);
                     if (valid) counts[table]++;
                     else rejected.push({ table, index, key: str(row?.key ?? row?.id, 180) });
                 });
@@ -321,6 +336,27 @@ class Archive {
         });
         if (Object.values(counts).some(Boolean)) this.dataVersion++;
         return { counts, rejected, revision: this.change };
+    }
+    previewDeletion(spec,options) {return D.publicPlan(D.plan(this,spec,options));}
+    deleteHistory(spec,expected,backupDirectory=null) {
+        const result=this.atomic(()=>{
+            const p=D.plan(this,spec);
+            if(expected && JSON.stringify(p.counts)!==JSON.stringify(expected))throw D.fail('待删除数量已变化，请重新预览确认',409);
+            if(!Object.values(p.counts).some(Boolean))throw D.fail('没有可删除的记录',409);
+            const backupPath=backupDirectory?D.backup(this,p,backupDirectory):null;
+            return {...D.apply(this,p,randomUUID(),'desktop'),backupPath,room:p.room,sceneId:p.sceneId,kind:p.kind};
+        });
+        this.dataVersion++;
+        return result;
+    }
+    syncDeletion(row) {
+        const id=String(row?.id||'');
+        if(!/^[a-zA-Z0-9_-]{8,120}$/.test(id)||row.scope!=='scene'||!['gifts','sc'].includes(row.kind)||!millis(row.cutoffTime))return false;
+        if(this.one('SELECT id FROM deletions WHERE id=?',id))return true;
+        let p;
+        try{p=D.plan(this,row,{remote:true});}catch(error){if(error.status===400||error.status===409)return false;throw error;}
+        D.apply(this,p,id,str(row.author||'scriptcat',80));
+        return true;
     }
     setValue(table, row) {
         const key = row?.key;
@@ -343,14 +379,15 @@ class Archive {
             ...Object.fromEntries(this.rows('SELECT key,value FROM custom_dict').map(row => [row.key, normalizeDict(JSON.parse(row.value))])) };
     }
     pull(since) {
-        const queries = ['scenes', 'settings', 'custom_dict'].map(table => this.rows('SELECT * FROM ' + table + ' WHERE revision>? ORDER BY revision LIMIT 251', since)
+        const queries = ['scenes', 'settings', 'custom_dict','deletions'].map(table => this.rows('SELECT * FROM ' + table + ' WHERE revision>? ORDER BY revision LIMIT 251', since)
             .map(row => ({ table, row })));
         const changes = queries.flat().sort((a, b) => a.row.revision - b.row.revision);
         const selected = changes.slice(0, 250);
-        const result = { scenes: [], settings: [], custom_dict: [], more: changes.length > 250,
+        const result = { scenes: [], settings: [], custom_dict: [], deletions:[], more: changes.length > 250,
             revision: changes.length > 250 ? selected.at(-1).row.revision : this.change };
         for (const { table, row } of selected) {
             if (table === 'scenes') result.scenes.push(dataOf(row));
+            else if(table==='deletions')result.deletions.push(D.wire(this,row));
             else result[table].push({ ...row, value: JSON.parse(row.value) });
         }
         return result;

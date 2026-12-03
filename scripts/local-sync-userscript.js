@@ -51,6 +51,140 @@
                 });
             });
         }
+        const tombstones='desktopDeletions';
+        const knownTombs=new Map(), txTombs=new WeakMap(), exactSets=new WeakMap();
+        let deletionChannel;
+        const prefixOf=value=>String(value||'').split(/[:|]/,1)[0];
+        const swapRoom=(value,room)=>value==='unassigned'?value:room+String(value||'').slice(prefixOf(value).length);
+        const normName=x=>String(x||'').normalize('NFKC').trim().toLowerCase();
+        const goodName=x=>x&&x!=='未知用户'&&!/[*＊]{2,}/.test(x);
+        function matchesDeletion(table,row,t){
+            if(!row||!['scenes','chats','records'].includes(table))return false;
+            const room=String(row.room||''), rooms=t.aliases||[t.room];
+            if(room!==t.room&&!rooms.includes(room))return false;
+            const scene=table==='scenes'?row.id:row.sceneId||'unassigned';
+            const key=row.key||row.archiveKey;
+            if(t.scope!=='scene'){
+                if(table!==(t.scope==='chat'?'chats':'records'))return false;
+                const canonical=swapRoom(key,t.room);
+                let keys=exactSets.get(t);
+                if(!keys){keys=new Set([t.targetKey,...(t.targetKeys||[])].map(k=>swapRoom(k,t.room)));exactSets.set(t,keys);}
+                if(keys.has(canonical))return true;
+                const f=t.fingerprint;
+                if(t.scope==='chat'&&f&&(String(key).includes(':local:')||String(f.key).includes(':local:'))&&
+                    Math.abs(row.time-f.time)<=(String(key).includes(':local:')&&String(f.key).includes(':local:')?3000:5000)&&
+                    (row.uid&&f.uid?String(row.uid)===String(f.uid):goodName(row.user)&&goodName(f.user)&&normName(row.user)===normName(f.user))&&row.text===f.text)return true;
+                return false;
+            }
+            const same=swapRoom(scene,t.room)===t.sceneId;
+            if(table==='scenes')return same&&t.kind==='all';
+            const time=Number(row.time);
+            const inferred=scene==='unassigned'&&t.rangeFrom>0&&time>=t.rangeFrom&&time<=t.rangeTo;
+            if((!same&&!inferred)||time>t.cutoffTime)return false;
+            return t.kind==='all'||table==='chats'&&t.kind==='chat'||table==='records'&&(t.kind==='sc'&&row.kind==='sc'||t.kind==='gifts'&&['gift','guard'].includes(row.kind));
+        }
+        function rememberTombstones(rows){for(const t of rows||[])knownTombs.set(t.id,t);}
+        function isBlocked(table,row){for(const t of knownTombs.values())if(matchesDeletion(table,row,t))return true;return false;}
+        function guard(tx,table,row,callback,onBlocked=()=>{}){
+            let state=txTombs.get(tx);
+            if(state?.ready){if(!state.rows.some(t=>matchesDeletion(table,row,t)))callback();else onBlocked();return;}
+            if(state){state.pending.push([table,row,callback,onBlocked]);return;}
+            state={ready:false,rows:[],pending:[[table,row,callback,onBlocked]]};txTombs.set(tx,state);
+            const req=tx.objectStore(tombstones).getAll();
+            req.onsuccess=()=>{
+                state.rows=req.result;state.ready=true;rememberTombstones(state.rows);
+                for(const [name,value,fn,blocked] of state.pending)if(!state.rows.some(t=>matchesDeletion(name,value,t)))fn();else blocked();
+                state.pending=[];
+            };
+        }
+        function cursorDelete(index,range,predicate){
+            const req=index.openCursor(range);
+            req.onsuccess=()=>{const cur=req.result;if(!cur)return;if(predicate(cur.value))cur.delete();cur.continue();};
+        }
+        function eraseRows(tx,t){
+            const rooms=[...new Set([t.room,...(t.aliases||[])])];
+            for(const room of rooms){
+                const scene=swapRoom(t.sceneId,room);
+                if(t.scope!=='scene'){
+                    const table=t.scope==='chat'?'chats':'records', store=tx.objectStore(table);
+                    for(const key of [t.targetKey,...(t.targetKeys||[])])if(key)store.delete(swapRoom(key,room));
+                    if(t.scope==='chat'&&t.fingerprint){
+                        const time=t.fingerprint.time;
+                        cursorDelete(store.index('roomTime'),IDBKeyRange.bound([room,Math.max(0,time-5000)],[room,time+5000,[]]),r=>matchesDeletion(table,r,t));
+                    }
+                    continue;
+                }
+                if(t.kind==='all'&&scene!=='unassigned')tx.objectStore('scenes').delete(scene);
+                const range=IDBKeyRange.bound([room,scene,0],[room,scene,t.cutoffTime,[]]);
+                if(t.kind==='all'||t.kind==='chat')cursorDelete(tx.objectStore('chats').index('sceneTime'),range,r=>matchesDeletion('chats',r,t));
+                if(t.kind!=='chat'){
+                    const names=t.kind==='sc'?['sc']:t.kind==='gifts'?['gift','guard']:['gift','guard','sc'];
+                    for(const kind of names)cursorDelete(tx.objectStore('records').index('sceneKindTime'),IDBKeyRange.bound([room,scene,kind,0],[room,scene,kind,t.cutoffTime,[]]),r=>matchesDeletion('records',r,t));
+                }
+                if(t.rangeFrom>0&&scene!=='unassigned')for(const table of ['chats','records']){
+                    cursorDelete(tx.objectStore(table).index('sceneTime'),IDBKeyRange.bound([room,'unassigned',t.rangeFrom],[room,'unassigned',t.rangeTo,[]]),r=>matchesDeletion(table,r,t));
+                }
+            }
+        }
+        function cleanOutbox(tx,tombs){
+            cursorDelete(tx.objectStore(outbox),null,item=>item.table!=='deletions'&&tombs.some(t=>matchesDeletion(item.table,item.row,t)));
+        }
+        function notifyDeleted(rows,broadcast=true){
+            rememberTombstones(rows);
+            try{if(typeof LiveArchive!=='undefined')LiveArchive.applyDeletions?.(rows);}catch{}
+            try{if(typeof ChatStatsModule!=='undefined')ChatStatsModule.applyDeletions?.(rows);}catch{}
+            try{if(typeof LiveRecordsModule!=='undefined')LiveRecordsModule.refreshDeleted?.();}catch{}
+            if(broadcast)deletionChannel?.postMessage('deleted');
+            notifyUI('archive');notifyUI('chat');notifyUI('records');
+        }
+        async function reloadDeletions(){
+            if(!IS_LIVE_HOST)return;
+            const db=await LiveArchive.open();
+            const rows=await new Promise((resolve,reject)=>{const req=db.transaction(tombstones).objectStore(tombstones).getAll();req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+            notifyDeleted(rows,false);
+        }
+        async function applyDeletions(rows){
+            if(!IS_LIVE_HOST||!Array.isArray(rows)||!rows.length)return;
+            const db=await LiveArchive.open();
+            const applied=await new Promise((resolve,reject)=>{
+                const tx=db.transaction([...stores,outbox,tombstones],'readwrite'),store=tx.objectStore(tombstones),changed=[];
+                tx.onabort=()=>reject(tx.error);tx.oncomplete=()=>resolve(changed);
+                const q=store.getAll();
+                q.onsuccess=()=>{
+                    const existing=new Map(q.result.map(t=>[t.id,t]));
+                    for(const t of rows){
+                        if((existing.get(t.id)?.revision||0)>=t.revision)continue;
+                        store.put(t);eraseRows(tx,t);changed.push(t);
+                    }
+                    if(changed.length)cleanOutbox(tx,changed);
+                };
+            });
+            if(applied.length)notifyDeleted(applied);
+        }
+        function queueDeletion(tx,room,sceneId,kind,cutoffTime=Date.now()){
+            const t={id:crypto.randomUUID(),scope:'scene',room,sceneId,kind,targetKey:'',cutoffTime,deletedAt:Date.now(),author:client(),revision:0,aliases:[room]};
+            tx.objectStore(tombstones).put(t);
+            eraseRows(tx,t);cleanOutbox(tx,[t]);
+            tx.objectStore(outbox).put({table:'deletions',key:t.id,stamp:Date.now(),nonce:crypto.randomUUID(),row:t});
+            return t;
+        }
+        async function sendPendingDeletions(connection){
+            if(!IS_LIVE_HOST)return;
+            const db=await LiveArchive.open();
+            for(;;){
+                const rows=await new Promise((resolve,reject)=>{
+                    const req=db.transaction(outbox).objectStore(outbox).getAll(IDBKeyRange.bound(['deletions'],['deletions',[]]),batchSize);
+                    req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+                });
+                if(!rows.length)return;
+                if(!same(connection))throw Error('配对已更新，删除同步暂停');
+                const result=await request(connection,'push',{deletions:rows.map(x=>x.row)});
+                if(!same(connection))return;
+                if(result.counts?.deletions!==rows.length||result.rejected.length)throw Error('删除同步待处理，请确认桌面端已升级至 v1.6.3');
+                await acknowledge(rows);
+            }
+        }
+
         function enqueue(tx, table, row) {
             if (!pair()) return;
             tx.objectStore(outbox).put({ table, key: table === 'scenes' ? row.id : row.key,
@@ -118,6 +252,7 @@
             do {
                 response = await request(connection, 'pull?since=' + revision);
                 if (!same(connection)) return;
+                await applyDeletions(response.deletions||[]);
                 for (const item of [...response.settings, ...response.custom_dict]) recordRemote(item);
                 revision = response.revision;
             } while (response.more);
@@ -156,6 +291,8 @@
                 boot = status.boot;
                 await pull(connection, true);
             }
+            await pull(connection);
+            await sendPendingDeletions(connection);
             await sendValues(connection, newPair);
             identity = signature;
             let remaining = false;
@@ -201,6 +338,10 @@
         function attach() {
             if (running || !host()) return;
             running = true;
+            if(IS_LIVE_HOST&&typeof BroadcastChannel==='function'){
+                deletionChannel=new BroadcastChannel('bili-toolbox-deletions-v163');
+                deletionChannel.onmessage=()=>void reloadDeletions().catch(()=>{});
+            }
             for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
                 if (prev !== next) track(entry, next, remote);
             });
@@ -224,11 +365,14 @@
         async function migrate() {
             const connection = pair();
             if (!connection || !IS_LIVE_HOST || state.migrating) return;
+            if(working){show({text:'同步进行中，请稍后迁移'});return;}
             const checkpoint = 'toolbox.desktopMigration.' + connection.port;
             const run = async () => {
                 show({ migrating: true, text: '正在迁移浏览器归档…', progress: 0, total: 0 });
                 try {
                     await request(connection, 'status');
+                    await pull(connection,true);
+                    await sendPendingDeletions(connection);
                     const total = await totals();
                     let point = gmGet(checkpoint, null);
                     if (!point || point.token !== connection.token) point = { token: connection.token, index: 0, after: '', progress: 0, errors: 0 };
@@ -236,6 +380,8 @@
                         const table = stores[i];
                         const key = table === 'scenes' ? 'id' : 'key';
                         for (;;) {
+                            await pull(connection);
+                            await sendPendingDeletions(connection);
                             if (!same(connection)) throw Error('配对已更新，迁移暂停');
                             const rows = await queuedPage(table, null, point.after);
                             if (!rows.length) break;
@@ -248,6 +394,7 @@
                         point = { ...point, after: '', index: i + 1 };
                         gmSet(checkpoint, point);
                     }
+                    await pull(connection);
                     gmSet(checkpoint, null);
                     show({ progress: total, total, errors: state.errors + point.errors,
                         text: '迁移完成 · 已处理 ' + point.progress + ' 条' + (point.errors ? ' · 跳过 ' + point.errors + ' 条格式异常记录' : '') });
@@ -324,5 +471,5 @@
             render(state);
             return details;
         }
-        return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu };
+        return { enqueue, success, attach, card, outbox, tombstones, rememberDanmu, matchDanmu, guard, isBlocked, rememberTombstones, matchesDeletion, queueDeletion, notifyDeleted };
     })();

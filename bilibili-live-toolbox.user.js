@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.6.2
+// @version      1.6.3
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -723,6 +723,12 @@
         return liveEmojiId(value).replace(/^(?:UPOWER|UP)_\d+_/i, '').toLowerCase();
     }
 
+    function displayEmojiName(value){
+        const name=liveEmojiId(value).replace(/^(?:UPOWER|UP)_\d+_/i,'').trim();
+        if(/^(?:[oOtTqQxX]|[>\-^=._<])_(?:[oOtTqQxX]|[>\-^=._<])$/.test(name.replace(/\s+/g,'')))return name;
+        const i=name.lastIndexOf('_'),prefix=name.slice(0,i).trim(),suffix=name.slice(i+1).trim();
+        return i>=0&&suffix&&(/[\p{Script=Han}]/u.test(prefix)||prefix.length>=3&&/[a-z0-9]/i.test(prefix))?suffix:name;
+    }
     function liveEmojiUrl(value) {
         if (!value) return '';
         try {
@@ -2094,6 +2100,140 @@
                 });
             });
         }
+        const tombstones='desktopDeletions';
+        const knownTombs=new Map(), txTombs=new WeakMap(), exactSets=new WeakMap();
+        let deletionChannel;
+        const prefixOf=value=>String(value||'').split(/[:|]/,1)[0];
+        const swapRoom=(value,room)=>value==='unassigned'?value:room+String(value||'').slice(prefixOf(value).length);
+        const normName=x=>String(x||'').normalize('NFKC').trim().toLowerCase();
+        const goodName=x=>x&&x!=='未知用户'&&!/[*＊]{2,}/.test(x);
+        function matchesDeletion(table,row,t){
+            if(!row||!['scenes','chats','records'].includes(table))return false;
+            const room=String(row.room||''), rooms=t.aliases||[t.room];
+            if(room!==t.room&&!rooms.includes(room))return false;
+            const scene=table==='scenes'?row.id:row.sceneId||'unassigned';
+            const key=row.key||row.archiveKey;
+            if(t.scope!=='scene'){
+                if(table!==(t.scope==='chat'?'chats':'records'))return false;
+                const canonical=swapRoom(key,t.room);
+                let keys=exactSets.get(t);
+                if(!keys){keys=new Set([t.targetKey,...(t.targetKeys||[])].map(k=>swapRoom(k,t.room)));exactSets.set(t,keys);}
+                if(keys.has(canonical))return true;
+                const f=t.fingerprint;
+                if(t.scope==='chat'&&f&&(String(key).includes(':local:')||String(f.key).includes(':local:'))&&
+                    Math.abs(row.time-f.time)<=(String(key).includes(':local:')&&String(f.key).includes(':local:')?3000:5000)&&
+                    (row.uid&&f.uid?String(row.uid)===String(f.uid):goodName(row.user)&&goodName(f.user)&&normName(row.user)===normName(f.user))&&row.text===f.text)return true;
+                return false;
+            }
+            const same=swapRoom(scene,t.room)===t.sceneId;
+            if(table==='scenes')return same&&t.kind==='all';
+            const time=Number(row.time);
+            const inferred=scene==='unassigned'&&t.rangeFrom>0&&time>=t.rangeFrom&&time<=t.rangeTo;
+            if((!same&&!inferred)||time>t.cutoffTime)return false;
+            return t.kind==='all'||table==='chats'&&t.kind==='chat'||table==='records'&&(t.kind==='sc'&&row.kind==='sc'||t.kind==='gifts'&&['gift','guard'].includes(row.kind));
+        }
+        function rememberTombstones(rows){for(const t of rows||[])knownTombs.set(t.id,t);}
+        function isBlocked(table,row){for(const t of knownTombs.values())if(matchesDeletion(table,row,t))return true;return false;}
+        function guard(tx,table,row,callback,onBlocked=()=>{}){
+            let state=txTombs.get(tx);
+            if(state?.ready){if(!state.rows.some(t=>matchesDeletion(table,row,t)))callback();else onBlocked();return;}
+            if(state){state.pending.push([table,row,callback,onBlocked]);return;}
+            state={ready:false,rows:[],pending:[[table,row,callback,onBlocked]]};txTombs.set(tx,state);
+            const req=tx.objectStore(tombstones).getAll();
+            req.onsuccess=()=>{
+                state.rows=req.result;state.ready=true;rememberTombstones(state.rows);
+                for(const [name,value,fn,blocked] of state.pending)if(!state.rows.some(t=>matchesDeletion(name,value,t)))fn();else blocked();
+                state.pending=[];
+            };
+        }
+        function cursorDelete(index,range,predicate){
+            const req=index.openCursor(range);
+            req.onsuccess=()=>{const cur=req.result;if(!cur)return;if(predicate(cur.value))cur.delete();cur.continue();};
+        }
+        function eraseRows(tx,t){
+            const rooms=[...new Set([t.room,...(t.aliases||[])])];
+            for(const room of rooms){
+                const scene=swapRoom(t.sceneId,room);
+                if(t.scope!=='scene'){
+                    const table=t.scope==='chat'?'chats':'records', store=tx.objectStore(table);
+                    for(const key of [t.targetKey,...(t.targetKeys||[])])if(key)store.delete(swapRoom(key,room));
+                    if(t.scope==='chat'&&t.fingerprint){
+                        const time=t.fingerprint.time;
+                        cursorDelete(store.index('roomTime'),IDBKeyRange.bound([room,Math.max(0,time-5000)],[room,time+5000,[]]),r=>matchesDeletion(table,r,t));
+                    }
+                    continue;
+                }
+                if(t.kind==='all'&&scene!=='unassigned')tx.objectStore('scenes').delete(scene);
+                const range=IDBKeyRange.bound([room,scene,0],[room,scene,t.cutoffTime,[]]);
+                if(t.kind==='all'||t.kind==='chat')cursorDelete(tx.objectStore('chats').index('sceneTime'),range,r=>matchesDeletion('chats',r,t));
+                if(t.kind!=='chat'){
+                    const names=t.kind==='sc'?['sc']:t.kind==='gifts'?['gift','guard']:['gift','guard','sc'];
+                    for(const kind of names)cursorDelete(tx.objectStore('records').index('sceneKindTime'),IDBKeyRange.bound([room,scene,kind,0],[room,scene,kind,t.cutoffTime,[]]),r=>matchesDeletion('records',r,t));
+                }
+                if(t.rangeFrom>0&&scene!=='unassigned')for(const table of ['chats','records']){
+                    cursorDelete(tx.objectStore(table).index('sceneTime'),IDBKeyRange.bound([room,'unassigned',t.rangeFrom],[room,'unassigned',t.rangeTo,[]]),r=>matchesDeletion(table,r,t));
+                }
+            }
+        }
+        function cleanOutbox(tx,tombs){
+            cursorDelete(tx.objectStore(outbox),null,item=>item.table!=='deletions'&&tombs.some(t=>matchesDeletion(item.table,item.row,t)));
+        }
+        function notifyDeleted(rows,broadcast=true){
+            rememberTombstones(rows);
+            try{if(typeof LiveArchive!=='undefined')LiveArchive.applyDeletions?.(rows);}catch{}
+            try{if(typeof ChatStatsModule!=='undefined')ChatStatsModule.applyDeletions?.(rows);}catch{}
+            try{if(typeof LiveRecordsModule!=='undefined')LiveRecordsModule.refreshDeleted?.();}catch{}
+            if(broadcast)deletionChannel?.postMessage('deleted');
+            notifyUI('archive');notifyUI('chat');notifyUI('records');
+        }
+        async function reloadDeletions(){
+            if(!IS_LIVE_HOST)return;
+            const db=await LiveArchive.open();
+            const rows=await new Promise((resolve,reject)=>{const req=db.transaction(tombstones).objectStore(tombstones).getAll();req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+            notifyDeleted(rows,false);
+        }
+        async function applyDeletions(rows){
+            if(!IS_LIVE_HOST||!Array.isArray(rows)||!rows.length)return;
+            const db=await LiveArchive.open();
+            const applied=await new Promise((resolve,reject)=>{
+                const tx=db.transaction([...stores,outbox,tombstones],'readwrite'),store=tx.objectStore(tombstones),changed=[];
+                tx.onabort=()=>reject(tx.error);tx.oncomplete=()=>resolve(changed);
+                const q=store.getAll();
+                q.onsuccess=()=>{
+                    const existing=new Map(q.result.map(t=>[t.id,t]));
+                    for(const t of rows){
+                        if((existing.get(t.id)?.revision||0)>=t.revision)continue;
+                        store.put(t);eraseRows(tx,t);changed.push(t);
+                    }
+                    if(changed.length)cleanOutbox(tx,changed);
+                };
+            });
+            if(applied.length)notifyDeleted(applied);
+        }
+        function queueDeletion(tx,room,sceneId,kind,cutoffTime=Date.now()){
+            const t={id:crypto.randomUUID(),scope:'scene',room,sceneId,kind,targetKey:'',cutoffTime,deletedAt:Date.now(),author:client(),revision:0,aliases:[room]};
+            tx.objectStore(tombstones).put(t);
+            eraseRows(tx,t);cleanOutbox(tx,[t]);
+            tx.objectStore(outbox).put({table:'deletions',key:t.id,stamp:Date.now(),nonce:crypto.randomUUID(),row:t});
+            return t;
+        }
+        async function sendPendingDeletions(connection){
+            if(!IS_LIVE_HOST)return;
+            const db=await LiveArchive.open();
+            for(;;){
+                const rows=await new Promise((resolve,reject)=>{
+                    const req=db.transaction(outbox).objectStore(outbox).getAll(IDBKeyRange.bound(['deletions'],['deletions',[]]),batchSize);
+                    req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+                });
+                if(!rows.length)return;
+                if(!same(connection))throw Error('配对已更新，删除同步暂停');
+                const result=await request(connection,'push',{deletions:rows.map(x=>x.row)});
+                if(!same(connection))return;
+                if(result.counts?.deletions!==rows.length||result.rejected.length)throw Error('删除同步待处理，请确认桌面端已升级至 v1.6.3');
+                await acknowledge(rows);
+            }
+        }
+
         function enqueue(tx, table, row) {
             if (!pair()) return;
             tx.objectStore(outbox).put({ table, key: table === 'scenes' ? row.id : row.key,
@@ -2161,6 +2301,7 @@
             do {
                 response = await request(connection, 'pull?since=' + revision);
                 if (!same(connection)) return;
+                await applyDeletions(response.deletions||[]);
                 for (const item of [...response.settings, ...response.custom_dict]) recordRemote(item);
                 revision = response.revision;
             } while (response.more);
@@ -2199,6 +2340,8 @@
                 boot = status.boot;
                 await pull(connection, true);
             }
+            await pull(connection);
+            await sendPendingDeletions(connection);
             await sendValues(connection, newPair);
             identity = signature;
             let remaining = false;
@@ -2244,6 +2387,10 @@
         function attach() {
             if (running || !host()) return;
             running = true;
+            if(IS_LIVE_HOST&&typeof BroadcastChannel==='function'){
+                deletionChannel=new BroadcastChannel('bili-toolbox-deletions-v163');
+                deletionChannel.onmessage=()=>void reloadDeletions().catch(()=>{});
+            }
             for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
                 if (prev !== next) track(entry, next, remote);
             });
@@ -2267,11 +2414,14 @@
         async function migrate() {
             const connection = pair();
             if (!connection || !IS_LIVE_HOST || state.migrating) return;
+            if(working){show({text:'同步进行中，请稍后迁移'});return;}
             const checkpoint = 'toolbox.desktopMigration.' + connection.port;
             const run = async () => {
                 show({ migrating: true, text: '正在迁移浏览器归档…', progress: 0, total: 0 });
                 try {
                     await request(connection, 'status');
+                    await pull(connection,true);
+                    await sendPendingDeletions(connection);
                     const total = await totals();
                     let point = gmGet(checkpoint, null);
                     if (!point || point.token !== connection.token) point = { token: connection.token, index: 0, after: '', progress: 0, errors: 0 };
@@ -2279,6 +2429,8 @@
                         const table = stores[i];
                         const key = table === 'scenes' ? 'id' : 'key';
                         for (;;) {
+                            await pull(connection);
+                            await sendPendingDeletions(connection);
                             if (!same(connection)) throw Error('配对已更新，迁移暂停');
                             const rows = await queuedPage(table, null, point.after);
                             if (!rows.length) break;
@@ -2291,6 +2443,7 @@
                         point = { ...point, after: '', index: i + 1 };
                         gmSet(checkpoint, point);
                     }
+                    await pull(connection);
                     gmSet(checkpoint, null);
                     show({ progress: total, total, errors: state.errors + point.errors,
                         text: '迁移完成 · 已处理 ' + point.progress + ' 条' + (point.errors ? ' · 跳过 ' + point.errors + ' 条格式异常记录' : '') });
@@ -2367,7 +2520,7 @@
             render(state);
             return details;
         }
-        return { enqueue, success, attach, card, outbox, rememberDanmu, matchDanmu };
+        return { enqueue, success, attach, card, outbox, tombstones, rememberDanmu, matchDanmu, guard, isBlocked, rememberTombstones, matchesDeletion, queueDeletion, notifyDeleted };
     })();
 
     const LiveArchive = (() => {
@@ -2389,7 +2542,7 @@
         function open() {
             if (database) return database;
             database = new Promise((resolve, reject) => {
-                const request = indexedDB.open('bili-toolbox-live-records', 3);
+                const request = indexedDB.open('bili-toolbox-live-records', 4);
                 request.onupgradeneeded = () => {
                     const db = request.result;
                     const records = db.objectStoreNames.contains('records')
@@ -2402,12 +2555,17 @@
                     if (!records.indexNames.contains('sceneKindTime')) records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);
                     if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'key' }).createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
                     if (!db.objectStoreNames.contains('scenes')) db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);
-                    db.createObjectStore(LocalSyncModule.outbox, { keyPath: ['table', 'key'] }).createIndex('stamp', 'stamp');
+                    if(!db.objectStoreNames.contains(LocalSyncModule.outbox))db.createObjectStore(LocalSyncModule.outbox, { keyPath: ['table', 'key'] }).createIndex('stamp', 'stamp');
+                    if(!db.objectStoreNames.contains(LocalSyncModule.tombstones))db.createObjectStore(LocalSyncModule.tombstones,{keyPath:'id'});
+                    const chats=request.transaction.objectStore('chats');
+                    if(!chats.indexNames.contains('roomTime'))chats.createIndex('roomTime',['room','time','key']);
                 };
                 request.onsuccess = () => {
                     const db = request.result;
                     db.onversionchange = () => { db.close(); database = null; };
-                    resolve(db);
+                    const tombReq=db.transaction(LocalSyncModule.tombstones).objectStore(LocalSyncModule.tombstones).getAll();
+                    tombReq.onsuccess=()=>{LocalSyncModule.rememberTombstones(tombReq.result);resolve(db);};
+                    tombReq.onerror=()=>{db.close();reject(tombReq.error);};
                 };
                 request.onerror = () => reject(request.error);
                 request.onblocked = () => {
@@ -2513,7 +2671,7 @@
         async function saveScene(scene, range) {
             const db = await open();
             return new Promise((resolve, reject) => {
-                const tx = db.transaction(['scenes', LocalSyncModule.outbox], 'readwrite');
+                const tx = db.transaction(['scenes', LocalSyncModule.outbox, LocalSyncModule.tombstones], 'readwrite');
                 const store = tx.objectStore('scenes');
                 const request = store.get(scene.id);
                 let merged;
@@ -2536,8 +2694,9 @@
                         lastLiveAt: Math.max(scene.lastLiveAt || 0, previous?.lastLiveAt || 0),
                         coverage: mergeCoverage(previous?.coverage || [], range)
                     };
-                    store.put(merged);
-                    LocalSyncModule.enqueue(tx, "scenes", merged);
+                    LocalSyncModule.guard(tx,'scenes',merged,()=>{
+                        store.put(merged);LocalSyncModule.enqueue(tx,'scenes',merged);
+                    },()=>{merged=null;});
                 };
                 tx.onabort = () => reject(tx.error);
                 tx.oncomplete = () => { LocalSyncModule.success(); resolve(merged); };
@@ -2604,7 +2763,7 @@
             const db = await open();
             const range = IDBKeyRange.bound([scene.room, untimed, from], [scene.room, untimed, to, []]);
             return new Promise((resolve, reject) => {
-                const tx = db.transaction(['chats', 'records', LocalSyncModule.outbox], 'readwrite');
+                const tx = db.transaction(['chats', 'records', LocalSyncModule.outbox, LocalSyncModule.tombstones], 'readwrite');
                 let adopted = 0;
                 for (const name of ['chats', 'records']) {
                     const request = tx.objectStore(name).index('sceneTime').openCursor(range);
@@ -2612,10 +2771,9 @@
                         const cursor = request.result;
                         if (!cursor) return;
                         const row = { ...cursor.value, sceneId: scene.id };
-                        cursor.update(row);
-                        LocalSyncModule.enqueue(tx, name, row);
-                        adopted++;
-                        cursor.continue();
+                        LocalSyncModule.guard(tx,name,row,()=>{
+                            cursor.update(row);LocalSyncModule.enqueue(tx,name,row);adopted++;cursor.continue();
+                        },()=>{cursor.delete();tx.objectStore(LocalSyncModule.outbox).delete([name,row.key]);cursor.continue();});
                     };
                 }
                 tx.oncomplete = () => { if (adopted) LocalSyncModule.success(); resolve(adopted); };
@@ -2672,6 +2830,7 @@
                         const range = listening(entry) ? capture(scene, now, entry.listeningSince || now) : null;
                         const saved = await saveScene(scene, range);
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        if(!saved){entry.scene=null;entry.live=false;presence=null;return entry;}
                         entry.scene = saved;
                         entry.sceneFrom = from;
                         entry.live = true;
@@ -2724,7 +2883,7 @@
                 titleAt: at
             };
             void saveScene(updated, null).then(saved => {
-                if (entry === roomState && entry.scene?.id === saved.id) {
+                if (entry === roomState && saved && entry.scene?.id === saved.id) {
                     entry.scene = saved;
                     notifyUI('archive');
                 }
@@ -2770,7 +2929,7 @@
                 try {
                     const db = await open();
                     await new Promise((resolve, reject) => {
-                        const tx = db.transaction(['chats', LocalSyncModule.outbox], 'readwrite');
+                        const tx = db.transaction(['chats', LocalSyncModule.outbox, LocalSyncModule.tombstones], 'readwrite');
                         const store = tx.objectStore('chats');
                         for (const item of batch) {
                             const request = store.get(item.key);
@@ -2779,8 +2938,7 @@
                                 const tagged = item.sceneId && item.sceneId !== untimed ? item.sceneId : sceneFor(item.room, item.time);
                                 const sceneId = old?.sceneId && old.sceneId !== untimed ? old.sceneId : tagged;
                                 const row = { ...old, ...item, sceneId, time: old?.time || item.time };
-                                store.put(row);
-                                LocalSyncModule.enqueue(tx, "chats", row);
+                                LocalSyncModule.guard(tx,'chats',row,()=>{store.put(row);LocalSyncModule.enqueue(tx,'chats',row);});
                             };
                         }
                         tx.oncomplete = () => { LocalSyncModule.success(); resolve(); };
@@ -2932,7 +3090,13 @@
             });
         }
 
-        return { open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,
+        function applyDeletions(rows) {
+            chatQueue=chatQueue.filter(row=>!rows.some(t=>LocalSyncModule.matchesDeletion('chats',row,t)));
+            if(roomState?.scene&&rows.some(t=>LocalSyncModule.matchesDeletion('scenes',roomState.scene,t))){
+                roomState.scene=null;roomState.live=false;roomState.epoch++;roomState.promise=null;presence=null;
+            }
+        }
+        return { applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,
             markListening,
             archiveChat, flushChats, readChats, hasData, getSceneSummary, exportChats, untimed, coverageText, error: () => chatError };
     })();
@@ -3426,6 +3590,7 @@
         }
 
         function appendChat(record) {
+            if(LocalSyncModule.isBlocked('chats',{...record,room,key:record.archiveKey||record.key,sceneId:record.sceneId||store.sceneId||'unassigned'}))return;
             store.records.push(record);
             store.total++;
             if (guardLevelFor(record)) store.guardDanmaku++;
@@ -3516,8 +3681,9 @@
             const image = emoji.image || catalog?.image || '';
             const id = emoji.id || catalog?.id;
             return {
-                key: id ? `id:${id.toLowerCase()}` : image ? `image:${liveEmojiImageKey(image)}` : `name:${emoji.name}`,
-                name: catalog?.name || emoji.name,
+                key: image ? `image:${liveEmojiImageKey(image)}` : id ? `id:${id.toLowerCase()}` : `name:${liveEmojiId(emoji.rawName||emoji.name).toLowerCase()}`,
+                fullName:liveEmojiId(emoji.rawName||emoji.name||catalog?.name||id),
+                name: displayEmojiName(catalog?.name||emoji.name||id),
                 type: liveEmojiType(id, '') || catalog?.type || liveEmojiType('', image)
                     || (!id && /^\[[^\]]+\]$/.test(emoji.name) && !/^\[(?:UPOWER|UP)_/i.test(emoji.name) ? '通用' : ''),
                 image
@@ -3627,7 +3793,7 @@
                 user: record.user,
                 uid: record.uid,
                 text: record.text,
-                emojis: record.emojis.map(emoji => ({ ...emoji, ...describeEmoji(emoji), rawName: emoji.name })),
+                emojis: record.emojis.map(emoji => ({ ...emoji, ...describeEmoji(emoji), rawName: emoji.rawName||emoji.name })),
                 wealthLevel: badge.wealthLevel,
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
@@ -3772,7 +3938,21 @@
             }, 1500);
         }
 
+        function applyDeletions(rows) {
+            if(!store)return;
+            const current=store,remaining=[];
+            let changed=false;
+            for(const row of current.records.slice(current.first)){
+                if(rows.some(t=>LocalSyncModule.matchesDeletion('chats',{...row,room,key:row.archiveKey||row.key,sceneId:row.sceneId||current.sceneId||'unassigned'},t))){row.retained=false;changed=true;}
+                else remaining.push(row);
+            }
+            if(!changed)return;
+            resetStore(current.sceneId,current.started);store.adoption=current.adoption;
+            for(const row of remaining)appendChat(row);
+            notifyUI('chat');
+        }
         return {
+            applyDeletions,
             start,
             bind,
             getSnapshot,
@@ -4353,11 +4533,11 @@
                 const tagged = records.map(record => ({ ...record, sceneId: LiveArchive.sceneFor(room, record.time) }));
                 const db = await openDatabase();
                 await new Promise((resolve, reject) => {
-                    const tx = db.transaction(['records', LocalSyncModule.outbox], 'readwrite');
+                    const tx = db.transaction(['records', LocalSyncModule.outbox, LocalSyncModule.tombstones], 'readwrite');
                     tx.oncomplete = () => { LocalSyncModule.success(); resolve(); };
                     tx.onabort = () => reject(tx.error);
                     const store = tx.objectStore('records');
-                    function commit(row) { store.put(row); LocalSyncModule.enqueue(tx, 'records', row); }
+                    function commit(row) { LocalSyncModule.guard(tx,'records',row,()=>{store.put(row);LocalSyncModule.enqueue(tx,'records',row);}); }
                     for (const item of tagged) {
                         const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
                         const record = identity?.uidInferred ? { ...item, ...identity } : item;
@@ -4459,11 +4639,11 @@
             return IDBKeyRange.bound(prefix, [...prefix, []]);
         }
 
-        function countRoomRecords(index, room, sceneId, kinds, done) {
+        function countRoomRecords(index, room, sceneId, kinds, done, cutoff=Date.now()) {
             let remaining = kinds.length;
             const total = { count: 0, visibleCount: 0 };
             for (const kind of kinds) {
-                const range = recordKindRange(room, sceneId, kind);
+                const range=IDBKeyRange.bound([room,sceneId,kind,0],[room,sceneId,kind,cutoff,[]]);
                 const request = kind === 'guard' ? index.getAll(range) : index.count(range);
                 request.onsuccess = () => {
                     if (kind === 'guard') {
@@ -4482,26 +4662,19 @@
         async function manageRoomRecords(room, sceneId, kinds, expected = null) {
             const db = await openDatabase();
             const result = await new Promise((resolve, reject) => {
-                const tx = db.transaction('records', expected === null ? 'readonly' : 'readwrite');
+                const tx = db.transaction(expected===null?['records']:['records','chats','scenes',LocalSyncModule.outbox,LocalSyncModule.tombstones],expected===null?'readonly':'readwrite');
+                const cutoff=Date.now();let deletion=null;
                 const index = tx.objectStore('records').index('sceneKindTime');
                 let counts = { count: 0, visibleCount: 0 };
                 let deleted = false;
                 tx.onabort = () => reject(tx.error);
-                tx.oncomplete = () => resolve({ ...counts, deleted });
+                tx.oncomplete = () => {if(deletion){LocalSyncModule.notifyDeleted([deletion]);LocalSyncModule.success();}resolve({ ...counts, deleted });};
                 countRoomRecords(index, room, sceneId, kinds, current => {
                     counts = current;
                     if (!expected || counts.count !== expected.count || counts.visibleCount !== expected.visibleCount) return;
                     deleted = true;
-                    for (const kind of kinds) {
-                        const request = index.openCursor(recordKindRange(room, sceneId, kind));
-                        request.onsuccess = () => {
-                            const cursor = request.result;
-                            if (!cursor) return;
-                            cursor.delete();
-                            cursor.continue();
-                        };
-                    }
-                });
+                    deletion=LocalSyncModule.queueDeletion(tx,room,sceneId,kinds.length===1&&kinds[0]==='sc'?'sc':'gifts',cutoff);
+                },cutoff);
             });
             if (result.deleted) {
                 refresh();
@@ -4981,6 +5154,7 @@
             readSceneRecords,
             exportRecordsCsv,
             manageRoomRecords,
+            refreshDeleted:refresh,
             readUserRecords,
             status: room => ({
                 revision,
@@ -11137,7 +11311,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const names = new Map();
             const pending = (record.emojis || []).filter(emoji => emoji.image);
             for (const emoji of pending) {
-                for (const label of new Set([emoji.id, emoji.name, emoji.rawName].filter(Boolean).map(liveEmojiName))) {
+                for (const label of new Set([emoji.id, emoji.rawName, emoji.fullName, ...(!emoji.rawName&&!emoji.fullName?[emoji.name]:[])].filter(Boolean).map(liveEmojiName))) {
                     if (!names.has(label)) names.set(label, []);
                     names.get(label).push(emoji);
                 }
@@ -11146,13 +11320,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             const nodes = [];
             function icon(emoji, fallback) {
                 const img = el('img', {
-                    className: 'feed-emote', src: emoji.image, alt: fallback, title: fallback, loading: 'lazy'
+                    className: 'feed-emote', src: emoji.image, alt: displayEmojiName(emoji.name||fallback), title: liveEmojiId(emoji.fullName||emoji.rawName||fallback), loading: 'lazy'
                 });
                 img.addEventListener('error', () => img.replaceWith(document.createTextNode(fallback)), { once: true });
                 return img;
             }
             const text = String(record.text || '');
-            const imageCode = pending.some(emoji => [emoji.id, emoji.name, emoji.rawName]
+            const imageCode = pending.some(emoji => [emoji.id, emoji.rawName, emoji.fullName, ...(!emoji.rawName&&!emoji.fullName?[emoji.name]:[])]
                 .filter(Boolean).some(label => liveEmojiName(label) === liveEmojiName(text)));
             const tokens = imageCode && !text.includes('[') ? [{ 0: text, index: 0 }] : text.matchAll(/\[[^\[\]\r\n]{1,150}\]/g);
             let end = 0;
@@ -11161,9 +11335,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 const token = match[0];
                 const tokenId = liveEmojiId(token).toLowerCase();
                 const candidates = names.get(liveEmojiName(token)) || [];
-                const emoji = candidates.find(candidate => !used.has(candidate)
-                    && [candidate.id, candidate.rawName].filter(Boolean).some(value => liveEmojiId(value).toLowerCase() === tokenId))
-                    || candidates.find(candidate => !used.has(candidate) && !/^(?:upower|up)_\d+_/i.test(tokenId));
+                const emoji = candidates.find(candidate => [candidate.id,candidate.rawName,candidate.fullName,...(!candidate.rawName&&!candidate.fullName?[candidate.name]:[])].filter(Boolean).some(value=>liveEmojiId(value).toLowerCase()===tokenId));
                 if (emoji) {
                     used.add(emoji);
                     nodes.push(icon(emoji, token));
@@ -11375,13 +11547,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 } else {
                     const topCount = Math.max(1, snap.rank[0].count);
                     snap.rank.forEach((item, i) => {
-                        const nameEl = el('span', { className: 'rank-name', title: item.name }, item.name);
+                        const nameEl = el('span', { className: 'rank-name', title: item.fullName||item.name }, item.name);
                         const mediaEl = item.image
                             ? el('span', { className: 'rank-img-wrap' },
                                 el('img', {
                                     className: 'rank-image',
                                     alt: item.name,
-                                    title: item.name,
+                                    title: item.fullName||item.name,
                                     onError: (event) => event.currentTarget.parentElement.replaceWith(nameEl),
                                     src: item.image
                                 })

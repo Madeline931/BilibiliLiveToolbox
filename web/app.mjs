@@ -46,13 +46,13 @@ const blank = text => node('p', { class: 'empty' }, text);
 const opt = (value, label) => node('option', { value }, label);
 const t = (id, value) => { $(id).textContent = value; };
 let noticeTimeout;
-function notice(message, failed = false) {
+function notice(message, failed = false, duration = failed ? 10000 : 4100) {
     const alert = $('alert');
     alert.hidden = false;
     alert.textContent = message;
     alert.classList.toggle('error', failed);
     clearTimeout(noticeTimeout);
-    noticeTimeout = setTimeout(() => { alert.hidden = true; }, failed ? 10000 : 4100);
+    noticeTimeout = setTimeout(() => { alert.hidden = true; }, duration);
 }
 function fail(error) { notice(error.message || String(error), true); }
 
@@ -84,7 +84,7 @@ function safeImage(value) {
 }
 function image(emoji, outputClass = 'emoji') {
     const src = safeImage(emoji.image);
-    return src ? node('img', { class: outputClass, src, alt: emoji.name || '表情', title: emoji.name || '表情', loading: 'lazy' }) : null;
+    return src ? node('img', { class: outputClass, src, alt: emoji.name || '表情', title: emoji.fullName || String(emoji.rawName||emoji.name||'表情').replace(/^\[|\]$/g,''), loading: 'lazy' }) : null;
 }
 function guardTier(n) { return 'gift-g' + (guardLabels[n] ? n : 3); }
 function amountTier(row) {
@@ -111,7 +111,7 @@ const limits = prefix => {
     const [min,max]=value.split(':');return {min,max};
 };
 
-function rowCard(row) {
+function rowCard(row, canDelete=false) {
     const chat = !row.kind || row.kind === 'chat';
     const tier = chat ? '' : amountTier(row);
     const header = node('div', { class: 'row-head' });
@@ -124,6 +124,9 @@ function rowCard(row) {
     if (guardLabels[row.guardLevel]) header.append(node('span', { class: 'rec-pill ' + guardTier(row.guardLevel) }, guardLabels[row.guardLevel]));
     if (!chat && row.price != null) header.append(node('strong', { class: 'price' }, money.format(row.price)));
     header.append(node('time', { title: when(row.time) }, timeOnly(row.time)));
+    if(canDelete)header.append(node('button',{type:'button',class:'delete-row','aria-label':'删除此条记录',title:'删除此条记录',onClick:event=>{
+        event.stopPropagation();void openDeletion({scope:chat?'chat':'record',room:row.room,targetKey:row.key}).catch(fail);
+    }},'×'));
     const text = node('div');
     if (!chat) {
         text.append(row.text || '—', row.kind !== 'sc' && row.quantity ? ' ×' + row.quantity + (row.unit || '') : '');
@@ -133,7 +136,7 @@ function rowCard(row) {
         const content=row.text||'';
         const clean=v=>String(v||'').replace(/^\[|\]$/g,'').toLowerCase();
         const map=new Map();
-        for(const emoji of emojis)for(const key of [emoji.rawName,emoji.id,emoji.name])if(key)map.set(clean(key),emoji);
+        for(const emoji of emojis)for(const key of [emoji.rawName,emoji.fullName,emoji.id,...(!emoji.rawName&&!emoji.fullName?[emoji.name]:[])])if(key)map.set(clean(key),emoji);
         let position=0;
         const used=new Set();
         for(const match of content.matchAll(/\[[^\[\]\r\n]{1,150}\]/g)){
@@ -171,7 +174,7 @@ function feed(target, rows, message, mode='replace', scope='') {
         const fingerprint=JSON.stringify(row);
         let entry=old.nodes.get(row.key);
         if(!entry||entry.fingerprint!==fingerprint){
-            const card=rowCard(row);card.dataset.key=row.key;
+            const card=rowCard(row,!live&&state.local===true);card.dataset.key=row.key;
             if(entry){if(cursor===entry.el)cursor=card;entry.el.replaceWith(card);}
             entry={el:card,fingerprint};old.nodes.set(row.key,entry);
         }
@@ -285,17 +288,20 @@ async function refreshLive(force = false) {
     if (state.paused && !force) return;
     const epoch = ++state.liveEpoch;
     if (!room?.sceneId || !room.live) {
+        renderRevenue('live-kpis',null);
         feed('live-chats', [], room?.enabled ? '等待直播采集。' : '当前没有正在采集的弹幕。');
         feed('live-records', [], '本场记录将在直播期间显示。');
         return;
     }
     const q = $('live-q').value.trim();
     const common = { room: room.room, scene: room.sceneId, q };
-    const [chat, records] = await Promise.all([
+    const [chat, records, summary] = await Promise.all([
         api(url('/api/chats', { ...common, guard: $('live-guard').value, limit: 1000 })),
-        api(url('/api/records', { ...common, kind: state.kind, ...limits('live'), limit: 100 }))
+        api(url('/api/records', { ...common, kind: state.kind, ...limits('live'), limit: 100 })),
+        state.paused&&!force?Promise.resolve(null):api(url('/api/stats',{room:room.room,scene:room.sceneId,summary:1}))
     ]);
     if (epoch !== state.liveEpoch || state.tab !== 'live' || state.paused && !force) return;
+    if(summary&&(!state.paused||force))renderRevenue('live-kpis',summary);
     feed('live-chats',chat.items,q?'没有匹配的弹幕。':'本场尚未收到弹幕。','replace',JSON.stringify([common,$('live-guard').value]));
     feed('live-records',records.items,'当前筛选条件下暂无记录。','replace',JSON.stringify([common,state.kind,limits('live')]));
 }
@@ -316,6 +322,7 @@ async function loadScenes() {
         sceneLabel(scene))),
         ...(expectedRoom ? [opt('unassigned', '未归入场次')] : []));
     menu.value = state.scene;
+    updateDeleteAvailability();
     await refreshHistory();
 }
 function historyParams() {
@@ -335,10 +342,20 @@ function lookupRank(rank, stats, scopeKey) {
     void loadArchive().catch(fail);
     $('archive-feed').scrollIntoView({ block: 'nearest' });
 }
+function renderRevenue(target,data,history=false){
+    const r=data?.records||{},n=v=>formatter.format(v||0),yuan=v=>money.format(v||0);
+    const cards=[
+        ['弹幕数量',n(data?.total),history?'发言 '+n(data?.uniqueUsers)+' · 大航海弹幕 '+n(data?.guards)+' · 末分钟 '+n(data?.rate):'大航海弹幕 '+n(data?.guards)],
+        ['礼物营收',yuan(r.giftYuan),n(r.gifts)+' 条礼物'],
+        ['大航海营收',yuan(r.guardYuan),n(r.guards)+' 开通人次'],
+        ['SC 营收',yuan(r.scYuan),n(r.sc)+' 条 SC'],
+        ['总营收',yuan(r.totalYuan),n((r.gifts||0)+(r.guards||0)+(r.sc||0))+' 条营收记录']
+    ];
+    $(target).replaceChildren(...cards.map(([label,value,sub],i)=>node('article',{class:'glass kpi'+(i===4?' total-kpi':'')},node('small',{},label),node('b',{},value),node('small',{class:'kpi-sub'},sub))));
+}
 function renderStats(data, scopeKey) {
-    const cards = [['弹幕数',data.total],['发言观众',data.uniqueUsers],['大航海弹幕',data.guards],['末分钟弹幕',data.rate]];
-    $('kpis').replaceChildren(...cards.map(([label, count]) => node('article', { class: 'glass kpi' }, node('small', {}, label), node('b', {}, formatter.format(count)))));
-    t('chart-meta', '礼物 ' + data.records.gifts + ' · 大航海 ' + data.records.guards + ' · SC ' + data.records.sc + ' · 记录价值 ' + money.format(data.records.totalYuan));
+    renderRevenue('kpis',data,true);
+    t('chart-meta','礼物 '+data.records.gifts+' · 大航海 '+data.records.guards+' · SC '+data.records.sc+' · 总营收 '+money.format(data.records.totalYuan));
     const peak = Math.max(1, ...data.bins.map(bin => bin.count));
     $('trend').replaceChildren(...data.bins.map(bin => {
         const when = timeOnly(bin.at);
@@ -348,7 +365,7 @@ function renderStats(data, scopeKey) {
     }));
     $('trend').setAttribute('aria-label', data.bins.map(bin => timeOnly(bin.at) + ' ' + bin.count + ' 条').join('，'));
     const rankList = (items, isEmoji) => items.length ? items.map((item, index) => node('button',
-        { class: 'rank-row', onClick: () => lookupRank(isEmoji ? 'e:' + item.key : 'w:' + item.word, data, scopeKey) },
+        { class: 'rank-row', title:isEmoji?(item.fullName||item.rawName||item.name):undefined, onClick: () => lookupRank(isEmoji ? 'e:' + item.key : 'w:' + item.word, data, scopeKey) },
         node('span', { class: 'rank-number' }, String(index + 1)), isEmoji ? image(item) : null,
         item.name || item.word || '表情', node('b', { class: 'count' }, formatter.format(item.count)))) : [blank('当前范围内暂无数据。')];
     $('word-rank').replaceChildren(...rankList(data.wordRank, false));
@@ -365,6 +382,7 @@ function renderStats(data, scopeKey) {
     } else t('coverage', '选择单场直播可查看采集覆盖率与标题历史。');
 }
 async function refreshHistory(updateFeed=true) {
+    updateDeleteAvailability();
     const epoch = ++state.historyEpoch;
     const params = historyParams();
     const data = await api(url('/api/stats', params));
@@ -415,6 +433,66 @@ async function download(type) {
     document.body.append(anchor); anchor.click(); anchor.remove();
     setTimeout(() => URL.revokeObjectURL(path), 1500);
     notice('CSV 已生成');
+}
+function updateDeleteAvailability(){
+    $('manage-scene').hidden=!(state.local&&state.historyRoom&&state.scene);
+}
+let deleteSpec=null,deletePreview=null,deleteEpoch=0,deleteBusy=false;
+const numberOfDeleted=counts=>Object.values(counts||{}).reduce((sum,value)=>sum+Number(value||0),0);
+function deleteCounts(counts){return '弹幕 '+formatter.format(counts.chats||0)+' 条 · 礼物 '+formatter.format(counts.gifts||0)+' 条 · 大航海 '+formatter.format(counts.guards||0)+' 条 · SC '+formatter.format(counts.sc||0)+' 条'+(counts.scenes?' · 场次 '+counts.scenes+' 条':'');}
+async function previewDeletion(){
+    const epoch=++deleteEpoch;
+    deletePreview=null;$('delete-confirm').disabled=true;
+    const spec={...deleteSpec};if(spec.scope==='scene')spec.kind=$('delete-kind').value;
+    t('delete-counts','正在核对待删除数据…');
+    try{
+        const p=await api('/api/history/delete/preview',{method:'POST',body:spec});
+        if(epoch!==deleteEpoch||!$('delete-dialog').open)return;
+        deletePreview=p;
+        const target=[p.anchorName,p.room].filter(Boolean).join(' · ');
+        const scene=p.scene?when(p.scene.startedAt)+' — '+(p.scene.endedAt?when(p.scene.endedAt):'未记录结束')+' · '+(p.scene.title||'直播场次'):p.sceneId==='unassigned'?'未归入场次':'场次 '+p.sceneId;
+        const item=p.row?(' · '+(p.row.user||'未知用户')+' · '+when(p.row.time)+' · '+String(p.row.text||'').slice(0,220)):'';
+        t('delete-target',target+' · '+scene+item);
+        t('delete-counts','将永久删除 '+deleteCounts(p.counts)+'，并同步移除已配对的脚本猫归档。');
+        $('delete-confirm').disabled=!numberOfDeleted(p.counts);
+    }catch(error){if(epoch===deleteEpoch){t('delete-counts',error.message);$('delete-confirm').disabled=true;}}
+}
+async function openDeletion(spec){
+    if(!state.local||deleteBusy)return;
+    deleteSpec=spec;deletePreview=null;
+    const bulk=spec.scope==='scene';
+    $('delete-scope-options').hidden=!bulk;
+    $('delete-kind').value='chat';$('delete-backup').checked=bulk;
+    t('delete-target',roomLabel(spec.room));t('delete-counts','正在核对…');
+    if(!$('delete-dialog').open)$('delete-dialog').showModal();
+    $('delete-cancel').focus();
+    await previewDeletion();
+}
+async function refreshDeletionViews(){
+    await refreshRooms();
+    if(state.tab==='history'){resetRank();await loadScenes();}
+    else if(state.tab==='live')await refreshLive(true);
+    if($('timeline-dialog').open&&state.timeline)await loadTimeline();
+}
+async function downloadBackup(name){
+    const blob=await api(url('/api/history/backup',{file:name}),{binary:true});
+    const path=URL.createObjectURL(blob),a=node('a',{href:path,download:name});
+    document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(path),1500);
+}
+async function confirmDeletion(){
+    if(!state.local||deleteBusy||!deletePreview)return;
+    deleteBusy=true;$('delete-confirm').disabled=true;$('delete-kind').disabled=true;$('delete-backup').disabled=true;$('delete-cancel').disabled=true;$('delete-dismiss').disabled=true;
+    try{
+        const result=await api('/api/history/delete/confirm',{method:'POST',body:{previewToken:deletePreview.previewToken,confirm:true,backup:$('delete-backup').checked}});
+        $('delete-dialog').close();
+        notice('已删除 '+deleteCounts(result.counts)+(result.backupPath?' · 备份：'+result.backupPath:''),false,18000);
+        if(result.backupPath){
+            const name=result.backupPath.split(/[\\/]/).at(-1);
+            $('alert').append(' ',node('button',{type:'button',class:'subtle',onClick:()=>void downloadBackup(name).catch(fail)},'下载 JSON 备份'));
+        }
+        await refreshDeletionViews();
+    }catch(error){t('delete-counts',error.message+'。可取消后重新预览。');deletePreview=null;$('delete-confirm').disabled=true;}
+    finally{deleteBusy=false;$('delete-kind').disabled=false;$('delete-backup').disabled=false;$('delete-cancel').disabled=false;$('delete-dismiss').disabled=false;}
 }
 async function openTimeline(row) {
     const identity = row.uid ? { uid: row.uid } : { name: row.user };
@@ -548,6 +626,8 @@ async function connectEvents() {
                 t('sync-state', '本地服务 · 归档已更新');
                 if (state.tab === 'history') void refreshHistory(false).catch(fail);
             }
+            if(message.type==='deletions')void refreshDeletionViews().catch(fail);
+            if(message.type==='account'&&state.local)void api('/api/account').then(value=>{state.account=value;showAccount();}).catch(fail);
             if (message.type === 'events') scheduleRefresh();
             if (message.type === 'config') {
                 void api('/api/bootstrap').then(({ settings, dictionary }) => {
@@ -610,18 +690,21 @@ bindForm('dict-add', async ({ kind, word }, form) => {
 });
 for (const id of ['keep-words','ignore-words']) $(id).addEventListener('input', () => { bulkDirty = true; });
 bindForm('dict-bulk', () => saveDictionary([edited(dictKeys[0], $('keep-words').value), edited(dictKeys[1], $('ignore-words').value)]));
+let emoteEpoch=0;
 bindForm('emote-search', async ({ by, value }) => {
+    const epoch=++emoteEpoch;$('emote-clear').hidden=false;
     const view = $('emote-results');
     view.replaceChildren(blank('正在查询 B 站表情目录…'));
     try {
         const result = await api(url('/api/emotes', { [by]: value.trim() }));
         state.anchorHistory=result.anchorHistory||state.anchorHistory;
+        if(epoch!==emoteEpoch)return;
         const cards = result.groups.map(group => node('article', { class: 'glass' }, node('h2', {}, group.label + ' · ' + group.name),
             node('div', { class: 'emote-grid' }, ...group.items.map(item => node('div', { class: 'emote-tile' },
                 image(item), item.name || '表情', node('small', {}, item.locked == null ? '状态未知' : item.locked ? '未解锁' : '已解锁'))))));
         const errors = result.errors.map(error => blank(error.label + ' · ' + error.message));
         view.replaceChildren(...(cards.length ? cards : [blank('没有返回可预览的表情。')]), ...errors);
-    } catch (error) { view.replaceChildren(blank(error.message)); }
+    } catch (error) { if(epoch===emoteEpoch)view.replaceChildren(blank(error.message)); }
 });
 const openAccount = async () => {
     if (!state.local) return;
@@ -728,21 +811,48 @@ for(const prefix of ['live','history']){
     let timer;
     for(const side of ['min','max'])$(prefix+'-'+side).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>void (prefix==='live'?refreshLive(true):loadArchive()).catch(fail),180);});
 }
-function suggestions(form, input, mode){
+function positionSuggestions(input,menu){
+    if(menu.hidden)return;
+    const rect=input.getBoundingClientRect(),vw=window.innerWidth,vh=window.innerHeight,margin=8,gap=4;
+    if(rect.width<=0||rect.bottom<0||rect.top>vh||rect.right<0||rect.left>vw){menu.hidden=true;return;}
+    const width=Math.min(vw-margin*2,Math.max(rect.width,220));
+    const left=Math.max(margin,Math.min(rect.left,vw-width-margin));
+    const below=vh-rect.bottom-gap-margin,above=rect.top-gap-margin;
+    const useAbove=below<120&&above>below;
+    const height=Math.max(40,Math.min(280,useAbove?above:below));
+    menu.style.left=left+'px';menu.style.width=width+'px';menu.style.maxHeight=height+'px';
+    const actual=Math.min(menu.scrollHeight,height);
+    menu.style.top=(useAbove?Math.max(margin,rect.top-gap-actual):Math.min(vh-margin-actual,rect.bottom+gap))+'px';
+}
+function suggestions(form,input,mode){
     const wrap=node('div',{class:'history-input'});input.before(wrap);wrap.append(input);
-    const menu=node('div',{class:'history-suggestions',hidden:'hidden'});wrap.append(menu);
+    const menu=node('div',{class:'history-suggestions',hidden:'hidden'});document.body.append(menu);
+    const hide=()=>{menu.hidden=true;};
+    const place=()=>positionSuggestions(input,menu);
     const show=()=>{
         const key=mode(),v=input.value.trim();
-        const matches=(state.anchorHistory||[]).filter(r=>r[key]&&(!v||String(r[key]).includes(v)||String(r.anchorName).includes(v))).slice(0,12);
-        menu.replaceChildren(...matches.map(r=>node('button',{type:'button',onClick:()=>{input.value=r[key];menu.hidden=true;form.requestSubmit();}},r[key]+'（'+(r.anchorName||'主播名称待确认')+'）')));
-        menu.hidden=!matches.length;
+        const matches=(state.anchorHistory||[]).filter(r=>r[key]&&(!v||String(r[key]).includes(v)||String(r.anchorName).includes(v))).slice(0,30);
+        menu.replaceChildren(...matches.map(r=>node('button',{type:'button',onClick:()=>{input.value=r[key];hide();form.requestSubmit();}},r[key]+'（'+(r.anchorName||'主播名称待确认')+'）')));
+        menu.hidden=!matches.length;place();
     };
     input.addEventListener('focus',show);input.addEventListener('input',show);
-    form.addEventListener('focusout',()=>setTimeout(()=>{if(!wrap.contains(document.activeElement))menu.hidden=true;},120));
+    input.addEventListener('keydown',event=>{if(event.key==='Escape')hide();});
+    form.addEventListener('focusout',()=>setTimeout(()=>{if(document.activeElement!==input&&!menu.contains(document.activeElement))hide();},100));
+    menu.addEventListener('focusout',()=>setTimeout(()=>{if(document.activeElement!==input&&!menu.contains(document.activeElement))hide();},100));
+    document.addEventListener('pointerdown',event=>{if(!wrap.contains(event.target)&&!menu.contains(event.target))hide();});
+    window.addEventListener('scroll',place,true);window.addEventListener('resize',place);window.visualViewport?.addEventListener('resize',place);
     form.querySelector('select')?.addEventListener('change',()=>{input.value='';input.focus();show();});
 }
 suggestions($('room-form'),$('room-form').elements.room,()=> 'room');
 suggestions($('emote-search'),$('emote-search').elements.value,()=> $('emote-search').elements.by.value);
+action('manage-scene',()=>openDeletion({scope:'scene',room:state.historyRoom,sceneId:state.scene}));
+action('delete-kind',previewDeletion,'change');
+action('delete-confirm',confirmDeletion);
+for(const id of ['delete-cancel','delete-dismiss'])action(id,()=>{if(!deleteBusy)$('delete-dialog').close();});
+$('delete-dialog').addEventListener('cancel',event=>{if(deleteBusy)event.preventDefault();});
+$('delete-dialog').addEventListener('close',()=>{deleteEpoch++;deletePreview=null;});
+$('delete-dialog').addEventListener('keydown',event=>{if(event.key==='Enter'&&event.target.id!=='delete-confirm')event.preventDefault();});
+action('emote-clear',()=>{emoteEpoch++;$('emote-results').replaceChildren();$('emote-clear').hidden=true;});
 action('timeline-all', () => loadTimeline(), 'change');
 action('export-chats', () => download('chats'));
 action('export-records', () => download('records'));

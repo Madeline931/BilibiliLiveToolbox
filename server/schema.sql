@@ -53,3 +53,15 @@ CREATE TABLE IF NOT EXISTS monitored_rooms (
 CREATE TABLE IF NOT EXISTS room_aliases (alias TEXT PRIMARY KEY, room TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO metadata(key, value) VALUES ('revision','0');
+CREATE TABLE IF NOT EXISTS deletions (
+ id TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK(scope IN ('chat','record','scene')), room TEXT NOT NULL,
+ sceneId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('all','chat','gifts','sc')), targetKey TEXT NOT NULL DEFAULT '',
+ cutoffTime INTEGER NOT NULL, deletedAt INTEGER NOT NULL, author TEXT NOT NULL, revision INTEGER NOT NULL,
+ rangeFrom INTEGER NOT NULL DEFAULT 0, rangeTo INTEGER NOT NULL DEFAULT 0, details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS deletions_revision ON deletions(revision);
+CREATE INDEX IF NOT EXISTS deletions_room_scene ON deletions(room,sceneId);
+CREATE INDEX IF NOT EXISTS deletions_target ON deletions(scope,targetKey);
+CREATE INDEX IF NOT EXISTS deletions_fingerprint ON deletions(room,scope,cutoffTime);
+CREATE TABLE IF NOT EXISTS deletion_keys (scope TEXT NOT NULL,targetKey TEXT NOT NULL,deletionId TEXT NOT NULL,PRIMARY KEY(scope,targetKey));
+CREATE INDEX IF NOT EXISTS deletion_keys_id ON deletion_keys(deletionId);

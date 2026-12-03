@@ -1,7 +1,7 @@
 'use strict';
 
 const http = require('node:http');
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, createReadStream, lstatSync } = require('node:fs');
 const { homedir, networkInterfaces } = require('node:os');
 const { join } = require('node:path');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
@@ -63,6 +63,7 @@ function createApp(options = {}) {
     const queries = new Queries(archive);
     const websocket = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
     const tickets = new Map();
+    const deletionPreviews = new Map();
     let lan = archive.one("SELECT value FROM metadata WHERE key='lan'")?.value === '1';
     let lanServer = null;
     let lanSockets = new Set();
@@ -82,7 +83,7 @@ function createApp(options = {}) {
         const before=bilibili.status().account?.uid;
         await bilibili.initialize();
         const after=bilibili.status().account?.uid;
-        if(!stopped && after && after!==before && after!==lastAccount){lastAccount=after;rooms.restart();change('rooms');}
+        if(!stopped && after && after!==before && after!==lastAccount){lastAccount=after;rooms.restart();change('rooms');change('account');}
         return bilibili.status();
     }
     const broadcasts = setInterval(() => {
@@ -203,6 +204,7 @@ function createApp(options = {}) {
             res.end(contents);
             return;
         }
+        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup'))) throw errorOf('删除与备份仅限本机',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
@@ -215,11 +217,53 @@ function createApp(options = {}) {
             tickets.set(ticket, { origin: self, expiry: Date.now() + 15000 });
             return reply(res, { ticket });
         }
+        function checkSceneDelete(p) {
+            if(p.scope==='scene'&&p.kind==='all'&&p.sceneId!=='unassigned'){
+                const active=rooms.statuses().find(r=>r.room===p.room&&r.live===true&&r.sceneId===p.sceneId);
+                if(active)throw errorOf('本场仍在直播或正在同步，请先暂停双端采集并等待场次结束，或按分类清空',409);
+            }
+        }
+        function publishDeletion(room='') {
+            queries.rankCache.clear();
+            change('archive',room);change('rooms',room);change('deletions',room);
+        }
+        if(method==='GET'&&path==='/api/history/backup'){
+            const name=url.searchParams.get('file')||'';
+            if(!/^delete-backup-[1-9]\d{0,17}-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-f0-9]{8}\.json$/.test(name))throw errorOf('无效备份文件名');
+            const filename=join(dataDir,'backups',name);
+            let info;try{info=lstatSync(filename);}catch{throw errorOf('备份不存在',404);}
+            if(!info.isFile()||info.isSymbolicLink())throw errorOf('备份不存在',404);
+            res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Content-Length':info.size,'Content-Disposition':'attachment; filename="'+name+'"'});
+            const stream=createReadStream(filename);
+            stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);return;
+        }
+        if(method==='POST'&&path==='/api/history/delete/preview'){
+            const spec=await body(req);delete spec.cutoffTime;const p=archive.previewDeletion(spec);
+            checkSceneDelete(p);
+            for(const [key,value] of deletionPreviews)if(value.until<Date.now())deletionPreviews.delete(key);
+            if(deletionPreviews.size>=50)throw errorOf('待确认操作过多，请稍后重试',429);
+            const previewToken=randomBytes(24).toString('hex');
+            const safeSpec={scope:p.scope,room:p.room,sceneId:p.sceneId,kind:p.kind,targetKey:p.targetKey,cutoffTime:p.cutoffTime};
+            deletionPreviews.set(previewToken,{spec:safeSpec,counts:p.counts,until:Date.now()+300000});
+            return reply(res,{...p,previewToken});
+        }
+        if(method==='POST'&&path==='/api/history/delete/confirm'){
+            const input=await body(req),entry=deletionPreviews.get(input.previewToken);
+            if(!entry||entry.until<Date.now()||input.confirm!==true||typeof input.backup!=='boolean')throw errorOf('请先预览并明确确认删除',409);
+            const p=archive.previewDeletion(entry.spec);
+            checkSceneDelete(p);
+            const result=archive.deleteHistory(entry.spec,entry.counts,input.backup?join(dataDir,'backups'):null);
+            deletionPreviews.delete(input.previewToken);
+            publishDeletion(result.room);
+            return reply(res,result);
+        }
         if (method === 'GET' && path === '/api/sync/status') return reply(res, { online: true, lastSync, revision: archive.change, initialRevision: revision, boot: bootRevision, version: VERSION });
         if (method === 'GET' && path === '/api/sync/pull') return reply(res, archive.pull(Math.max(0, Number(url.searchParams.get('since')) || 0)));
         if (method === 'POST' && path === '/api/sync/push') {
             const item = await body(req);
+            if(!local && Array.isArray(item.deletions)&&item.deletions.length)throw errorOf('同步删除仅限本机配对脚本',403);
             const result = archive.push(item);
+            if(result.counts.deletions)publishDeletion();
             lastSync = sync && item.client === 'scriptcat' ? Date.now() : lastSync;
             if (result.counts.settings) rooms.refreshConfig();
             if (result.counts.settings || result.counts.custom_dict) change('config');

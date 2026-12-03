@@ -41,6 +41,7 @@
 
     <section id="live" class="view">
       <div id="live-scope" class="scope glass"></div>
+      <section id="live-kpis" class="kpis revenue-kpis" aria-label="本场营收与弹幕指标"></section>
       <div class="toolbar">
         <input id="live-q" placeholder="搜索弹幕、礼物、留言或观众" aria-label="搜索实时记录">
         <select id="live-guard" aria-label="大航海筛选">
@@ -53,7 +54,7 @@
         <article class="glass stream"><h2>实时弹幕</h2><div class="feed-wrap"><div id="live-chats" class="feed" aria-live="off"></div><button id="live-chats-jump" class="feed-jump" hidden>↓ 回到底部</button></div></article>
         <article class="glass stream">
           <div class="section-head"><h2 id="record-title">礼物与大航海</h2><select id="live-amount" aria-label="金额分档"></select><span id="live-custom" class="amount-custom" hidden><label>最低 ¥ <input id="live-min" type="number" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="live-max" type="number" min="0" step="0.01" placeholder="不限"></label></span></div>
-          <div class="toggle-group" id="live-kind" aria-label="记录类型"><button data-kind="gifts" class="selected">礼物与大航海</button><button data-kind="sc">SC</button><button data-kind="">全部</button></div>
+          <div class="toggle-group" id="live-kind" aria-label="记录类型"><button data-kind="gifts" class="selected">礼物与大航海</button><button data-kind="gift">礼物</button><button data-kind="guard">大航海</button><button data-kind="sc">SC</button><button data-kind="">全部</button></div>
           <div class="feed-wrap"><div id="live-records" class="feed" aria-live="off"></div><button id="live-records-jump" class="feed-jump" hidden>↓ 回到底部</button></div>
         </article>
       </div>
@@ -62,7 +63,7 @@
       <section class="glass filter-panel">
         <div class="toolbar compact">
           <label>房间 <select id="history-room"></select></label>
-          <label>场次 <select id="history-scene"></select></label>
+          <label>场次 <select id="history-scene"></select></label><button id="manage-scene" type="button" class="danger-outline" hidden>管理/删除本场数据</button>
           <label>榜单时间 <select id="history-window"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="all" selected>当前范围</option><option value="custom">自定义</option></select></label>
         </div>
         <div class="toolbar" id="history-dates" hidden>
@@ -80,7 +81,7 @@
       <article class="glass history-feed">
         <div class="section-head"><h2>归档记录</h2><div class="toolbar compact"><button id="export-chats">导出弹幕 CSV</button><button id="export-records">导出礼物与 SC CSV</button></div></div>
         <div class="toolbar"><input id="history-q" placeholder="按关键词或观众查询" aria-label="查询归档">
-          <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gifts">礼物与大航海</option><option value="sc">SC</option><option value="records">全部礼物与 SC</option></select>
+          <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gift">礼物</option><option value="guard">大航海</option><option value="sc">SC</option><option value="gifts">礼物与大航海</option><option value="records">全部礼物与 SC</option></select>
           <select id="history-amount" aria-label="归档金额分档"></select><span id="history-custom" class="amount-custom" hidden><label>最低 ¥ <input id="history-min" type="number" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="history-max" type="number" min="0" step="0.01" placeholder="不限"></label></span>
           <button id="clear-rank" hidden>取消榜单筛选</button></div>
         <div id="archive-feed" class="feed"></div><div class="toolbar compact"><button id="archive-more" hidden>加载更早</button><button id="archive-newer" hidden>加载更晚</button><button id="archive-order">正序 ↓</button></div>
@@ -107,7 +108,7 @@
       <form id="emote-search" class="glass"><h2>粉丝团与充电表情</h2>
         <div class="toolbar"><select name="by" aria-label="查询类型"><option value="room">直播间号</option><option value="uid">主播 UID</option></select>
         <input name="value" autocomplete="off" placeholder="请输入编号" aria-label="房间号或主播 UID" inputmode="numeric" pattern="[0-9]+" required>
-        <button class="primary">查询表情</button></div>
+        <button class="primary">查询表情</button><button type="button" id="emote-clear" class="subtle" hidden>清空结果</button></div>
       </form>
       <div id="emote-results"></div>
     </section>
@@ -136,6 +137,17 @@
     <div class="section-head"><h2 id="timeline-title">个人时间轴</h2><button data-close="timeline-dialog" aria-label="关闭">×</button></div>
     <label><input id="timeline-all" type="checkbox"> 跨房间与场次查询</label>
     <div id="timeline-items" class="feed"></div><div class="toolbar compact"><button id="timeline-more" hidden>加载更早</button><button id="timeline-newer" hidden>加载更晚</button><button id="timeline-order">正序 ↓</button></div>
+  </dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <div class="section-head"><h2 id="delete-title">确认删除历史数据</h2><button type="button" id="delete-dismiss" aria-label="取消删除">×</button></div>
+    <p id="delete-target" class="delete-target muted"></p>
+    <label id="delete-scope-options" hidden>删除范围
+      <select id="delete-kind"><option value="chat">仅清空弹幕</option><option value="gifts">仅清空礼物与大航海</option><option value="sc">仅清空 SC</option><option value="all">删除整场全部数据（含场次本身）</option></select>
+    </label>
+    <p class="delete-counts" id="delete-counts" aria-live="polite"></p>
+    <p class="muted" id="delete-warning">删除后无法直接撤销；墓碑将在已配对脚本猫重新连接时同步。</p>
+    <label class="delete-backup"><input type="checkbox" id="delete-backup"> 删除前先备份受影响数据</label>
+    <div class="toolbar delete-actions"><button type="button" id="delete-cancel" autofocus>取消</button><button type="button" id="delete-confirm" class="danger" disabled>确认永久删除</button></div>
   </dialog>
   <dialog id="account-dialog">
     <div class="section-head"><h2>B 站账号</h2><button data-close="account-dialog" aria-label="关闭">×</button></div>

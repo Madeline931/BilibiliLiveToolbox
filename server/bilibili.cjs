@@ -267,22 +267,30 @@ class Bilibili {
     }
     async guardInfo(uid, room) {
         if (!this.cookies.SESSDATA) return { privilegeType: 0, medalLevel: 0 };
-        if (room === undefined) room = await this.roomByUid(uid).catch(() => '');
-        if (room) {
-            const info = await this.data(query(LIVE + '/xlive/web-room/v1/index/getInfoByUser', { room_id: room })).catch(() => null);
-            if(info && (info.privilegeType!=null || info.fans_medal || info.fansMedal)) {
-                const guard={privilegeType:Number(info.privilegeType)||0,medalLevel:Number(info.fans_medal?.level??info.fansMedal?.level)||0};
-                if(guard.privilegeType||guard.medalLevel) return guard;
-                const wall=await this.data(query(LIVE+'/xlive/web-ucenter/user/MedalWall',{up_mid:uid,type:0})).catch(()=>null);
-                if(!wall) return guard;
-                const item=wall.list?.find(e=>String(e?.medal_info?.target_id)===String(uid))?.medal_info;
-                return {privilegeType:Number(item?.guard_level)||0,medalLevel:Number(item?.level)||0};
+        uid=String(uid);
+        if(room===undefined)room=await this.roomByUid(uid).catch(()=>'');
+        const number=(...values)=>values.map(Number).find(n=>Number.isFinite(n)&&n>0)||0;
+        let roomGuard=null;
+        if(room){
+            const info=await this.data(query(LIVE+'/xlive/web-room/v1/index/getInfoByUser',{room_id:room})).catch(()=>null);
+            if(info){
+                const worn=info.medal?.curr_weared;
+                const validWorn=worn&&typeof worn==='object'&&(!worn.target_id||String(worn.target_id)===uid)?worn:null;
+                const medal=info.fans_medal||info.fansMedal||info.info?.fans_medal||{};
+                const validMedal=!medal.target_id||String(medal.target_id)===uid?medal:{};
+                const privilegeType=number(info.privilegeType,info.info?.guard_level,info.guard_level,validMedal.guard_level,validWorn?.guard_level);
+                const medalLevel=number(validMedal.level,validMedal.medal_level,validWorn?.level,validWorn?.medal_level,info.info?.medal_level);
+                if(info.privilegeType!=null||info.info?.guard_level!=null||info.guard_level!=null||info.fans_medal||info.fansMedal||info.medal)roomGuard={privilegeType,medalLevel};
+                if(privilegeType&&medalLevel)return roomGuard;
             }
         }
-        const wall = await this.data(query(LIVE + '/xlive/web-ucenter/user/MedalWall', { up_mid: uid, type: 0 })).catch(() => null);
-        if (!wall) return null;
-        const item = wall.list?.find(entry => String(entry?.medal_info?.target_id) === uid)?.medal_info;
-        return { privilegeType: Number(item?.guard_level) || 0, medalLevel: Number(item?.level) || 0 };
+        // MedalWall describes the viewer's own medals, not the anchor's wall.
+        const viewer=String(this.account?.uid||this.cookies.DedeUserID||'');
+        const wall=await this.data(query(LIVE+'/xlive/web-ucenter/user/MedalWall',{target_id:viewer,type:0})).catch(()=>null);
+        if(!wall)return roomGuard;
+        const item=(wall.list||wall.medal_list||[]).map(entry=>entry?.medal_info||entry).find(entry=>String(entry?.target_id)===uid);
+        if(!item)return roomGuard||{privilegeType:0,medalLevel:0};
+        return {privilegeType:number(roomGuard?.privilegeType,item.guard_level),medalLevel:number(roomGuard?.medalLevel,item.level,item.medal_level)};
     }
     async emotes({ room, uid }) {
         const meta=room?await this.room(room):roomId(uid)?await this.anchor(uid).catch(()=>null):null;

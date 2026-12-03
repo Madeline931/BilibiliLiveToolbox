@@ -13,17 +13,17 @@ ${UnStrStr}
 !ifndef OUT_FILE
 !error "Pass /DOUT_FILE=an absolute installer filename."
 !endif
-Name "Bilibili Live Toolbox 1.6.2"
+Name "Bilibili Live Toolbox 1.6.3"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\BilibiliLiveToolbox"
 InstallDirRegKey HKCU "Software\BilibiliLiveToolbox" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
-VIProductVersion "1.6.2.0"
+VIProductVersion "1.6.3.0"
 VIAddVersionKey /LANG=2052 "ProductName" "Bilibili Live Toolbox"
 VIAddVersionKey /LANG=2052 "FileDescription" "Bilibili Live Toolbox Installer"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.6.2"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.6.3"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0"
 !define MUI_ICON "${SOURCE_DIR}\src-tauri\icons\toolbox.ico"
 !define MUI_UNICON "${SOURCE_DIR}\src-tauri\icons\toolbox.ico"
@@ -74,7 +74,7 @@ Section "直播工具箱"
     CreateShortCut "$SMPROGRAMS\Bilibili Live Toolbox\卸载.lnk" "$INSTDIR\uninstall.exe"
     WriteRegStr HKCU "Software\BilibiliLiveToolbox" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayName" "Bilibili Live Toolbox"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayVersion" "1.6.2"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayVersion" "1.6.3"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "DisplayIcon" "$INSTDIR\bilibili-live-toolbox.exe"
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BilibiliLiveToolbox" "InstallLocation" "$INSTDIR"
