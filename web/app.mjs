@@ -228,6 +228,7 @@ async function bootstrap() {
     showAccount();
     renderRooms();
     renderSettings();
+    renderAutostart();
     renderDictionary();
     renderNetwork(data.network);
     scheduleRefresh(0);
@@ -580,6 +581,31 @@ function renderSettings() {
     });
     $('settings-fields').replaceChildren(...fields);
 }
+let autostartBusy=false,autostartEpoch=0;
+function renderAutostart(){
+    $('desktop-behavior').hidden=state.local!==true;
+    const value=state.autostart||{};
+    $('autostart-toggle').checked=value.enabled===true;
+    $('autostart-toggle').disabled=autostartBusy||value.supported!==true;
+    t('autostart-note',value.supported===true?'登录 Windows 时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。':value.message||'未检测到桌面版 EXE，请使用桌面版开启。');
+}
+async function refreshAutostart(){
+    if(!state.local||autostartBusy)return;
+    const epoch=++autostartEpoch;
+    const value=await api('/api/autostart');
+    if(epoch===autostartEpoch&&!autostartBusy){state.autostart=value;renderAutostart();}
+}
+$('autostart-toggle').addEventListener('change',async()=>{
+    if(!state.local||autostartBusy||state.autostart?.supported!==true){renderAutostart();return;}
+    const enabled=$('autostart-toggle').checked,previous=state.autostart;
+    autostartBusy=true;autostartEpoch++;$('autostart-toggle').disabled=true;
+    try{
+        const result=await api('/api/autostart',{method:'POST',body:{enabled}});
+        state.autostart=result;
+        if(!result.supported)notice(result.message||'当前环境不支持开机自启',true);
+    }catch(error){state.autostart=previous;fail(error);}
+    finally{autostartBusy=false;renderAutostart();void refreshAutostart().catch(fail);}
+});
 function renderNetwork(network) {
     $('lan-toggle').checked = network.lan;
     t('lan-addresses', network.lan
@@ -627,6 +653,7 @@ async function connectEvents() {
                 if (state.tab === 'history') void refreshHistory(false).catch(fail);
             }
             if(message.type==='deletions')void refreshDeletionViews().catch(fail);
+            if(message.type==='autostart'&&state.local)void refreshAutostart().catch(fail);
             if(message.type==='account'&&state.local)void api('/api/account').then(value=>{state.account=value;showAccount();}).catch(fail);
             if (message.type === 'events') scheduleRefresh();
             if (message.type === 'config') {
@@ -855,7 +882,7 @@ function suggestions(form,input,mode){
             const remove=state.local===true?keepFocus(node('button',{type:'button',class:'history-remove','aria-label':'删除此条记录',title:'从输入历史中移除',onClick:event=>void removeHistory(event,key,r[key])},'×')):null;
             return node('div',{class:'history-suggestion-row'},pick,remove);
         });
-        if(state.local===true&&(state.anchorHistory||[]).length)entries.push(keepFocus(node('button',{type:'button',class:'history-clear',onClick:event=>void removeHistory(event,'all')},'清空全部输入历史')));
+        if(state.local===true&&matches.length>0)entries.push(keepFocus(node('button',{type:'button',class:'history-clear',onClick:event=>void removeHistory(event,'all')},'清空全部输入历史')));
         menu.replaceChildren(...entries);
         menu.hidden=!entries.length;place();
     };

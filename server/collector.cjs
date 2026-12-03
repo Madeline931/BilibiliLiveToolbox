@@ -7,6 +7,9 @@ const { safeJSON, USER_AGENT } = require('./bilibili.cjs');
 const { createEventParser, extractDanmuWsBadges, timestamp } = require('./original-events.cjs');
 
 const {cleanName,cleanId}=require('./emojis.cjs');
+const {roomId,millis}=require('./db.cjs');
+const POLL_INTERVAL=6000, FALLBACK_INTERVAL=20000;
+const batchUid=value=>{const uid=roomId(value);return uid&&Number.isSafeInteger(Number(uid))?uid:'';};
 const maxFrame = 16 * 1024 * 1024;
 const liveCommands = new Set(['LIVE', 'PREPARING', 'ROOM_CHANGE']);
 
@@ -118,56 +121,61 @@ class RoomWorker {
         this.catalogAt=0;
         this.controller = new AbortController();
         this.scene = manager.archive.scenes(this.room)[0];
-        this.loop = setInterval(() => void this.refresh(), 20000);
+        this.metaEpoch=0;
+        this.lastRefreshAt=-Infinity;
         this.writer = setInterval(() => this.flush(), 1000);
-        void this.refresh(startingMeta);
+        if(startingMeta)this.applyMeta(startingMeta);
+
     }
     status() {
-        return { room: this.room, enabled: true, live: this.live, phase: this.phase, title: this.entry.title,
+        return { room: this.room, uid: this.entry.uid||'', enabled: true, live: this.live, phase: this.phase, title: this.entry.title,
             anchorName: this.entry.anchorName, sceneId: this.scene?.id || '', error: this.lastError };
     }
-    async refresh(known) {
-        if (this.controller.signal.aborted || this.refreshing) return;
-        this.refreshing = true;
-        try {
-            const meta = known || await this.owner.bilibili.room(this.room, this.controller.signal);
-            if (this.controller.signal.aborted) return;
-            meta.title ||= this.entry.title || '';
-            meta.anchorName ||= this.entry.anchorName || '';
-            this.entry = { ...this.entry, ...meta };
-            if(meta.live) void this.refreshCatalog();
-            this.owner.archive.run('UPDATE monitored_rooms SET title=?,anchorName=? WHERE room=?', meta.title, meta.anchorName, this.room);
-            if (!meta.live) {
-                this.endScene(this.live ? Date.now() : this.scene?.lastLiveAt);
-                this.live = false;
-                this.phase = '未开播';
-                this.lastError = '';
-                this.socket?.terminate();
-                clearTimeout(this.retryTimer);
-                this.retryTimer = null;
-            } else {
-                const now = Date.now();
-                const id = this.room + ':' + meta.startedAt;
-                if (this.scene && this.scene.id !== id) {
-                    this.endScene(this.scene.lastLiveAt);
-                    this.scene = null;
-                    this.coveredFrom = this.authenticated ? now : 0;
-                }
-                const previous = this.scene?.titleHistory || [];
-                const titleHistory = meta.title && previous.at(-1)?.title !== meta.title ? [...previous, { at: now, title: meta.title }] : previous;
-                this.live = true;
-                this.scene = { ...(this.scene || {}), id, room: this.room, startedAt: meta.startedAt,
-                    lastLiveAt: now, endedAt: 0, anchorName: meta.anchorName,
-                    title: meta.title, titleHistory };
-                this.saveScene(this.authenticated ? Math.min(now, this.lastFrame) : 0);
-                if (!this.socket && !this.retryTimer && !this.connecting) void this.connect();
-            }
-        } catch (error) {
-            if (!this.controller.signal.aborted) this.report(error);
-        } finally {
-            this.refreshing = false;
-            this.owner.change('rooms', this.room);
+    async refresh({force=false}={}) {
+        if(this.controller.signal.aborted||this.refreshing||(!force&&this.owner.now()-this.lastRefreshAt<FALLBACK_INTERVAL))return;
+        this.refreshing=true;
+        this.lastRefreshAt=this.owner.now();
+        const epoch=this.metaEpoch;
+        try{
+            const meta=await this.owner.bilibili.room(this.room,this.controller.signal);
+            if(!this.controller.signal.aborted&&epoch===this.metaEpoch)this.applyMeta(meta);
+        }catch(error){
+            if(!this.controller.signal.aborted&&epoch===this.metaEpoch)this.report(error);
+        }finally{
+            this.refreshing=false;
+            if(!this.controller.signal.aborted)this.owner.change('rooms',this.room);
         }
+    }
+    applyMeta(input) {
+        if(this.controller.signal.aborted)return false;
+        if(!input||input.room!==this.room||typeof input.live!=='boolean'||input.live&&!millis(input.startedAt))return false;
+        this.metaEpoch++;
+        const meta={...input,uid:roomId(input.uid)||this.entry.uid||'',title:input.title||this.entry.title||'',anchorName:input.anchorName||this.entry.anchorName||''};
+        this.entry={...this.entry,...meta};
+        this.owner.archive.updateWatchedMeta(this.room,meta);
+        if(!meta.live){
+            this.endScene(this.live?this.owner.now():this.scene?.lastLiveAt);
+            this.live=false;this.phase='未开播';this.lastError='';
+            clearTimeout(this.retryTimer);this.retryTimer=null;
+            this.socket?.terminate();
+        }else{
+            meta.startedAt=millis(meta.startedAt);
+            const now=this.owner.now(),id=this.room+':'+meta.startedAt;
+            if(this.scene&&this.scene.id!==id){
+                this.endScene(this.scene.lastLiveAt);
+                this.scene=null;this.coveredFrom=this.authenticated?now:0;
+            }
+            const previous=this.scene?.titleHistory||[];
+            const titleAt=Math.max(now,(previous.at(-1)?.at||0)+1);
+            const titleHistory=meta.title&&previous.at(-1)?.title!==meta.title?[...previous,{at:titleAt,title:meta.title}]:previous;
+            this.live=true;
+            void this.refreshCatalog();
+            this.scene={...(this.scene||{}),id,room:this.room,startedAt:meta.startedAt,lastLiveAt:now,endedAt:0,anchorName:meta.anchorName,title:meta.title,titleHistory};
+            this.saveScene(this.authenticated?Math.min(now,this.lastFrame):0);
+            if(!this.socket&&!this.retryTimer&&!this.connecting)void this.connect();
+        }
+        this.owner.change('rooms',this.room);
+        return true;
     }
     saveScene(to) {
         if (!this.scene) return;
@@ -188,7 +196,7 @@ class RoomWorker {
     }
     async refreshCatalog() {
         if(this.catalogLoading||Date.now()-this.catalogAt<300000)return;
-        this.catalogLoading=true;
+        this.catalogLoading=true;this.catalogAt=Date.now();
         try {const result=await this.owner.bilibili.emotes({room:this.room});
             for(const group of result.groups) for(const emoji of group.items) {
                 for(const name of [emoji.id,emoji.rawName,emoji.name]) if(name)this.catalog.set(cleanId(name),emoji);
@@ -199,7 +207,7 @@ class RoomWorker {
         } catch {} finally {this.catalogLoading=false;}
     }
     async connect() {
-        if (this.connecting || this.socket || !this.live || this.controller.signal.aborted) return;
+        if (this.connecting || this.socket || this.retryTimer || !this.live || this.controller.signal.aborted) return;
         this.connecting = true;
         this.phase = '正在认证';
         const signal = this.controller.signal;
@@ -279,18 +287,18 @@ class RoomWorker {
         const command = String(payload?.cmd || '').split(':', 1)[0];
         if (liveCommands.has(command)) {
             if (command === 'PREPARING') {
-                this.endScene(Date.now());
-                this.live = false;
-                this.phase = '未开播';
-                this.socket?.terminate();
+                this.applyMeta({...this.entry,room:this.room,live:false,startedAt:0});
             } else {
                 const title = String(payload.data?.title || '').trim();
                 if (this.scene && !this.scene.endedAt && title && title !== this.scene.title) {
                     this.scene.title = title;
-                    this.scene.titleHistory.push({ title, at: Date.now() });
+                    const at=Math.max(this.owner.now(),(this.scene.titleHistory.at(-1)?.at||0)+1);
+                    this.scene.titleHistory.push({ title, at });
+                    this.entry.title=title;this.owner.archive.updateWatchedMeta(this.room,this.entry);
                     this.saveScene(this.lastFrame);
                 }
-                void this.refresh();
+                this.metaEpoch++; // Reject stale in-flight status packets after a WS notification.
+                void this.refresh({force:true});
             }
             this.owner.change('rooms', this.room);
             return;
@@ -329,7 +337,6 @@ class RoomWorker {
     }
     stop() {
         this.controller.abort();
-        clearInterval(this.loop);
         clearInterval(this.writer);
         clearInterval(this.heartbeat);
         clearTimeout(this.authTimer);
@@ -347,14 +354,68 @@ class RoomWorker {
 }
 
 class RoomManager {
-    constructor(archive, bilibili, change) {
-        Object.assign(this, { archive, bilibili, change });
+    constructor(archive, bilibili, change, timing={}) {
+        Object.assign(this, {archive,bilibili,change});
+        this.now=timing.now||Date.now;
+        this.setInterval=timing.setInterval||setInterval;
+        this.clearInterval=timing.clearInterval||clearInterval;
         this.workers = new Map();
+        this.polling=false;
+        this.batchRetryAt=0;
+        this.batchFailures=0;
         this.refreshConfig();
     }
     refreshConfig() { this.config = this.archive.settings(); }
     start() {
-        for (const row of this.archive.watched()) if (row.enabled) this.enable(row);
+        if(this.pollController)return;
+        this.pollController=new AbortController();
+        this.batchRetryAt=0;this.batchFailures=0;
+        for(const row of this.archive.watched())if(row.enabled)this.enable(row);
+        this.pollTimer=this.setInterval(()=>void this.poll(),POLL_INTERVAL);
+        void this.poll();
+    }
+    async poll() {
+        const controller=this.pollController;
+        if(!controller||controller.signal.aborted||this.polling)return;
+        this.polling=true;
+        try{
+            const snapshots=[...this.workers.values()].map(worker=>({worker,uid:batchUid(worker.entry.uid),epoch:worker.metaEpoch}));
+            const uids=[...new Set(snapshots.map(x=>x.uid).filter(Boolean))];
+            let statuses=null;
+            if(uids.length&&this.now()>=this.batchRetryAt){
+                try{
+                    statuses=await this.bilibili.statusesByUids(uids,controller.signal);
+                    if(controller.signal.aborted||this.pollController!==controller)return;
+                    if(!statuses||typeof statuses!=='object')throw Error('批量状态响应无效');
+                    this.batchFailures=0;this.batchRetryAt=0;
+                }catch(error){
+                    if(controller.signal.aborted||this.pollController!==controller)return;
+                    this.batchFailures++;
+                    this.batchRetryAt=this.now()+Math.min(60000,POLL_INTERVAL*2**Math.min(this.batchFailures,4));
+                    statuses=null;
+                }
+            }
+            if(controller.signal.aborted||this.pollController!==controller)return;
+            const fallback=[];
+            for(const {worker,uid,epoch} of snapshots){
+                if(worker.controller.signal.aborted||this.workers.get(worker.room)!==worker||epoch!==worker.metaEpoch)continue;
+                const meta=uid?(statuses instanceof Map?statuses.get(uid):statuses?.[uid]):null;
+                if(meta&&meta.room===worker.room&&meta.live===true&&!millis(meta.startedAt)){
+                    // The first live notification must resolve the precise start immediately.
+                    // Repeated incomplete responses are throttled like other one-room fallbacks.
+                    const force=!worker.missingStart;
+                    worker.missingStart=true;
+                    fallback.push(worker.refresh({force}));continue;
+                }
+                worker.missingStart=false;
+                try{if(meta&&worker.applyMeta(meta))continue;}catch(error){worker.report(error);}
+                fallback.push(worker.refresh());
+            }
+            await Promise.allSettled(fallback);
+        }finally{
+            // An aborted generation must not release the lock of a newer start().
+            if(this.pollController===controller)this.polling=false;
+        }
     }
     enable(row, meta) {
         if (!this.workers.has(row.room)) this.workers.set(row.room, new RoomWorker(this, row, meta));
@@ -399,9 +460,11 @@ class RoomManager {
         this.start();
     }
     stop() {
+        this.pollController?.abort();this.pollController=null;
+        this.clearInterval(this.pollTimer);this.pollTimer=null;this.polling=false;
         for (const worker of this.workers.values()) worker.stop();
         this.workers.clear();
     }
 }
 
-module.exports = { RoomManager, RoomWorker, encodePacket, decodePackets, decodeChat };
+module.exports = { RoomManager, RoomWorker, POLL_INTERVAL, FALLBACK_INTERVAL, encodePacket, decodePackets, decodeChat };

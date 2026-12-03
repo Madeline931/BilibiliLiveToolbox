@@ -6,7 +6,7 @@ const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const QRCode = require('qrcode');
 const {cleanName}=require('./emojis.cjs');
-const { roomId } = require('./db.cjs');
+const { roomId, millis } = require('./db.cjs');
 
 const WEB = 'https://api.bilibili.com';
 const LIVE = 'https://api.live.bilibili.com';
@@ -115,11 +115,11 @@ class Bilibili {
     cookieHeader(cookies = this.cookies) {
         return Object.entries(cookies).map(([key, value]) => key + '=' + value).join('; ');
     }
-    async raw(input, { cookies = this.cookies, signal } = {}) {
+    async raw(input, { cookies = this.cookies, signal, method = "GET", body } = {}) {
         const url = new URL(input);
-        const response = await fetch(url, { redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8500)]) : AbortSignal.timeout(8500),
+        const response = await fetch(url, { redirect: 'error', method, ...(body === undefined ? {} : { body }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8500)]) : AbortSignal.timeout(8500),
             headers: { 'User-Agent': USER_AGENT, Referer: url.hostname === 'api.live.bilibili.com' ? 'https://live.bilibili.com/' : 'https://www.bilibili.com/',
-                Accept: 'application/json', ...(this.cookieHeader(cookies) ? { Cookie: this.cookieHeader(cookies) } : {}) } });
+                Accept: 'application/json', ...(body === undefined ? {} : {'Content-Type':'application/json'}), ...(this.cookieHeader(cookies) ? { Cookie: this.cookieHeader(cookies) } : {}) } });
         if (!response.ok) throw Error('B 站接口 HTTP ' + response.status);
         return { response, json: safeJSON(await response.text()) };
     }
@@ -234,6 +234,27 @@ class Bilibili {
         return { room, entered: String(entered), uid: String(start.uid || ''),
             title: String(info?.room_info?.title || ''), anchorName: String(info?.anchor_info?.base_info?.uname || ''),
             live: status === 1, startedAt: status === 1 ? startedAt : 0 };
+    }
+    async statusesByUids(uids, signal) {
+        const ids=[...new Set(uids.map(String).filter(id=>roomId(id)&&Number.isSafeInteger(Number(id))))];
+        const result=Object.create(null);
+        for(let i=0;i<ids.length;i+=50){
+            signal?.throwIfAborted();
+            const chunk=ids.slice(i,i+50);
+            const data=await this.data(LIVE+'/room/v1/Room/get_status_info_by_uids',{
+                cookies:{},signal,method:'POST',body:JSON.stringify({uids:chunk.map(Number)})
+            });
+            if(!data||typeof data!=='object'||Array.isArray(data))throw Error('B 站批量房间状态响应无效');
+            for(const uid of chunk){
+                const entry=data[uid], room=roomId(entry?.room_id), status=Number(entry?.live_status);
+                if(!entry||!room||!['0','1','2'].includes(String(entry.live_status))||![0,1,2].includes(status)||entry.uid!=null&&String(entry.uid)!==uid)continue;
+                const raw=Number(entry.live_time);
+                const startedAt=status===1&&Number.isFinite(raw)&&raw>0?millis(Math.round(raw>=1e12?raw:raw*1000)):0;
+                result[uid]={uid,room,shortId:roomId(entry.short_id),liveStatus:status,live:status===1,startedAt,
+                    anchorName:String(entry.uname||''),title:String(entry.title||'')};
+            }
+        }
+        return result;
     }
     async danmu(room, signal) {
         const [keys, buvid] = await Promise.all([this.wbi(), this.buvid()]);

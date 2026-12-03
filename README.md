@@ -1,7 +1,26 @@
-# B 站直播工具箱 v1.6.4
+# B 站直播工具箱 v1.6.5
 
 Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字段、分词、礼物解析及配色实现。
 
+
+## v1.6.5 新功能
+
+### 批量开播轮询
+
+- 当前所有已启用且具有有效 UID 的房间由 RoomManager 每 6 秒统一查询一次 B 站开播状态，每批最多 50 个 UID；直播中或未开播房间都参与，已暂停房间不查询。
+- 开播状态返回有效直播起始时间时，立即建立场次并发起 WS 鉴权；缺失起始时间时立即进行精确单房查询。缺 UID、批量缺项或接口异常时，单房查询最长每 20 秒发起一次；批量失败采用有上限的指数退避。上一轮尚未结束时不重复发起，实际采集启动时间仍取决于网络和 WS 鉴权。
+- LIVE、PREPARING、ROOM_CHANGE 仍即时处理；未完成的旧状态请求不能覆盖更新的 WS 状态。老库自动新增 monitored_rooms.uid 并按 anchor_history 回填，保留现有历史数据和配对状态。后续查询取得 UID 后自动持久化。
+
+### 开机自启（静默托盘）
+
+- 在「联动设置 → 桌面端行为」勾选「开机自动启动（静默运行到托盘）」，也可右键托盘图标切换「开机自启（静默托盘）」。两个入口共享本机 API 与注册表状态；网页通过 WS 更新，托盘每 5 秒核对。
+- 登录 Windows 后自动后台启动已启用房间的采集。若托盘初始化失败，显示主窗口；若已在后台运行，双击桌面程序或点击托盘可唤起原窗口。命令行 `--autostart` 与 `--minimized` 等效。
+- 使用当前用户 HKCU Run 项，无需管理员权限。安装默认不启用也不覆盖既有自启选择；移动程序后重新正常启动一次可修正旧路径；卸载清理对应自启项。自启状态不进入脚本猫同步表。
+- 本机且配对 Token 才能查询或更改，自启仅支持检测到桌面 EXE 的 Windows 环境，LAN 界面隐藏此项。
+
+### 输入历史
+
+当当前输入模式无符合条件的历史项时，不再显示单独的「清空全部输入历史」按钮。
 
 ## v1.6.4 定向修复
 
@@ -21,7 +40,7 @@ Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字
 
 ### 升级建议
 
-先退出桌面及网页模式后端，并复制整个 `%LOCALAPPDATA%\BilibiliLiveToolbox` 目录作为升级前备份。安装 v1.6.4，首次启动自动迁移，再导入 v1.6.4 联动脚本；旧脚本应停用。
+先退出桌面及网页模式后端，并复制整个 `%LOCALAPPDATA%\BilibiliLiveToolbox` 目录作为升级前备份。安装 v1.6.5，首次启动自动迁移，再导入 v1.6.5 联动脚本；旧脚本应停用。
 
 ## v1.6.3 新增功能
 
@@ -33,7 +52,7 @@ Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字
 - 默认备份目录：`%LOCALAPPDATA%\BilibiliLiveToolbox\backups`，文件名为 `delete-backup-<room>-<timestamp>-<id>.json`。备份中的 scenes、chats、records 为实际涉及物理删除的数据。备份落盘失败或待删数量变化则中止，需重新预览。
 - 正在采集的场次可分类清空；截止时间及之前的记录被拦截，之后的新记录继续采集。删除整场直播前必须暂停桌面及脚本猫两端采集，等场次不再活跃（通常为 60 秒），或待下播。删除场次不是停止采集的替代操作。
 - 删除及备份下载仅本机且需要本地 Token，局域网查看者没有删除入口。请把 SQLite、备份和配对令牌视作本地隐私数据。
-- **同时更新桌面端与脚本猫至 v1.6.4**。双向删除墓碑在 SQLite 与 IndexedDB 中持久化，覆盖离线重试、历史迁移、已知房间短号/长号及已合并弹幕别名。原脚本的清空礼物与大航海、清空 SC 会在离线时保留删除队列，重连后推送到桌面。
+- **同时更新桌面端与脚本猫至 v1.6.5**。双向删除墓碑在 SQLite 与 IndexedDB 中持久化，覆盖离线重试、历史迁移、已知房间短号/长号及已合并弹幕别名。原脚本的清空礼物与大航海、清空 SC 会在离线时保留删除队列，重连后推送到桌面。
 - 墓碑本身及可选 JSON 备份不会随归档删除清空；单条弹幕的匹配信息用于识别不同来源的旧记录。不要手动删除墓碑表来清理数据；备份如需恢复，应在独立数据目录查看或按需另行处理，而非直接回传到保留墓碑的归档。
 - v1.6.2 或更早脚本不支持应用删除墓碑。升级桌面后也应升级全部配对浏览器并关闭旧脚本实例。
 
@@ -49,7 +68,7 @@ Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字
 
 ## 安装与使用
 
-1. 双击 `BilibiliLiveToolbox-1.6.4-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
+1. 双击 `BilibiliLiveToolbox-1.6.5-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
 2. 从开始菜单打开“直播工具箱”。网页端也可访问 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)。
 3. 在左栏添加房间号。可同时开启多个房间。通过“B 站账号”生成登录二维码或手动粘贴自己的 B 站登录 Cookie。登录成功后监控房间自动重连。
 4. 在“联动设置”复制配对 Token。使用脚本猫导入安装目录中的 `bilibili-live-toolbox.user.js`（也可使用单独提供的 JS 文件）。
@@ -100,7 +119,7 @@ npm test
 npm run build:windows
 ```
 
-该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.4-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
+该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.5-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -OutputDirectory .\dist

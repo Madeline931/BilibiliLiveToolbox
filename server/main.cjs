@@ -11,6 +11,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 const { Archive, roomId, millis } = require('./db.cjs');
 const { Bilibili } = require('./bilibili.cjs');
 const { RoomManager } = require('./collector.cjs');
+const {Autostart}=require('./autostart.cjs');
 const { Queries } = require('./query.cjs');
 const { version: VERSION } = require('../package.json');
 
@@ -78,6 +79,11 @@ function createApp(options = {}) {
         if (room) dirty.get(type).add(room);
     };
     const rooms = new RoomManager(archive, bilibili, change);
+    const autostart=options.autostart||new Autostart();
+    const autostartStatus=async()=>{
+        try{return await autostart.status();}
+        catch(error){return {supported:false,enabled:false,path:'',message:String(error.message||error)};}
+    };
     let authRetry,lastAccount=null;
     async function refreshAccount() {
         const before=bilibili.status().account?.uid;
@@ -204,6 +210,7 @@ function createApp(options = {}) {
             res.end(contents);
             return;
         }
+        if (!local && path==='/api/autostart')throw errorOf('开机自启仅限本机',403);
         if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('删除与备份仅限本机',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
@@ -270,9 +277,19 @@ function createApp(options = {}) {
             if (result.counts.scenes || result.counts.chats || result.counts.records) change('archive');
             return reply(res, result);
         }
+        if(path==='/api/autostart'){
+            if(method==='GET')return reply(res,await autostart.status());
+            if(method==='POST'){
+                const item=await body(req);
+                if(typeof item.enabled!=='boolean')throw errorOf('enabled 必须是布尔值');
+                const result=await autostart.setEnabled(item.enabled);
+                change('autostart');return reply(res,result);
+            }
+        }
         if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
             rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
-            lastSync, local, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null
+            lastSync, local, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null,
+            ...(local?{autostart:await autostartStatus()}: {})
         });
         if (method === 'GET' && path === '/api/network') return reply(res, network());
         if (method === 'POST' && path === '/api/network') {
@@ -356,6 +373,7 @@ function createApp(options = {}) {
                 catch { lan = false; }
             }
             rooms.start();
+            void autostart.reconcile().catch(()=>{});
             void refreshAccount().catch(()=>{});
             authRetry=setInterval(()=>void refreshAccount().catch(()=>{}),30000);authRetry.unref();
             return 'http://127.0.0.1:' + port;

@@ -95,6 +95,15 @@ class Archive {
         this.statements = new Map();
         this.change = Number(this.one("SELECT value FROM metadata WHERE key='revision'").value);
         this.dataVersion = 0;
+        if(!this.rows('PRAGMA table_info(monitored_rooms)').some(column=>column.name==='uid')){
+            this.atomic(()=>{
+                this.run("ALTER TABLE monitored_rooms ADD COLUMN uid TEXT NOT NULL DEFAULT ''");
+                for(const row of this.rows('SELECT room,uid FROM anchor_history')){
+                    const uid=roomId(row.uid);
+                    if(uid)this.run("UPDATE monitored_rooms SET uid=? WHERE room=? AND uid=''",uid,this.canonical(row.room));
+                }
+            });
+        }
         if (!this.one("SELECT value FROM metadata WHERE key='chat-dedup-161'")) this.atomic(() => {
             let after='';
             for (;;) {
@@ -185,9 +194,13 @@ class Archive {
         this.atomic(() => {
             if (meta.entered !== meta.room) this.addAlias(meta.entered, meta.room);
             this.remember(meta);
-            this.run('INSERT INTO monitored_rooms VALUES (?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=excluded.anchorName, title=excluded.title',
-                meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', Date.now());
+            this.run("INSERT INTO monitored_rooms(room,entered,enabled,anchorName,title,addedAt,uid) VALUES (?,?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE monitored_rooms.anchorName END, title=CASE WHEN excluded.title!='' THEN excluded.title ELSE monitored_rooms.title END, uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE monitored_rooms.uid END",
+                meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', Date.now(), roomId(meta.uid));
         });
+    }
+    updateWatchedMeta(room,meta) {
+        this.run("UPDATE monitored_rooms SET title=?,anchorName=?,uid=CASE WHEN ?!='' THEN ? ELSE uid END WHERE room=?",
+            meta.title||'',meta.anchorName||'',roomId(meta.uid),roomId(meta.uid),room);
     }
     addAlias(alias, room) {
         if(alias===room||this.canonical(alias)===room)return;

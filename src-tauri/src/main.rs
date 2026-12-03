@@ -6,7 +6,7 @@ use std::time::{Duration,Instant};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -29,25 +29,80 @@ fn health() -> bool {
 mod single {
     use std::ffi::c_void;
     type Handle=*mut c_void;
-    #[link(name="kernel32")] extern "system" {fn CreateMutexW(attrs:Handle,owner:i32,name:*const u16)->Handle;fn GetLastError()->u32;fn CloseHandle(handle:Handle)->i32;}
-    #[link(name="user32")] extern "system" {fn FindWindowW(class:*const u16,title:*const u16)->Handle;fn ShowWindowAsync(hwnd:Handle,cmd:i32)->i32;fn SetForegroundWindow(hwnd:Handle)->i32;fn IsIconic(hwnd:Handle)->i32;}
+    const EVENT_MODIFY_STATE:u32=0x0002;
+    const SYNCHRONIZE:u32=0x00100000;
+    const SW_SHOW:i32=5;
+    const SW_RESTORE:i32=9;
+    #[link(name="kernel32")] extern "system" {
+        fn CreateMutexW(attrs:Handle,owner:i32,name:*const u16)->Handle;
+        fn GetLastError()->u32;
+        fn CloseHandle(handle:Handle)->i32;
+        fn CreateEventW(attrs:Handle,manual:i32,initial:i32,name:*const u16)->Handle;
+        fn OpenEventW(access:u32,inherit:i32,name:*const u16)->Handle;
+        fn SetEvent(event:Handle)->i32;
+        fn WaitForSingleObject(handle:Handle,millis:u32)->u32;
+    }
+    #[link(name="user32")] extern "system" {
+        fn FindWindowW(class:*const u16,title:*const u16)->Handle;
+        fn ShowWindowAsync(hwnd:Handle,cmd:i32)->i32;
+        fn SetForegroundWindow(hwnd:Handle)->i32;
+        fn IsWindowVisible(hwnd:Handle)->i32;
+        fn GetWindowThreadProcessId(hwnd:Handle,pid:*mut u32)->u32;
+        fn AllowSetForegroundWindow(pid:u32)->i32;
+    }
     fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
-    pub struct Lock(Handle);
-    impl Drop for Lock{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+    fn event_name()->Vec<u16>{wide("Local\\BilibiliLiveToolbox.Activate")}
+    pub struct Lock{mutex:Handle,event:Handle}
+    impl Drop for Lock{fn drop(&mut self){unsafe{
+        if !self.event.is_null(){CloseHandle(self.event);}
+        CloseHandle(self.mutex);
+    }}}
     pub fn acquire()->Option<Lock>{
         unsafe {
-            let h=CreateMutexW(std::ptr::null_mut(),0,wide("Local\\BilibiliLiveToolbox.Singleton").as_ptr());
-            if h.is_null(){return None}
-            if GetLastError()==183 {CloseHandle(h);None}else{Some(Lock(h))}
+            let mutex=CreateMutexW(std::ptr::null_mut(),0,wide("Local\\BilibiliLiveToolbox.Singleton").as_ptr());
+            if mutex.is_null(){return None}
+            if GetLastError()==183 {CloseHandle(mutex);return None}
+            // An auto-reset event survives early second launches until the
+            // primary instance finishes constructing its (possibly hidden) window.
+            let event=CreateEventW(std::ptr::null_mut(),0,0,event_name().as_ptr());
+            Some(Lock{mutex,event})
         }
+    }
+    pub fn listen(app:tauri::AppHandle){
+        std::thread::spawn(move||unsafe{
+            let event=OpenEventW(SYNCHRONIZE,0,event_name().as_ptr());
+            if event.is_null(){return}
+            while WaitForSingleObject(event,u32::MAX)==0{
+                let owner=app.clone();
+                if app.run_on_main_thread(move||super::show_window(&owner)).is_err(){break}
+            }
+            CloseHandle(event);
+        });
     }
     pub fn activate()->bool{
         let title=wide("B 站直播工具箱");
-        for _ in 0..30 {unsafe{
-            let h=FindWindowW(std::ptr::null(),title.as_ptr());
-            if !h.is_null(){ShowWindowAsync(h,if IsIconic(h)!=0{9}else{5});SetForegroundWindow(h);return true}
-        }std::thread::sleep(std::time::Duration::from_millis(100));}
-        false
+        let mut signaled=false;
+        for _ in 0..30 {
+            unsafe{
+                // FindWindowW enumerates top-level windows whether visible or hidden.
+                let h=FindWindowW(std::ptr::null(),title.as_ptr());
+                if !h.is_null(){
+                    let mut pid=0;GetWindowThreadProcessId(h,&mut pid);
+                    if pid!=0{AllowSetForegroundWindow(pid);}
+                    ShowWindowAsync(h,SW_SHOW);
+                    ShowWindowAsync(h,SW_RESTORE);
+                    SetForegroundWindow(h);
+                }
+                if !signaled{
+                    let event=OpenEventW(EVENT_MODIFY_STATE,0,event_name().as_ptr());
+                    if !event.is_null(){signaled=SetEvent(event)!=0;CloseHandle(event);}
+                }
+                if !h.is_null()&&IsWindowVisible(h)!=0{return true}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // The event will wake the primary once its WebView finishes starting.
+        signaled
     }
 }
 type Backend = Mutex<Option<Child>>;
@@ -74,27 +129,73 @@ fn executable() -> std::io::Result<PathBuf> {
     Ok(binary)
 }
 
+fn autostart_request(enabled:Option<bool>)->Option<serde_json::Value>{
+    let root=std::env::var_os("TOOLBOX_DATA_DIR").map(PathBuf::from).or_else(||
+        std::env::var_os("LOCALAPPDATA").or_else(||std::env::var_os("USERPROFILE")).map(|p|PathBuf::from(p).join("BilibiliLiveToolbox")))?;
+    let token=std::fs::read_to_string(root.join("sync-token")).ok()?;
+    let token=token.trim();
+    if token.len()!=64||!token.bytes().all(|c|c.is_ascii_hexdigit()){return None}
+    let addr=SocketAddr::from(([127,0,0,1],port()));
+    let mut stream=TcpStream::connect_timeout(&addr,Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(12))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    let method=if enabled.is_some(){"POST"}else{"GET"};
+    let body=enabled.map(|v|format!("{{\"enabled\":{v}}}")).unwrap_or_default();
+    write!(stream,"{} /api/autostart HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-Toolbox-Token: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",method,port(),token,body.len(),body).ok()?;
+    let mut bytes=Vec::new();stream.take(65536).read_to_end(&mut bytes).ok()?;
+    let text=String::from_utf8(bytes).ok()?;
+    let (head,body)=text.split_once("\r\n\r\n")?;
+    if head.split_whitespace().nth(1)?!="200"{return None}
+    serde_json::from_str(body).ok()
+}
+fn update_autostart_menu(item:&MenuItem<tauri::Wry>,status:Option<serde_json::Value>){
+    let supported=status.as_ref().and_then(|v|v.get("supported")).and_then(|v|v.as_bool())==Some(true);
+    let enabled=status.as_ref().and_then(|v|v.get("enabled")).and_then(|v|v.as_bool())==Some(true);
+    let _=item.set_text(if enabled{"✓ 开机自启（静默托盘）"}else{"开机自启（静默托盘）"});
+    let _=item.set_enabled(supported);
+}
+
 fn main() {
+    let silent=std::env::args().any(|arg|arg=="--autostart"||arg=="--minimized");
     #[cfg(windows)]
-    let _instance=match single::acquire(){Some(lock)=>lock,None=>{if !single::activate() && health(){browser();}return;}};
+    let _instance=match single::acquire(){Some(lock)=>lock,None=>{if !silent&&!single::activate()&&health(){browser();}return;}};
     if let Ok(raw)=std::env::var("TOOLBOX_PORT"){if raw.parse::<u16>().ok().filter(|p|*p>=1024&&*p<65535).is_none(){eprintln!("Invalid TOOLBOX_PORT (1024–65534)");return;}}
 
     let app = tauri::Builder::default()
         .manage(Backend::new(None))
         .manage(AtomicBool::new(false))
-        .setup(|app| {
+        .setup(move |app| {
+            let tray_result=(|| -> Result<(),Box<dyn std::error::Error>> {
             let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)
                 .map_err(|e| std::io::Error::other(format!("tray menu: {e}")))?;
             let web = MenuItem::with_id(app, "web", "打开网页端", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &web, &quit])?;
+            let startup=MenuItem::with_id(app,"autostart","开机自启（静默托盘）",false,None::<&str>)?;
+            let toggle=startup.clone();
+            let task_lock=Arc::new(Mutex::new(()));
+            let toggle_lock=task_lock.clone();
+            let menu = Menu::with_items(app, &[&show, &web, &startup, &quit])?;
             let mut tray = TrayIconBuilder::new()
                 .tooltip("B 站直播工具箱")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
+                .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => show_window(app),
                     "web" => browser(),
+                    "autostart"=>{
+                        let item=toggle.clone();
+                        let lock=toggle_lock.clone();
+                        std::thread::spawn(move||{
+                            let Ok(_guard)=lock.lock()else{return};
+                            let _=item.set_enabled(false);
+                            let status=autostart_request(None);
+                            if let Some(current)=status.as_ref().filter(|v|v.get("supported").and_then(|x|x.as_bool())==Some(true)){
+                                let desired=!current.get("enabled").and_then(|v|v.as_bool()).unwrap_or(false);
+                                if let Some(result)=autostart_request(Some(desired)){update_autostart_menu(&item,Some(result));}
+                                else{update_autostart_menu(&item,autostart_request(None));let _=item.set_text("开机自启（设置失败，请在联动设置重试）");}
+                            }else{update_autostart_menu(&item,status);}
+                        });
+                    },
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -106,13 +207,24 @@ fn main() {
             if let Some(icon) = app.default_window_icon().cloned() {
                 tray = tray.icon(icon);
             }
-            match tray.build(app) {
-                Ok(_) => app.state::<AtomicBool>().store(true, Ordering::Relaxed),
-                Err(error) => eprintln!("System tray unavailable: {error}"),
+            tray.build(app)?;
+            std::thread::spawn(move||loop{
+                if let Ok(_guard)=task_lock.try_lock(){
+                    update_autostart_menu(&startup,autostart_request(None));
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            });
+            Ok(())
+            })();
+            match tray_result{
+                Ok(())=>app.state::<AtomicBool>().store(true,Ordering::Relaxed),
+                Err(error)=>eprintln!("System tray unavailable: {error}"),
             }
+            let silent_effective=silent&&app.state::<AtomicBool>().load(Ordering::Relaxed);
 
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("loading.html".into()))
                 .title("B 站直播工具箱")
+                .visible(!silent_effective)
                 .inner_size(1360.0, 900.0)
                 .min_inner_size(780.0, 600.0)
                 .on_new_window(|url, _features| {
@@ -131,6 +243,8 @@ fn main() {
                     None
                 }
             };
+            #[cfg(windows)]
+            single::listen(app.handle().clone());
             let owner = app.handle().clone();
             let result = std::thread::spawn(move || {
                 let show_error = |message: &str| {
@@ -140,7 +254,7 @@ fn main() {
                     } else { eprintln!("Startup failed: {message}"); }
                 };
                 let ready = || {
-                    if let Some(w)=&window {let _=w.navigate(url().parse().unwrap());}else{browser();}
+                    if let Some(w)=&window {let _=w.navigate(url().parse().unwrap());}else if !silent_effective{browser();}
                 };
                 if health(){ready();return;}
                 if TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],port())),Duration::from_millis(300)).is_ok(){
@@ -150,6 +264,7 @@ fn main() {
                     let mut command=Command::new(executable()?);
                     command.args(["--parent-pid",&std::process::id().to_string(),"--parent-stdin"])
                         .env("TOOLBOX_PORT",port().to_string())
+                        .env("TOOLBOX_APP_EXE",std::env::current_exe()?)
                         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
                     #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
                     let mut child=command.spawn()?;
