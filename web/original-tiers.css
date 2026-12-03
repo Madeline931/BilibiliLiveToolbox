@@ -1,0 +1,39 @@
+/* Badge and amount colors from the supplied v1.5.3 userscript (GPL-3.0). */
+.rec-pill.gift-t0 { background: var(--track); color: var(--text-2); }
+.rec-pill.gift-t1 { background: #00AEEC; }
+.rec-pill.gift-t2 { background: #FB7299; }
+.rec-pill.gift-t3 { background: linear-gradient(135deg, #8B5CF6, #EC4899); }
+.rec-pill.gift-t4 { background: linear-gradient(135deg, #D97706, #F59E0B); }
+.rec-pill.gift-t5 { background: linear-gradient(135deg, #DC2626, #F59E0B); }
+.rec-pill.gift-g3 { background: linear-gradient(135deg, #27B6F5, #0088CC); }
+.rec-pill.gift-g2 { background: linear-gradient(135deg, #A855F7, #7C3AED); }
+.rec-pill.gift-g1 { background: linear-gradient(135deg, #DC2626, #F59E0B); }
+
+.rec-pill.sc-t1 { background: #2A60B2; }
+.rec-pill.sc-t2 { background: #427D9E; }
+.rec-pill.sc-t3 { background: #C9950C; }
+.rec-pill.sc-t4 { background: #D97222; }
+.rec-pill.sc-t5 { background: #E54D4D; }
+.rec-pill.sc-t6 { background: #AB1A32; }
+.ub-wealth.wl-t0 { background: linear-gradient(135deg, #64748B, #475569); }
+.ub-wealth.wl-t1 { background: linear-gradient(135deg, #38BDF8, #0284C7); }
+.ub-wealth.wl-t2 { background: linear-gradient(135deg, #3B82F6, #1D4ED8); }
+.ub-wealth.wl-t3 { background: linear-gradient(135deg, #8B5CF6, #6D28D9); }
+.ub-wealth.wl-t4 { background: linear-gradient(135deg, #F43F5E, #DB2777); }
+.ub-wealth.wl-t5 { background: linear-gradient(135deg, #F59E0B, #B45309); }
+.ub-wealth.wl-t6 {
+    background: linear-gradient(135deg, #DC2626 0%, #F59E0B 60%, #FACC15 100%);
+    box-shadow: 0 0 6px rgba(245, 158, 11, 0.45);
+}
+.ub-medal.md-t0 { background: linear-gradient(135deg, #869EC2, #637CA3); }
+.ub-medal.md-t1 { background: linear-gradient(135deg, #E27AA9, #C65B8E); }
+.ub-medal.md-t2 { background: linear-gradient(135deg, #62ACEE, #3E87D6); }
+.ub-medal.md-t3 { background: linear-gradient(135deg, #5086EE, #5D64E2); }
+.ub-medal.md-t4 { background: linear-gradient(135deg, #A368F0, #C95CE0); }
+.ub-medal.md-t5 { background: linear-gradient(135deg, #F0587E, #DB2777); }
+.ub-medal.md-t6 { background: linear-gradient(135deg, #F59E0B, #D97706); }
+.ub-medal.md-t7 { background: linear-gradient(135deg, #EF4444, #F59E0B); }
+.ub-medal.md-t8 {
+    background: linear-gradient(135deg, #B91C1C 0%, #F59E0B 52%, #FACC15 100%);
+    box-shadow: 0 0 7px rgba(245, 158, 11, 0.45);
+}

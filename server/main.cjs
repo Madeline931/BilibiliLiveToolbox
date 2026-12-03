@@ -1,0 +1,358 @@
+'use strict';
+
+const http = require('node:http');
+const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { homedir, networkInterfaces } = require('node:os');
+const { join } = require('node:path');
+const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { isSea, getAsset } = require('node:sea');
+const { spawn } = require('node:child_process');
+const { WebSocketServer, WebSocket } = require('ws');
+const { Archive, roomId, millis } = require('./db.cjs');
+const { Bilibili } = require('./bilibili.cjs');
+const { RoomManager } = require('./collector.cjs');
+const { Queries } = require('./query.cjs');
+
+const assets = Object.freeze({
+    '/': ['index.html', 'text/html; charset=utf-8'],
+    '/app.mjs': ['app.mjs', 'application/javascript; charset=utf-8'],
+    '/words.mjs': ['words.mjs', 'application/javascript; charset=utf-8'],
+    '/style.css': ['style.css', 'text/css; charset=utf-8'],
+    '/original-tiers.css': ['original-tiers.css', 'text/css; charset=utf-8']
+});
+const isLoopback = ip => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+const externalOrigin = origin => /^https:\/\/(?:www|live|space|t)\.bilibili\.com$/.test(origin) || /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://hdslb.com https://*.hdslb.com https://*.biliimg.com https://*.bilibili.com; connect-src 'self' ws:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const errorOf = (message, status = 400) => Object.assign(Error(message), { status });
+
+function reply(response, value, status = 200) {
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(JSON.stringify(value));
+}
+
+async function body(request) {
+    const limit = 4 * 1024 * 1024;
+    if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) throw errorOf('请求需要 JSON', 415);
+    if (Number(request.headers['content-length']) > limit) throw errorOf('单批请求过大', 413);
+    const pieces = [];
+    let size = 0;
+    for await (const chunk of request) {
+        size += chunk.length;
+        if (size > limit) throw errorOf('单批请求过大', 413);
+        pieces.push(chunk);
+    }
+    let result;
+    try { result = JSON.parse(Buffer.concat(pieces).toString()); } catch { throw errorOf('JSON 格式无效'); }
+    if (!result || Array.isArray(result) || typeof result !== 'object') throw errorOf('请求需要 JSON 对象');
+    return result;
+}
+
+function createApp(options = {}) {
+    const dataDir = options.directory || join(process.env.LOCALAPPDATA || homedir(), 'BilibiliLiveToolbox');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const tokenPath = join(dataDir, 'sync-token');
+    if (!existsSync(tokenPath)) {
+        try { writeFileSync(tokenPath, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' }); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const token = readFileSync(tokenPath, 'utf8').trim();
+    if (!/^[a-f0-9]{64}$/.test(token)) throw Error('本地配对密钥文件格式错误');
+    const archive = new Archive(join(dataDir, 'archive.sqlite'));
+    const bilibili = options.bilibili || new Bilibili(dataDir);
+    const queries = new Queries(archive);
+    const websocket = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
+    const tickets = new Map();
+    let lan = archive.one("SELECT value FROM metadata WHERE key='lan'")?.value === '1';
+    let lanServer = null;
+    let lanSockets = new Set();
+    let port;
+    let stopped = false;
+    const revision = archive.change;
+    const bootRevision = randomBytes(12).toString('hex');
+    let lastSync = 0;
+    const dirty = new Map();
+    const change = (type, room = '') => {
+        if (!dirty.has(type)) dirty.set(type, new Set());
+        if (room) dirty.get(type).add(room);
+    };
+    const rooms = new RoomManager(archive, bilibili, change);
+    const broadcasts = setInterval(() => {
+        for (const [type, affected] of dirty) {
+            const payload = JSON.stringify({ type, rooms: [...affected], revision: archive.change });
+            for (const client of websocket.clients) {
+                if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 65536) client.send(payload);
+            }
+        }
+        dirty.clear();
+    }, 600);
+    broadcasts.unref();
+    const ping = setInterval(() => {
+        for (const client of websocket.clients) {
+            if (client.alive === false) client.terminate();
+            else { client.alive = false; client.ping(); }
+        }
+    }, 30000);
+    ping.unref();
+    websocket.on('connection', ws => {
+        ws.alive = true;
+        ws.on('pong', () => { ws.alive = true; });
+        ws.on('error', () => {});
+        ws.send(JSON.stringify({ type: 'ready', revision: archive.change }));
+    });
+
+    const matchToken = input => typeof input === 'string' && /^[a-f0-9]{64}$/.test(input)
+        && timingSafeEqual(Buffer.from(input), Buffer.from(token));
+    const lanHosts = () => Object.values(networkInterfaces()).flat().filter(item => item && item.family === 'IPv4' && !item.internal)
+        .map(item => item.address);
+    function allowedHost(request, localListener) {
+        if (localListener) return ['127.0.0.1:' + port, 'localhost:' + port].includes(request.headers.host);
+        return lan && lanHosts().some(host => host + ':' + (port + 1) === request.headers.host);
+    }
+    function createServer(localListener) {
+        const server = http.createServer((request, response) => {
+            response.setHeader('Cache-Control', 'no-store');
+            response.setHeader('Content-Security-Policy', contentPolicy);
+            response.setHeader('Referrer-Policy', 'no-referrer');
+            response.setHeader('X-Content-Type-Options', 'nosniff');
+            Promise.resolve(handle(request, response, localListener)).catch(error => {
+                if (response.destroyed) return;
+                if (response.headersSent) { response.destroy(); return; }
+                if (!error.status && (error.code?.startsWith('SQLITE') || error instanceof TypeError)) {
+                    console.error('Local request failed:', error.message);
+                    reply(response, { error: '本地请求处理失败' }, 500);
+                } else reply(response, { error: error.message || '请求失败' }, error.status || 502);
+            });
+        });
+        server.requestTimeout = 20000;
+        server.headersTimeout = 8000;
+        server.on('upgrade', (req, socket, head) => {
+            let url;
+            if (!allowedHost(req, localListener) || req.headers.origin !== 'http://' + req.headers.host) {
+                socket.destroy();
+                return;
+            }
+            try { url = new URL(req.url, 'http://' + req.headers.host); }
+            catch { socket.destroy(); return; }
+            const pass = url.searchParams.get('ticket');
+            const ticket = tickets.get(pass);
+            if (url.pathname !== '/api/ws' || !ticket || ticket.expiry < Date.now() || ticket.origin !== req.headers.origin) {
+                socket.destroy();
+                return;
+            }
+            tickets.delete(pass);
+            websocket.handleUpgrade(req, socket, head, ws => websocket.emit('connection', ws, req));
+        });
+        return server;
+    }
+    const server = createServer(true);
+    async function setLan(enabled) {
+        if (enabled && !lanServer) {
+            const peer = createServer(false);
+            const sockets = new Set();
+            peer.on('connection', socket => {
+                sockets.add(socket);
+                socket.on('close', () => sockets.delete(socket));
+            });
+            await listen(peer, port + 1, '0.0.0.0').catch(() => { throw errorOf('无法开放局域网端口 ' + (port + 1), 409); });
+            lanServer = peer;
+            lanSockets = sockets;
+        } else if (!enabled && lanServer) {
+            lanServer.close();
+            for (const socket of lanSockets) socket.destroy();
+            lanSockets.clear();
+            lanServer = null;
+        }
+        lan = enabled;
+        archive.run("INSERT INTO metadata(key,value) VALUES ('lan',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", enabled ? '1' : '0');
+        return network();
+    }
+    const network = () => ({ lan, port, addresses: lan ? lanHosts().map(host => 'http://' + host + ':' + (port + 1)) : [] });
+
+    async function handle(req, res, localListener) {
+        if (!allowedHost(req, localListener)) throw errorOf('请求地址无效', 403);
+        const url = new URL(req.url, 'http://' + req.headers.host);
+        const path = url.pathname;
+        const method = req.method;
+        const origin = req.headers.origin;
+        const self = 'http://' + req.headers.host;
+        const sync = path.startsWith('/api/sync/');
+        const local = localListener && isLoopback(req.socket.remoteAddress);
+        if (origin && origin !== self) {
+            if (!local || !sync || !externalOrigin(origin)) throw errorOf('来源未获授权', 403);
+            res.setHeader('Access-Control-Allow-Origin', origin);
+            res.setHeader('Vary', 'Origin');
+            res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Toolbox-Token');
+            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+            if (method === 'OPTIONS') { res.writeHead(204).end(); return; }
+        }
+        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: '1.6.0' });
+        if (method === 'GET' && Object.hasOwn(assets, path)) {
+            const [file, type] = assets[path];
+            let contents = isSea() ? getAsset(file, 'utf8') : readFileSync(join(__dirname, '..', 'web', file), 'utf8');
+            if (path === '/') contents = contents.replace('%%LOCAL_TOKEN%%', local ? token : '');
+            res.writeHead(200, { 'Content-Type': type });
+            res.end(contents);
+            return;
+        }
+        if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
+        if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
+            throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
+        }
+
+        if (method === 'POST' && path === '/api/ws-ticket') {
+            for (const [key, value] of tickets) if (value.expiry < Date.now()) tickets.delete(key);
+            if (tickets.size > 100) throw errorOf('WebSocket 连接数过多', 429);
+            const ticket = randomBytes(24).toString('hex');
+            tickets.set(ticket, { origin: self, expiry: Date.now() + 15000 });
+            return reply(res, { ticket });
+        }
+        if (method === 'GET' && path === '/api/sync/status') return reply(res, { online: true, lastSync, revision: archive.change, initialRevision: revision, boot: bootRevision, version: '1.6.0' });
+        if (method === 'GET' && path === '/api/sync/pull') return reply(res, archive.pull(Math.max(0, Number(url.searchParams.get('since')) || 0)));
+        if (method === 'POST' && path === '/api/sync/push') {
+            const item = await body(req);
+            const result = archive.push(item);
+            lastSync = sync && item.client === 'scriptcat' ? Date.now() : lastSync;
+            if (result.counts.settings) rooms.refreshConfig();
+            if (result.counts.settings || result.counts.custom_dict) change('config');
+            if (result.counts.scenes || result.counts.chats || result.counts.records) change('archive');
+            return reply(res, result);
+        }
+        if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
+            rooms: rooms.statuses(), archiveRooms: archive.rooms(), settings: archive.settings(), dictionary: queries.dictionary(),
+            lastSync, local, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null
+        });
+        if (method === 'GET' && path === '/api/network') return reply(res, network());
+        if (method === 'POST' && path === '/api/network') {
+            const item = await body(req);
+            if (typeof item.enabled !== 'boolean') throw errorOf('无效的网络开关');
+            return reply(res, await setLan(item.enabled));
+        }
+        if (method === 'GET' && path === '/api/rooms') return reply(res, { rooms: rooms.statuses(), archiveRooms: archive.rooms() });
+        if (method === 'POST' && path === '/api/rooms') {
+            const item = await body(req);
+            if (!roomId(item.room)) throw errorOf('请输入有效的数字房间号');
+            return reply(res, await rooms.add(String(item.room)));
+        }
+        const roomRoute = path.match(/^\/api\/rooms\/([1-9]\d{0,17})$/);
+        if (roomRoute && method === 'PATCH') {
+            const item = await body(req);
+            if (typeof item.enabled !== 'boolean') throw errorOf('无效的监测开关');
+            rooms.set(roomRoute[1], item.enabled);
+            return reply(res, { ok: true });
+        }
+        if (roomRoute && method === 'DELETE') {
+            rooms.delete(roomRoute[1]);
+            return reply(res, { ok: true });
+        }
+        const params = url.searchParams;
+        const room = roomId(params.get('room'));
+        if (room) params.set('room', archive.canonical(room));
+        if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
+        if (method === 'GET' && path === '/api/stats') return reply(res, queries.stats(params));
+        if (method === 'GET' && path === '/api/chats') return reply(res, queries.page('chats', params));
+        if (method === 'GET' && path === '/api/records') return reply(res, queries.page('records', params));
+        if (method === 'GET' && path === '/api/timeline') {
+            if (!params.get('uid') && !params.get('name')) throw errorOf('请选择要查询的观众');
+            return reply(res, queries.timeline(params));
+        }
+        if (method === 'GET' && path === '/api/export') {
+            const table = params.get('type') === 'chats' ? 'chats' : 'records';
+            res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8',
+                'Content-Disposition': 'attachment; filename="bilibili-' + table + '.csv"' });
+            await queries.export(table, params, res);
+            return;
+        }
+        if (method === 'GET' && path === '/api/emotes') return reply(res, await bilibili.emotes({
+            room: roomId(params.get('room')), uid: roomId(params.get('uid')) }));
+        if (method === 'GET' && path === '/api/account') return reply(res, bilibili.status());
+        if (method === 'POST' && path === '/api/account/qr') return reply(res, await bilibili.qr());
+        if (method === 'POST' && path === '/api/account/qr/status') {
+            const item = await body(req);
+            const status = await bilibili.poll(item.id);
+            if (status.state === 'logged-in') rooms.restart();
+            return reply(res, status);
+        }
+        if (method === 'POST' && path === '/api/account/cookie') {
+            const item = await body(req);
+            const status = await bilibili.fromCookie(item.cookie);
+            rooms.restart();
+            return reply(res, status);
+        }
+        if (method === 'DELETE' && path === '/api/account') {
+            const status = bilibili.logout();
+            rooms.restart();
+            return reply(res, status);
+        }
+        throw errorOf('接口不存在', 404);
+    }
+    return {
+        archive, rooms, token, server, queries,
+        async start(bindPort = 18765) {
+            await listen(server, bindPort, '127.0.0.1');
+            port = server.address().port;
+            if (lan && port < 65535) {
+                try { await setLan(true); }
+                catch { lan = false; }
+            }
+            void Promise.resolve(bilibili.initialize()).catch(() => {}).finally(() => { if (!stopped) rooms.start(); });
+            return 'http://127.0.0.1:' + port;
+        },
+        close() {
+            if (stopped) return;
+            stopped = true;
+            rooms.stop();
+            clearInterval(broadcasts);
+            clearInterval(ping);
+            for (const ws of websocket.clients) ws.terminate();
+            websocket.close();
+            lanServer?.close();
+            for (const socket of lanSockets) socket.destroy();
+            server.close();
+            server.closeAllConnections();
+            archive.close();
+        }
+    };
+}
+
+function listen(server, port, host) {
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+            server.removeListener('error', reject);
+            resolve();
+        });
+    });
+}
+
+async function main() {
+    const app = createApp({ directory: process.env.TOOLBOX_DATA_DIR });
+    try {
+        const url = await app.start();
+        console.log('TOOLBOX_READY');
+        if (process.argv.includes('--open') && process.platform === 'win32') {
+            const browser = spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' });
+            browser.on('error', () => console.log(url));
+            browser.unref();
+        }
+        const parentIndex = process.argv.indexOf('--parent-pid');
+        if (parentIndex !== -1) {
+            const parentPid = Number(process.argv[parentIndex + 1]);
+            if (parentPid > 0) setInterval(() => {
+                try { process.kill(parentPid, 0); } catch { app.close(); process.exit(0); }
+            }, 2500).unref();
+        }
+        const shutdown = () => { app.close(); process.exit(0); };
+        for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdown);
+        if (process.argv.includes('--parent-stdin')) {
+            process.stdin.once('end', shutdown);
+            process.stdin.resume();
+        }
+    } catch (error) {
+        app.close();
+        console.error(error.message);
+        process.exitCode = 1;
+    }
+}
+
+if (require.main === module || isSea()) void main();
+module.exports = { createApp };

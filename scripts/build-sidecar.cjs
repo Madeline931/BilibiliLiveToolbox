@@ -1,0 +1,54 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { inject } = require('postject');
+
+const project = path.join(__dirname, '..');
+
+// Node's SEA preparation uses the same Node version as the executable being bundled.
+function unsignedPe(bytes) {
+    const pe = bytes.readUInt32LE(0x3c);
+    if (bytes.readUInt32LE(pe) !== 0x4550) throw Error('Expected Windows PE executable');
+    const optional = pe + 24;
+    const magic = bytes.readUInt16LE(optional);
+    const dir = optional + (magic === 0x20b ? 112 : magic === 0x10b ? 96 : 0);
+    if (dir === optional) throw Error('Unexpected PE architecture');
+    const certificate = dir + 4 * 8;
+    const offset = bytes.readUInt32LE(certificate);
+    const length = bytes.readUInt32LE(certificate + 4);
+    bytes.writeUInt32LE(0, certificate);
+    bytes.writeUInt32LE(0, certificate + 4);
+    bytes.writeUInt32LE(0, optional + 64);
+    return offset > 0 && offset + length === bytes.length ? bytes.subarray(0, offset) : bytes;
+}
+
+async function main() {
+    const target = process.env.TOOLBOX_TARGET || (process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc');
+    if (!/^(x86_64|aarch64)-pc-windows-(msvc|gnu|gnullvm)$/.test(target)) throw Error('Unsupported target');
+    const executable = path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
+    const injectOnly = process.argv[2] === '--inject';
+    const stage = injectOnly ? path.resolve(process.argv[3]) : fs.mkdtempSync(path.join(project, 'sidecar-build-'));
+    const bundled = path.join(stage, 'server.cjs');
+    const blob = path.join(stage, 'sea.blob');
+    if (!injectOnly) {
+    const esbuild = require('esbuild');
+    await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
+        bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
+    const files = ['index.html', 'app.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
+    const config = path.join(stage, 'sea.json');
+    const assets = Object.fromEntries(files.map(file => [file, path.join(project, 'web', file)]));
+    assets['schema.sql'] = path.join(project, 'server', 'schema.sql');
+    fs.writeFileSync(config, JSON.stringify({ main: bundled, output: blob, assets, disableExperimentalSEAWarning: true }));
+    execFileSync(process.execPath, ['--experimental-sea-config', config], { stdio: 'inherit' });
+    }
+    const candidate = path.join(stage, 'toolbox-server.exe');
+    fs.writeFileSync(candidate, unsignedPe(fs.readFileSync(process.execPath)));
+    await inject(candidate, 'NODE_SEA_BLOB', fs.readFileSync(blob), { sentinelFuse: 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2' });
+    fs.mkdirSync(path.dirname(executable), { recursive: true });
+    fs.copyFileSync(candidate, executable);
+    console.log('Built ' + executable + ' (' + fs.statSync(executable).size + ' bytes)');
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.5.3
+// @version      1.6.0
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与醒目留言(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -20,6 +20,9 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_addStyle
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
 // @license      GPL-3.0
 // ==/UserScript==
 /* ==UserConfig==
@@ -2038,6 +2041,310 @@
     // =========================================================================
     // 5. 模块三：直播弹幕统计（30万条滑动窗口、自定义词库、表情排行与 CSV 导出）
     // =========================================================================
+    const LocalSyncModule = (() => {
+        const pairingKey = 'toolbox.desktopPairing';
+        const outbox = 'desktopOutbox';
+        const batchSize = 50;
+        const stores = ['scenes', 'chats', 'records'];
+        const entries = [
+            ...Object.entries(CONFIG_SCHEMA).map(([key, meta]) => ({
+                table: 'settings', key, gm: meta.key, read: () => Config.get(key),
+                write: value => Config.set(key, value)
+            })),
+            ...['toolbox.customWords', 'toolbox.ignoreWords'].map(key => ({
+                table: 'custom_dict', key, gm: key, read: () => String(gmGet(key, '')),
+                write: value => gmSet(key, value)
+            }))
+        ];
+        const targets = new Map(entries.map(row => [row.key, row]));
+        const listeners = new Set();
+        const state = { text: '等待配对', sent: 0, errors: 0, migrating: false };
+        let timer, scheduledAt = 0, working = false, running = false, delay = 1500, retryAt = 0;
+        let revision = 0, boot = '', identity = '';
+        let ignoreWatcher = false;
+        const draftKey = entry => 'toolbox.desktopDraft.' + entry.key;
+        const remoteKey = entry => 'toolbox.desktopRemote.' + entry.key;
+        const pair = () => gmGet(pairingKey, null);
+        const same = connection => {
+            const current = pair();
+            return current?.port === connection.port && current?.token === connection.token;
+        };
+        function show(patch) {
+            Object.assign(state, patch);
+            for (const listener of listeners) listener(state);
+        }
+        function request(connection, path, payload) {
+            return new Promise((resolve, reject) => {
+                if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本猫未开启本地网络请求权限')); return; }
+                GM_xmlhttpRequest({
+                    method: payload === undefined ? 'GET' : 'POST',
+                    url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
+                    headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
+                    anonymous: true, timeout: 5000,
+                    data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
+                    onload: response => {
+                        if (response.status === 401) { reject(Error('配对 Token 无效')); return; }
+                        if (response.status < 200 || response.status >= 300) { reject(Error('同步响应 ' + response.status)); return; }
+                        try { resolve(JSON.parse(response.responseText)); }
+                        catch { reject(Error('同步响应无效')); }
+                    },
+                    onerror: () => reject(Error('桌面端离线，本地继续记录')),
+                    ontimeout: () => reject(Error('桌面端连接超时，本地继续记录')),
+                    onabort: () => reject(Error('本次请求已取消'))
+                });
+            });
+        }
+        function enqueue(tx, table, row) {
+            if (!pair()) return;
+            tx.objectStore(outbox).put({ table, key: table === 'scenes' ? row.id : row.key,
+                stamp: Date.now(), nonce: crypto.randomUUID(), row });
+        }
+        function success() { if (pair()) schedule(1500); }
+        async function queuedPage(table, index, lowerBound) {
+            const db = await LiveArchive.open();
+            return new Promise((resolve, reject) => {
+                const store = db.transaction(table).objectStore(table);
+                const range = lowerBound ? IDBKeyRange.lowerBound(lowerBound, true) : null;
+                const req = (index ? store.index(index) : store).getAll(range, batchSize);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+        async function acknowledge(rows) {
+            const db = await LiveArchive.open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(outbox, 'readwrite');
+                const store = tx.objectStore(outbox);
+                tx.oncomplete = resolve;
+                tx.onabort = () => reject(tx.error);
+                for (const item of rows) {
+                    const key = [item.table, item.key];
+                    const query = store.get(key);
+                    query.onsuccess = () => { if (query.result?.nonce === item.nonce) store.delete(key); };
+                }
+            });
+        }
+        function client() {
+            let id = gmGet('toolbox.desktopClient', '');
+            if (!id) { id = 'scriptcat-' + crypto.randomUUID(); gmSet('toolbox.desktopClient', id); }
+            return id;
+        }
+        function newer(a, b) {
+            return a && (!b || a.updatedAt > b.updatedAt || (a.updatedAt === b.updatedAt && a.author > b.author));
+        }
+        function track(entry, next, remote) {
+            if (ignoreWatcher || remote || !pair()) return;
+            const value = entry.table === 'settings' ? sanitizeConfigValue(entry.key, next) : String(next ?? '');
+            // Some script managers deliver GM value changes asynchronously.
+            const old = gmGet(draftKey(entry), null);
+            const known = gmGet(remoteKey(entry), null);
+            if (known && known.value === value && !(old?.dirty && old.value !== value)) return;
+            if (old?.dirty && old.value === value) return;
+            const updatedAt = Math.max(Date.now(), (old?.updatedAt || 0) + 1, (gmGet(remoteKey(entry), null)?.updatedAt || 0) + 1);
+            gmSet(draftKey(entry), { key: entry.key, value, updatedAt, author: client(), dirty: true });
+            schedule(250);
+        }
+        function recordRemote(inbound) {
+            const entry = targets.get(inbound.key);
+            if (!entry || newer(gmGet(remoteKey(entry), null), inbound)) return;
+            gmSet(remoteKey(entry), inbound);
+            const draft = gmGet(draftKey(entry), null);
+            if (draft?.dirty && newer(draft, inbound)) return;
+            if (entry.read() !== inbound.value) {
+                ignoreWatcher = true;
+                try { entry.write(inbound.value); } finally { ignoreWatcher = false; }
+            }
+        }
+        async function pull(connection, reset = false) {
+            if (reset) revision = 0;
+            let response;
+            do {
+                response = await request(connection, 'pull?since=' + revision);
+                if (!same(connection)) return;
+                for (const item of [...response.settings, ...response.custom_dict]) recordRemote(item);
+                revision = response.revision;
+            } while (response.more);
+        }
+        async function sendValues(connection, seed) {
+            const batch = { settings: [], custom_dict: [] };
+            const drafts = [];
+            for (const entry of entries) {
+                const pending = gmGet(draftKey(entry), null);
+                if (pending?.dirty) {
+                    const { dirty, ...record } = pending;
+                    batch[entry.table].push(record);
+                    drafts.push([entry, pending]);
+                } else if (seed && !gmGet(remoteKey(entry), null)) {
+                    batch[entry.table].push({ key: entry.key, value: entry.read(), author: client(), updatedAt: Date.now(), seed: true });
+                }
+            }
+            if (!batch.settings.length && !batch.custom_dict.length) return;
+            const result = await request(connection, 'push', batch);
+            if (!same(connection)) return;
+            for (const [entry, draft] of drafts) {
+                if (gmGet(draftKey(entry), null)?.updatedAt === draft.updatedAt) gmSet(draftKey(entry), { ...draft, dirty: false });
+            }
+            if (result.rejected.length) show({ errors: state.errors + result.rejected.length });
+            await pull(connection, true);
+        }
+        async function advance(connection) {
+            const status = await request(connection, 'status');
+            if (!same(connection)) return;
+            const signature = connection.port + ':' + connection.token;
+            const newPair = identity !== signature;
+            if (newPair) {
+                for (const entry of entries) gmSet(remoteKey(entry), null);
+            }
+            if (newPair || boot !== status.boot || revision > status.revision) {
+                boot = status.boot;
+                await pull(connection, true);
+            }
+            await sendValues(connection, newPair);
+            identity = signature;
+            let remaining = false;
+            if (IS_LIVE_HOST) {
+                const queued = await queuedPage(outbox, 'stamp');
+                remaining = queued.length >= batchSize;
+                if (queued.length) {
+                    const packet = {};
+                    for (const item of queued) (packet[item.table] ||= []).push(item.row);
+                    const result = await request(connection, 'push', packet);
+                    if (!same(connection)) return;
+                    await acknowledge(queued);
+                    show({ sent: state.sent + queued.length - result.rejected.length, errors: state.errors + result.rejected.length });
+                }
+            }
+            await pull(connection);
+            if (same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
+            delay = remaining ? 120 : 8000;
+        }
+        async function tick() {
+            timer = null;
+            scheduledAt = 0;
+            const connection = pair();
+            if (!connection || working || state.migrating) return;
+            working = true;
+            try { await advance(connection); retryAt = 0; }
+            catch (error) {
+                if (same(connection)) show({ text: error.message || '桌面端离线，本地继续记录' });
+                delay = Math.min(45000, Math.max(2500, delay * 2));
+                retryAt = Date.now() + delay;
+            } finally { working = false; schedule(delay); }
+        }
+        function schedule(wait) {
+            if (!running || !pair() || state.migrating || working) return;
+            const next = Math.max(Date.now() + wait, retryAt);
+            if (timer && scheduledAt <= next) return;
+            if (timer) clearTimeout(timer);
+            scheduledAt = next;
+            timer = setTimeout(tick, Math.max(0, next - Date.now()));
+        }
+        function attach() {
+            if (running) return;
+            running = true;
+            for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
+                if (prev !== next) track(entry, next, remote);
+            });
+            gmWatch(pairingKey, () => {
+                retryAt = 0;
+                show({ text: pair() ? '正在连接…' : '等待配对' });
+                schedule(20);
+            });
+            schedule(20);
+        }
+
+        async function totals() {
+            const db = await LiveArchive.open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(stores);
+                const counts = stores.map(name => tx.objectStore(name).count());
+                tx.oncomplete = () => resolve(counts.reduce((sum, req) => sum + req.result, 0));
+                tx.onabort = () => reject(tx.error);
+            });
+        }
+        async function migrate() {
+            const connection = pair();
+            if (!connection || !IS_LIVE_HOST || state.migrating) return;
+            const checkpoint = 'toolbox.desktopMigration.' + connection.port;
+            const run = async () => {
+                show({ migrating: true, text: '正在迁移浏览器归档…', progress: 0, total: 0 });
+                try {
+                    await request(connection, 'status');
+                    const total = await totals();
+                    let point = gmGet(checkpoint, null);
+                    if (!point || point.token !== connection.token) point = { token: connection.token, index: 0, after: '', progress: 0, errors: 0 };
+                    for (let i = point.index; i < stores.length; i++) {
+                        const table = stores[i];
+                        const key = table === 'scenes' ? 'id' : 'key';
+                        for (;;) {
+                            if (!same(connection)) throw Error('配对已更新，迁移暂停');
+                            const rows = await queuedPage(table, null, point.after);
+                            if (!rows.length) break;
+                            const result = await request(connection, 'push', { [table]: rows });
+                            point = { ...point, index: i, after: rows.at(-1)[key], progress: point.progress + rows.length,
+                                errors: point.errors + result.rejected.length };
+                            gmSet(checkpoint, point);
+                            show({ progress: point.progress, total, text: '正在迁移 · ' + point.progress + ' / ' + total });
+                        }
+                        point = { ...point, after: '', index: i + 1 };
+                        gmSet(checkpoint, point);
+                    }
+                    gmSet(checkpoint, null);
+                    show({ progress: total, total, errors: state.errors + point.errors,
+                        text: '迁移完成 · 已处理 ' + point.progress + ' 条' + (point.errors ? ' · 跳过 ' + point.errors + ' 条格式异常记录' : '') });
+                } catch (error) {
+                    show({ text: '迁移暂停 · ' + error.message + ' · 再点按钮可继续' });
+                } finally { show({ migrating: false }); schedule(8000); }
+            };
+            if (navigator.locks?.request) {
+                await navigator.locks.request('bili-toolbox-desktop-migrate', { ifAvailable: true }, lock => {
+                    if (lock) return run();
+                    show({ text: '另一个直播标签页正在迁移' });
+                });
+            } else await run();
+        }
+        function card() {
+            const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
+            const details = el('details', { className: 'desktop-sync' });
+            const progress = el('progress', { hidden: true });
+            const bind = el('button', { type: 'button', className: 'action-btn', onClick: () => {
+                const input = window.prompt('输入本地桌面端端口', String(pair()?.port || 18765));
+                if (input === null) return;
+                const port = Number(input);
+                if (!Number.isInteger(port) || port < 1024 || port > 65535) { show({ text: '请输入 1024–65535 之间的端口' }); return; }
+                const entered = window.prompt('粘贴桌面端「联动设置」中复制的配对 Token');
+                if (entered === null) return;
+                const token = entered.trim();
+                if (!/^[a-f0-9]{64}$/.test(token)) { show({ text: '配对 Token 应为 64 位十六进制字符' }); return; }
+                gmSet(pairingKey, { port, token });
+                retryAt = 0;
+                show({ text: '正在连接…' });
+                schedule(10);
+            } }, '设置端口与 Token');
+            const upload = el('button', { type: 'button', className: 'action-btn',
+                onClick: () => { void migrate(); } }, '迁移 IndexedDB 历史');
+            const disconnect = el('button', { type: 'button', className: 'action-btn', onClick: () => {
+                gmSet(pairingKey, null);
+                show({ text: '等待配对' });
+            } }, '解除配对');
+            details.append(el('summary', {}, '本地桌面端同步'), status,
+                el('div', { className: 'desktop-sync-actions' }, bind, upload, disconnect), progress);
+            const render = current => {
+                status.textContent = current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
+                upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
+                upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';
+                disconnect.disabled = !pair() || current.migrating;
+                progress.hidden = !current.migrating;
+                progress.max = Math.max(1, current.total || 1);
+                progress.value = current.progress || 0;
+            };
+            listeners.add(render);
+            render(state);
+            return details;
+        }
+        return { enqueue, success, attach, card, outbox };
+    })();
+
     const LiveArchive = (() => {
         const POLL_MS = 20000;
         const reconnectWindow = POLL_MS * 2;
@@ -2057,7 +2364,7 @@
         function open() {
             if (database) return database;
             database = new Promise((resolve, reject) => {
-                const request = indexedDB.open('bili-toolbox-live-records', 2);
+                const request = indexedDB.open('bili-toolbox-live-records', 3);
                 request.onupgradeneeded = () => {
                     const db = request.result;
                     const records = db.objectStoreNames.contains('records')
@@ -2066,11 +2373,11 @@
                         records.createIndex('roomTime', ['room', 'time', 'key']);
                         records.createIndex('roomKindTime', ['room', 'kind', 'time', 'key']);
                     }
-                    records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
-                    records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);
-                    const chats = db.createObjectStore('chats', { keyPath: 'key' });
-                    chats.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
-                    db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);
+                    if (!records.indexNames.contains('sceneTime')) records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
+                    if (!records.indexNames.contains('sceneKindTime')) records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);
+                    if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'key' }).createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);
+                    if (!db.objectStoreNames.contains('scenes')) db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);
+                    db.createObjectStore(LocalSyncModule.outbox, { keyPath: ['table', 'key'] }).createIndex('stamp', 'stamp');
                 };
                 request.onsuccess = () => {
                     const db = request.result;
@@ -2181,7 +2488,7 @@
         async function saveScene(scene, range) {
             const db = await open();
             return new Promise((resolve, reject) => {
-                const tx = db.transaction('scenes', 'readwrite');
+                const tx = db.transaction(['scenes', LocalSyncModule.outbox], 'readwrite');
                 const store = tx.objectStore('scenes');
                 const request = store.get(scene.id);
                 let merged;
@@ -2205,9 +2512,10 @@
                         coverage: mergeCoverage(previous?.coverage || [], range)
                     };
                     store.put(merged);
+                    LocalSyncModule.enqueue(tx, "scenes", merged);
                 };
                 tx.onabort = () => reject(tx.error);
-                tx.oncomplete = () => resolve(merged);
+                tx.oncomplete = () => { LocalSyncModule.success(); resolve(merged); };
             });
         }
 
@@ -2271,19 +2579,21 @@
             const db = await open();
             const range = IDBKeyRange.bound([scene.room, untimed, from], [scene.room, untimed, to, []]);
             return new Promise((resolve, reject) => {
-                const tx = db.transaction(['chats', 'records'], 'readwrite');
+                const tx = db.transaction(['chats', 'records', LocalSyncModule.outbox], 'readwrite');
                 let adopted = 0;
                 for (const name of ['chats', 'records']) {
                     const request = tx.objectStore(name).index('sceneTime').openCursor(range);
                     request.onsuccess = () => {
                         const cursor = request.result;
                         if (!cursor) return;
-                        cursor.update({ ...cursor.value, sceneId: scene.id });
+                        const row = { ...cursor.value, sceneId: scene.id };
+                        cursor.update(row);
+                        LocalSyncModule.enqueue(tx, name, row);
                         adopted++;
                         cursor.continue();
                     };
                 }
-                tx.oncomplete = () => resolve(adopted);
+                tx.oncomplete = () => { if (adopted) LocalSyncModule.success(); resolve(adopted); };
                 tx.onabort = () => reject(tx.error);
             });
         }
@@ -2435,7 +2745,7 @@
                 try {
                     const db = await open();
                     await new Promise((resolve, reject) => {
-                        const tx = db.transaction('chats', 'readwrite');
+                        const tx = db.transaction(['chats', LocalSyncModule.outbox], 'readwrite');
                         const store = tx.objectStore('chats');
                         for (const item of batch) {
                             const request = store.get(item.key);
@@ -2443,10 +2753,12 @@
                                 const old = request.result;
                                 const tagged = item.sceneId && item.sceneId !== untimed ? item.sceneId : sceneFor(item.room, item.time);
                                 const sceneId = old?.sceneId && old.sceneId !== untimed ? old.sceneId : tagged;
-                                store.put({ ...old, ...item, sceneId, time: old?.time || item.time });
+                                const row = { ...old, ...item, sceneId, time: old?.time || item.time };
+                                store.put(row);
+                                LocalSyncModule.enqueue(tx, "chats", row);
                             };
                         }
-                        tx.oncomplete = resolve;
+                        tx.oncomplete = () => { LocalSyncModule.success(); resolve(); };
                         tx.onabort = () => reject(tx.error);
                     });
                     chatError = '';
@@ -3927,7 +4239,7 @@
                     medalLevel: badge.medalLevel,
                     medalGuard: badge.medalGuard,
                     text, quantity,
-                    coinType, price, bagValued: isBagValued
+                    coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true
                 };
             }
 
@@ -4001,7 +4313,7 @@
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
                 text, quantity,
-                coinType, price, bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text))
+                coinType, price, bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId
             };
         }
 
@@ -4011,10 +4323,11 @@
                 const tagged = records.map(record => ({ ...record, sceneId: LiveArchive.sceneFor(room, record.time) }));
                 const db = await openDatabase();
                 await new Promise((resolve, reject) => {
-                    const tx = db.transaction('records', 'readwrite');
-                    tx.oncomplete = resolve;
+                    const tx = db.transaction(['records', LocalSyncModule.outbox], 'readwrite');
+                    tx.oncomplete = () => { LocalSyncModule.success(); resolve(); };
                     tx.onabort = () => reject(tx.error);
                     const store = tx.objectStore('records');
+                    function commit(row) { store.put(row); LocalSyncModule.enqueue(tx, 'records', row); }
                     for (const item of tagged) {
                         const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
                         const record = identity?.uidInferred ? { ...item, ...identity } : item;
@@ -4025,13 +4338,13 @@
                                 if (existing?.sceneId && existing.sceneId !== LiveArchive.untimed) record.sceneId = existing.sceneId;
                                 // 已有实付价（USER_TOAST_MSG/V2）时，不被 GUARD_BUY 原价覆盖
                                 if (existing?.priceExact && !record.priceExact) {
-                                    store.put({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });
+                                    commit({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });
                                 } else {
-                                    store.put(record);
+                                    commit(record);
                                 }
                             };
                         } else {
-                            store.put(record);
+                            commit(record);
                         }
                     }
                 });
@@ -4858,6 +5171,12 @@
     // 8. 统一 B站粉蓝毛玻璃 Shadow DOM 控制面板（v1.2.0 视觉重塑版）
     // =========================================================================
     const PANEL_CSS = `
+.desktop-sync { padding: 7px 12px; font-size: 12px; border-bottom: 1px solid var(--border); background: var(--input-bg); }
+.desktop-sync summary { font-weight: 700; cursor: pointer; }
+.desktop-sync .card-sub { margin-top: 4px; }
+.desktop-sync-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.desktop-sync progress { width: 100%; }
+
 :host {
     all: initial;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -9069,6 +9388,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             ),
             el('div', { className: 'header-actions' }, resetSizeBtn, themeBtn, closeBtn)
         );
+        const localSyncCard = LocalSyncModule.card();
         const panel = el('section', {
             id: 'panel',
             hidden: true,
@@ -11331,6 +11651,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             else if (activeTab === 'emote') renderEmotePane();
         }
 
+        panel.insertBefore(localSyncCard, panel.children[2] || null);
+
         function mountHost() {
             const target = document.fullscreenElement || document.documentElement;
             if (target && host.parentElement !== target) target.appendChild(host);
@@ -11414,6 +11736,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
     }
 
     function bootDomFeatures() {
+        if (IS_TOP_WINDOW || isLiveRoomHostFrame()) LocalSyncModule.attach();
         if (IS_LIVE_HOST) {
             const tryStartLive = () => {
                 if (!isLiveRoomHostFrame()) {

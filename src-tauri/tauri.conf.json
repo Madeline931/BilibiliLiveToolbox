@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Bilibili Live Toolbox",
+  "version": "1.6.0",
+  "identifier": "local.bilibili.live-toolbox",
+  "build": { "frontendDist": "../web" },
+  "app": { "windows": [], "security": { "capabilities": [] } },
+  "bundle": {
+    "active": true, "targets": ["nsis"],
+    "externalBin": ["binaries/toolbox-server"],
+    "icon": ["icons/toolbox.ico"],
+    "windows": { "nsis": { "languages": ["SimpChinese"], "installMode": "currentUser" } }
+  }
+}
