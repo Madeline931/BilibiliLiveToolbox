@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.6.3
+// @version      1.6.4
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -2047,6 +2047,85 @@
     // =========================================================================
     // 5. 模块三：直播弹幕统计（30万条滑动窗口、自定义词库、表情排行与 CSV 导出）
     // =========================================================================
+    const GuardMerge = (() => {
+// Shared with the userscript's presentation reconciler. A command may represent
+// a purchase only once, unless a platform order ID explicitly identifies it.
+const GUARD_COMMANDS = ['GUARD_BUY','USER_TOAST_MSG','USER_TOAST_MSG_V2','DOM'];
+const GUARD_WINDOW = 15000;
+const guardUid = row => String(row.uid || '').trim().replace(/^0$/, '');
+const guardName = row => {
+    const name = String(row.user || '').normalize('NFKC').trim().toLowerCase();
+    return name && name !== '未知用户' && !/[*＊]/.test(name) && !/^在主播|的直播间$/.test(name) ? name : '';
+};
+function guardOrder(row) {
+    const id=String(row.orderId || '').trim();
+    if(id && id!=='0')return id;
+    return String(row.key||'').match(/^\d+\|guard\|order\|(.+)$/)?.[1] || '';
+}
+function guardCommands(row) {
+    const known = new Set(Array.isArray(row.guardCommands) ? row.guardCommands : []);
+    known.add(row.guardCommand);
+    if (String(row.source).toLowerCase()==='dom' || String(row.key).includes('|guard|dom|')) known.add('DOM');
+    // Older merged payloads sometimes retained the original protocol in key only.
+    try {
+        const suffix=String(row.key||'').split('|guard|')[1];
+        const parsed=JSON.parse(suffix);
+        if(Array.isArray(parsed))known.add(parsed.at(-1));
+    } catch {}
+    return GUARD_COMMANDS.filter(cmd => known.has(cmd));
+}
+function guardIdentity(a,b) {
+    const ua=guardUid(a),ub=guardUid(b);
+    if(ua&&ub)return ua===ub?2:0;
+    const na=guardName(a),nb=guardName(b);
+    return na&&na===nb?1:0;
+}
+function guardCompatible(a,b) {
+    const ao=guardOrder(a),bo=guardOrder(b);
+    if(String(a.room)!==String(b.room)||!Number(a.guardLevel)||Number(a.guardLevel)!==Number(b.guardLevel)
+      ||Number(a.quantity||1)!==Number(b.quantity||1)||Math.abs(Number(a.time)-Number(b.time))>GUARD_WINDOW
+      ||!guardIdentity(a,b)||(ao&&bo&&ao!==bo))return false;
+    if(ao&&ao===bo)return true;
+    const ac=guardCommands(a),bc=guardCommands(b);
+    if(ac.some(cmd=>bc.includes(cmd)))return false;
+    if(a.priceExact&&b.priceExact&&a.price!=null&&b.price!=null&&Number(a.price)!==Number(b.price))return false;
+    // Legacy rows without a recoverable command are paired only on complementary
+    // estimated/actual prices (the v1.6.2 compatibility path).
+    return ac.length&&bc.length ? true : Boolean(a.priceExact)!==Boolean(b.priceExact);
+}
+function guardCandidate(row, candidates) {
+    const matches=candidates.filter(other=>guardCompatible(row,other));
+    const order=guardOrder(row);
+    const ordered=order?matches.filter(other=>guardOrder(other)===order):[];
+    if(ordered.length===1)return ordered[0];
+    const uidMatches=matches.filter(other=>guardIdentity(row,other)===2);
+    const best=uidMatches.length?uidMatches:matches;
+    // A close pair of distinct purchases is ambiguous without an order ID.
+    return best.length===1?best[0]:null;
+}
+function mergeGuard(a,b) {
+    const old=a||{}, row=b||{}, order=guardOrder(row)||guardOrder(old);
+    const commands=GUARD_COMMANDS.filter(cmd=>guardCommands(old).includes(cmd)||guardCommands(row).includes(cmd));
+    const result={...old,...row,orderId:order,guardCommands:commands};
+    result.uid=guardUid(row)||guardUid(old);
+    result.user=guardName(row)?row.user:guardName(old)?old.user:row.user||old.user;
+    if(old.sceneId&&old.sceneId!=='unassigned')result.sceneId=old.sceneId;
+    result.time=old.time||row.time;
+    // Prefer protocol timestamps over locally observed DOM timestamps.
+    if(guardCommands(old).every(cmd=>cmd==='DOM')&&guardCommands(row).some(cmd=>cmd!=='DOM'))result.time=row.time||old.time;
+    const priced=old.priceExact&&old.price!=null&&(!row.priceExact||row.price==null)?old:row.price!=null?row:old;
+    result.price=priced.price??null;result.priceExact=Boolean(priced.priceExact&&priced.price!=null);
+    if(priced.unit)result.unit=priced.unit;
+    result.guardCommand=priced.guardCommand||row.guardCommand||old.guardCommand||commands[0];
+    if(commands.some(cmd=>cmd!=='DOM')&&result.source==='dom')delete result.source;
+    for(const k of ['medalName','medalLevel','medalGuard','wealthLevel','guardLevel','stamp'])if(!row[k]&&old[k])result[k]=old[k];
+    result.key=order?String(result.room)+'|guard|order|'+order:(old.key||row.key);
+    return result;
+}
+return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guardCandidate,mergeGuard};
+
+    })();
+
     const LocalSyncModule = (() => {
         const pairingKey = 'toolbox.desktopPairing';
         const outbox = 'desktopOutbox';
@@ -4384,6 +4463,7 @@
                     priceExact,
                     orderId: orderId === '0' ? '' : orderId,
                     guardCommand: cmd,
+                    guardCommands: [cmd],
                     coinType: 'gold'
                 };
             }
@@ -4548,9 +4628,9 @@
                                 if (existing?.sceneId && existing.sceneId !== LiveArchive.untimed) record.sceneId = existing.sceneId;
                                 // 已有实付价（USER_TOAST_MSG/V2）时，不被 GUARD_BUY 原价覆盖
                                 if (existing?.priceExact && !record.priceExact) {
-                                    commit({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });
+                                    commit({...GuardMerge.mergeGuard(existing,record),key:record.key});
                                 } else {
-                                    commit(record);
+                                    commit({...GuardMerge.mergeGuard(existing,record),key:record.key});
                                 }
                             };
                         } else {
@@ -4807,7 +4887,7 @@
                     key: `${room}|guard|dom|${uid || user}|${guardLevel}|${quantity}|${bucket}`,
                     room, kind: 'guard', time, uid, user,
                     text: roleName, guardLevel, quantity, unit: '月',
-                    price: null, priceExact: false, coinType: 'gold', source: 'dom'
+                    price: null, priceExact: false, coinType: 'gold', source: 'dom', guardCommands:['DOM']
                 };
             }
 
@@ -5070,77 +5150,35 @@
         }
 
         function reconcileRoomRecords(rawList) {
-            const records = rawList.filter(item => item && !(item.kind === 'guard' && item.source === 'dom'
-                && !item.price && /^在主播|的直播间$/.test(String(item.user || ''))));
-            const wsGuards = records.filter(r => r.kind === 'guard' && r.source !== 'dom');
-            const groups = new Map();
-            const dropped = new Set();
-            const suspected = new Set();
-            const pairedIdentities = new Map();
-            const matchedWs = new Set();
-            const matchedDom = new Set();
-            const guardWindow = 15000;
-
-            function nearbyGuards(record) {
-                const bucket = Math.floor(record.time / guardWindow);
-                const level = record.guardLevel || 3;
-                const group = [-1, 0, 1].flatMap(offset => groups.get(`${level}|${bucket + offset}`) || []);
-                return group.filter(other => Math.abs(other.time - record.time) <= guardWindow
-                    && (other.quantity || 1) === (record.quantity || 1)
-                    && !(record.orderId && other.orderId && record.orderId !== other.orderId));
-            }
-
-            function pair(kept, duplicate) {
-                dropped.add(duplicate.key);
-                if ((!kept.uid || kept.uid === '0') && duplicate.uid && duplicate.uid !== '0') {
-                    pairedIdentities.set(kept.key, { uid: duplicate.uid, uidInferred: true });
+            const usable=rawList.filter(r=>r&&!(r.kind==='guard'&&r.source==='dom'&&!r.price&&/^在主播|的直播间$/.test(String(r.user||''))));
+            const output=usable.filter(r=>r.kind!=='guard');
+            const guardRows=[], buckets=new Map(), orders=new Map();
+            const bucketKey=(row,bucket)=>row.room+'|'+row.guardLevel+'|'+bucket;
+            for(const row of usable.filter(r=>r.kind==='guard').sort((a,b)=>a.time-b.time||String(a.key).localeCompare(String(b.key)))){
+                const order=GuardMerge.guardOrder(row), orderKey=order?row.room+'|'+order:'';
+                const bucket=Math.floor(row.time/GuardMerge.GUARD_WINDOW);
+                const nearby=[-1,0,1].flatMap(i=>buckets.get(bucketKey(row,bucket+i))||[]);
+                const chosen=orderKey&&orders.get(orderKey)||GuardMerge.guardCandidate(row,nearby);
+                if(chosen){
+                    const oldBucket=bucketKey(chosen,Math.floor(chosen.time/GuardMerge.GUARD_WINDOW));
+                    Object.assign(chosen,GuardMerge.mergeGuard(chosen,row));
+                    const newBucket=bucketKey(chosen,Math.floor(chosen.time/GuardMerge.GUARD_WINDOW));
+                    if(oldBucket!==newBucket){
+                        buckets.set(oldBucket,(buckets.get(oldBucket)||[]).filter(r=>r!==chosen));
+                        if(!buckets.has(newBucket))buckets.set(newBucket,[]);
+                        buckets.get(newBucket).push(chosen);
+                    }
+                    if(chosen.orderId)orders.set(chosen.room+'|'+chosen.orderId,chosen);
+                }else{
+                    const fresh=GuardMerge.mergeGuard(null,row);
+                    guardRows.push(fresh);
+                    const key=bucketKey(fresh,bucket);
+                    if(!buckets.has(key))buckets.set(key,[]);
+                    buckets.get(key).push(fresh);
+                    if(orderKey)orders.set(orderKey,fresh);
                 }
             }
-
-            // 保留实付记录，并用互补的 WS 消息类型校验去重。
-            wsGuards.sort((a, b) => Number(Boolean(b.priceExact)) - Number(Boolean(a.priceExact)) || b.time - a.time);
-            for (const record of wsGuards) {
-                const candidates = nearbyGuards(record).filter(other => record.guardCommand && other.guardCommand
-                    ? record.guardCommand !== other.guardCommand
-                    : Boolean(record.priceExact) !== Boolean(other.priceExact))
-                    .filter(other => compareGuardIdentity(record, other) >= 0);
-                const exact = candidates.filter(other => compareGuardIdentity(record, other) === 2);
-                const known = exact.length ? exact : candidates.filter(other => compareGuardIdentity(record, other) === 1);
-                if (known.length === 1 && !matchedWs.has(known[0].key)) {
-                    matchedWs.add(known[0].key);
-                    pair(known[0], record);
-                    continue;
-                }
-                if (candidates.length) {
-                    suspected.add(record.key);
-                    for (const other of candidates) suspected.add(other.key);
-                }
-                const key = `${record.guardLevel || 3}|${Math.floor(record.time / guardWindow)}`;
-                if (!groups.has(key)) groups.set(key, []);
-                groups.get(key).push(record);
-            }
-
-            for (const record of records) {
-                if (record.kind !== 'guard' || record.source !== 'dom') continue;
-                const candidates = nearbyGuards(record)
-                    .map(other => pairedIdentities.has(other.key) ? { ...other, ...pairedIdentities.get(other.key) } : other)
-                    .filter(other => compareGuardIdentity(record, other) >= 0);
-                const withUid = candidates.filter(other => compareGuardIdentity(record, other) === 2);
-                const known = withUid.length ? withUid : candidates.filter(other => compareGuardIdentity(record, other) === 1);
-                if (known.length === 1 && !matchedDom.has(known[0].key)) {
-                    matchedDom.add(known[0].key);
-                    pair(known[0], record);
-                } else if (candidates.length) {
-                    suspected.add(record.key);
-                    for (const other of candidates) suspected.add(other.key);
-                }
-            }
-
-            return records.filter(record => !dropped.has(record.key)).map(record => {
-                const identity = pairedIdentities.get(record.key);
-                const possibleDuplicate = suspected.has(record.key);
-                return identity || possibleDuplicate ? { ...record, ...identity, possibleDuplicate } : record;
-            });
+            return output.concat(guardRows);
         }
 
         function cleanAndDedupeRoomRecords(rawList) {

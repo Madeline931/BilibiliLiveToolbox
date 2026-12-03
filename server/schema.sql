@@ -65,3 +65,7 @@ CREATE INDEX IF NOT EXISTS deletions_target ON deletions(scope,targetKey);
 CREATE INDEX IF NOT EXISTS deletions_fingerprint ON deletions(room,scope,cutoffTime);
 CREATE TABLE IF NOT EXISTS deletion_keys (scope TEXT NOT NULL,targetKey TEXT NOT NULL,deletionId TEXT NOT NULL,PRIMARY KEY(scope,targetKey));
 CREATE INDEX IF NOT EXISTS deletion_keys_id ON deletion_keys(deletionId);
+
+-- Persistent key aliases for merged guard purchase packets (not user deletions).
+CREATE TABLE IF NOT EXISTS guard_aliases (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS guard_aliases_target ON guard_aliases(canonical);

@@ -83,6 +83,7 @@ function plan(a,spec,{remote=false,allowActive=false}={}) {
         if(!given||given.length>2048||!validId(keyRoom(given))||a.canonical(keyRoom(given))!==room)throw fail('无效记录标识');
         targetKey=normalizedKey(a,given);
         if(scope==='chat')targetKey=a.one('SELECT canonical FROM chat_aliases WHERE alias=?',targetKey)?.canonical||targetKey;
+        else targetKey=a.one('SELECT canonical FROM guard_aliases WHERE alias=?',targetKey)?.canonical||targetKey;
         row=payload(a.one('SELECT payload FROM '+table+' WHERE room=? AND key=?',room,targetKey));
         if(!row)throw fail('该记录已不存在，请刷新',409);
         sceneId=row.sceneId||'unassigned';cutoffTime=row.time;
@@ -134,7 +135,11 @@ function apply(a,p,id,author) {
         a.run("INSERT OR IGNORE INTO deletion_keys SELECT 'chat',alias,? FROM chat_aliases WHERE canonical IN (SELECT key FROM chats WHERE "+where+')',id,...args);
         a.run('DELETE FROM chat_aliases WHERE canonical IN (SELECT key FROM chats WHERE '+where+') OR alias IN (SELECT key FROM chats WHERE '+where+')',...args,...args);
     }
-    if(p.selected.records){const {where,args}=p.selected.records;a.run("INSERT OR IGNORE INTO deletion_keys SELECT 'record',key,? FROM records WHERE "+where,id,...args);}
+    if(p.selected.records){
+        const {where,args}=p.selected.records;
+        a.run("INSERT OR IGNORE INTO deletion_keys SELECT 'record',key,? FROM records WHERE "+where,id,...args);
+        a.run("INSERT OR IGNORE INTO deletion_keys SELECT 'record',alias,? FROM guard_aliases WHERE canonical IN (SELECT key FROM records WHERE "+where+')',id,...args);
+    }
     // Send bounded exact-key pages as well as the scope marker: a browser copy
     // can have a different scene assignment or timestamp, especially for DOM aliases.
     if(p.scope==='scene'){

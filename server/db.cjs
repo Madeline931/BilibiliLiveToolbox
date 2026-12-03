@@ -8,6 +8,7 @@ const { CONFIG_SCHEMA } = require('./original-config.cjs');
 
 const {mergeEmojis} = require('./emojis.cjs');
 const D = require('./deletions.cjs');
+const G = require('./guards.cjs');
 const {randomUUID}=require('node:crypto');
 const {parseCustomList, sortWordsAlphaPinyin} = require('./words.cjs');
 const normalizedName = s => String(s||'').normalize('NFKC').trim().toLowerCase();
@@ -104,6 +105,22 @@ class Archive {
             }
             this.run("INSERT INTO metadata VALUES ('chat-dedup-161','1')");
         });
+        if (!this.one("SELECT value FROM metadata WHERE key='guard-dedup-164'")) this.atomic(() => {
+            // Replay only guard rows from a private SQLite snapshot. No data is
+            // deleted outside this transaction, and no user tombstones are made.
+            this.db.exec("CREATE TEMP TABLE guard_migration AS SELECT key,time,payload FROM records WHERE kind='guard'; CREATE INDEX guard_migration_order ON guard_migration(time,key)");
+            this.run("DELETE FROM records WHERE kind='guard'");
+            let afterTime=0,afterKey='';
+            for (;;) {
+                const rows=this.rows("SELECT key,time,payload FROM guard_migration WHERE (time,key)>(?,?) ORDER BY time,key LIMIT 400",afterTime,afterKey);
+                if(!rows.length)break;
+                for(const r of rows)if(!this.upsert('records',dataOf(r)))throw Error('Invalid guard migration row: '+r.key);
+                afterTime=rows.at(-1).time;afterKey=rows.at(-1).key;
+            }
+            this.db.exec('DROP TABLE guard_migration');
+            this.run("INSERT INTO metadata VALUES ('guard-dedup-164','1')");
+            this.dataVersion++;
+        });
     }
     sql(query) {
         if (!this.statements.has(query)) this.statements.set(query, this.db.prepare(query));
@@ -148,6 +165,20 @@ class Archive {
     history() {
         return this.rows("SELECT room,uid,anchorName,lastUsedAt FROM anchor_history UNION ALL SELECT '',uid,anchorName,lastUsedAt FROM anchor_uid_history AS u WHERE NOT EXISTS (SELECT 1 FROM anchor_history AS r WHERE r.uid=u.uid) ORDER BY lastUsedAt DESC LIMIT 200");
     }
+    forgetHistory(mode,value) {
+        if(!['room','uid','all'].includes(mode)||(mode!=='all'&&!roomId(value)))throw D.fail('无效输入历史删除参数');
+        return this.atomic(()=>{
+            if(mode==='all'){
+                this.run('DELETE FROM anchor_history');this.run('DELETE FROM anchor_uid_history');
+            }else if(mode==='room'){
+                this.run('DELETE FROM anchor_history WHERE room=?',this.canonical(String(value)));
+            }else{
+                this.run('DELETE FROM anchor_uid_history WHERE uid=?',String(value));
+                this.run("UPDATE anchor_history SET uid='' WHERE uid=?",String(value));
+            }
+            return this.history();
+        });
+    }
     active(scene, now=Date.now()) { return !!scene && !scene.endedAt && now-(scene.coverage?.at(-1)?.[1]||0)<=60000; }
     watched() { return this.rows('SELECT * FROM monitored_rooms ORDER BY addedAt, room'); }
     watch(meta, enabled = true) {
@@ -174,6 +205,12 @@ class Archive {
                 }
                 after = rows.at(-1).id;
             }
+        }
+        for(const mapping of this.rows("SELECT alias,canonical FROM guard_aliases WHERE alias LIKE ? OR canonical LIKE ?",alias+'|%',alias+'|%')){
+            const normalize=k=>k.startsWith(alias+'|')?room+k.slice(alias.length):k;
+            const from=normalize(mapping.alias),to=normalize(mapping.canonical);
+            const target=this.one('SELECT canonical FROM guard_aliases WHERE alias=?',to)?.canonical||to;
+            if(from!==target)this.run('INSERT INTO guard_aliases VALUES (?,?) ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical',from,target);
         }
         this.dataVersion++;
     }
@@ -287,20 +324,8 @@ class Archive {
             }
         }
 
-        let old = this.one('SELECT payload FROM ' + table + ' WHERE key=?', key);
-        if (table === 'records' && row.kind === 'guard' && row.uid && row.guardLevel && !old) {
-            const matches = this.rows("SELECT key,payload FROM records WHERE room=? AND uid=? AND kind='guard' AND guardLevel=? AND time BETWEEN ? AND ? LIMIT 20",
-                room, row.uid, row.guardLevel, row.time - 3000, row.time + 3000).filter(item => {
-                const candidate = dataOf(item);
-                return Boolean(row.priceExact) !== Boolean(candidate.priceExact) && (!row.orderId || !candidate.orderId)
-                    && (row.quantity || 1) === (candidate.quantity || 1);
-            });
-            if (matches.length === 1) {
-                old = matches[0];
-                if (row.orderId && old.key !== key) this.run('DELETE FROM records WHERE key=?', old.key);
-                else row.key = key = old.key;
-            }
-        }
+        if(table==='records'&&row.kind==='guard')return this.upsertGuard(row);
+        const old = this.one('SELECT payload FROM ' + table + ' WHERE key=?', key);
         const built = table === 'chats' ? row : mergeEvent(dataOf(old), row);
         const payload = JSON.stringify(built);
         if (old?.payload === payload) return true;
@@ -310,6 +335,43 @@ class Archive {
         } else {
             this.run('INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET sceneId=excluded.sceneId,time=excluded.time,uid=excluded.uid,user=excluded.user,text=excluded.text,price=excluded.price,guardLevel=excluded.guardLevel,payload=excluded.payload', ...columns, built.kind, built.price, built.guardLevel, payload);
         }
+        return true;
+    }
+    upsertGuard(row) {
+        const original=row.key;
+        row.orderId=G.guardOrder(row);row.guardCommands=G.guardCommands(row);
+        const existingAlias=this.one('SELECT canonical FROM guard_aliases WHERE alias=?',original)?.canonical;
+        const orderKey=row.orderId?row.room+'|guard|order|'+row.orderId:'';
+        // Resolve retries before looking for complementary commands.
+        let key=existingAlias||orderKey||original;
+        if(D.deleted(this,'records',{...row,key},[original,orderKey]))return true;
+        let old=dataOf(this.one('SELECT payload FROM records WHERE key=?',key));
+        if(existingAlias&&!old) {
+            // Map entries survive user deletion; never resurrect an old key.
+            if(D.deleted(this,'records',{...row,key},[original]))return true;
+            // Room rehoming or an interrupted pre-164 build may leave a stale map.
+            key=orderKey||original;
+            old=dataOf(this.one('SELECT payload FROM records WHERE key=?',key));
+        }
+        if(!old&&key!==original)old=dataOf(this.one('SELECT payload FROM records WHERE key=?',original));
+        if(!old&&row.guardLevel){
+            const candidates=this.rows("SELECT payload FROM records WHERE room=? AND kind='guard' AND guardLevel=? AND time BETWEEN ? AND ? ORDER BY time,key",row.room,row.guardLevel,row.time-G.GUARD_WINDOW,row.time+G.GUARD_WINDOW).map(dataOf);
+            old=G.guardCandidate(row,candidates);
+        }
+        // Never allow a stale alias or non-order key to overwrite a different order.
+        if(old&&G.guardOrder(old)&&row.orderId&&G.guardOrder(old)!==row.orderId)old=null;
+        const built=G.mergeGuard(old,row);key=built.key;
+        if(D.deleted(this,'records',built,[original,old?.key,orderKey]))return true;
+        const aliasKeys=new Set([original,old?.key,existingAlias].filter(k=>k&&k!==key));
+        // If a real order ID promotes the key, flatten all prior mappings first.
+        for(const alias of aliasKeys){
+            this.run('UPDATE guard_aliases SET canonical=? WHERE canonical=?',key,alias);
+            this.run('INSERT INTO guard_aliases VALUES (?,?) ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical',alias,key);
+            this.run("DELETE FROM records WHERE key=? AND kind='guard'",alias);
+        }
+        this.run('DELETE FROM guard_aliases WHERE alias=?',key);
+        this.run("INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET sceneId=excluded.sceneId,time=excluded.time,uid=excluded.uid,user=excluded.user,text=excluded.text,price=excluded.price,guardLevel=excluded.guardLevel,payload=excluded.payload",
+            key,built.room,built.sceneId,built.time,built.uid||'',built.user||'未知用户',built.text||'',built.kind,built.price,built.guardLevel,JSON.stringify(built));
         return true;
     }
     push(batch) {

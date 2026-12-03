@@ -372,6 +372,7 @@ function createEventParser(readConfig) {
                 priceExact,
                 orderId: orderId === '0' ? '' : orderId,
                 guardCommand: cmd,
+                guardCommands: [cmd],
                 coinType: 'gold'
             };
         }

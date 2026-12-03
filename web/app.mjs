@@ -829,11 +829,35 @@ function suggestions(form,input,mode){
     const menu=node('div',{class:'history-suggestions',hidden:'hidden'});document.body.append(menu);
     const hide=()=>{menu.hidden=true;};
     const place=()=>positionSuggestions(input,menu);
+    let deleting=false;
+    async function removeHistory(event,key,value){
+        event.stopPropagation();event.preventDefault();
+        if(!state.local||deleting)return;
+        if(key==='all'&&!confirm('清空全部房间号和主播 UID 输入历史？监测房间及直播归档不受影响。'))return;
+        deleting=true;
+        const controls=menu.querySelectorAll('.history-remove,.history-clear');
+        controls.forEach(button=>button.disabled=true);
+        try{
+            const result=await api('/api/anchor-history',{method:'DELETE',body:{mode:key,...(value?{value}: {})}});
+            state.anchorHistory=result.anchorHistory;
+            // Keep the active suggestion menu open for successive removals.
+            if(!menu.hidden||document.activeElement===input)show();
+        }catch(error){fail(error);}
+        finally{deleting=false;controls.forEach(button=>button.disabled=false);}
+    }
+    const keepFocus=button=>{button.addEventListener('pointerdown',event=>{event.stopPropagation();event.preventDefault();});return button;};
     const show=()=>{
-        const key=mode(),v=input.value.trim();
-        const matches=(state.anchorHistory||[]).filter(r=>r[key]&&(!v||String(r[key]).includes(v)||String(r.anchorName).includes(v))).slice(0,30);
-        menu.replaceChildren(...matches.map(r=>node('button',{type:'button',onClick:()=>{input.value=r[key];hide();form.requestSubmit();}},r[key]+'（'+(r.anchorName||'主播名称待确认')+'）')));
-        menu.hidden=!matches.length;place();
+        const key=mode(),v=input.value.trim(),seen=new Set();
+        const matches=(state.anchorHistory||[]).filter(r=>r[key]&&(!v||String(r[key]).includes(v)||String(r.anchorName).includes(v)))
+            .filter(r=>!seen.has(String(r[key]))&&seen.add(String(r[key]))).slice(0,30);
+        const entries=matches.map(r=>{
+            const pick=node('button',{type:'button',class:'history-pick',onClick:()=>{input.value=r[key];hide();form.requestSubmit();}},r[key]+'（'+(r.anchorName||'主播名称待确认')+'）');
+            const remove=state.local===true?keepFocus(node('button',{type:'button',class:'history-remove','aria-label':'删除此条记录',title:'从输入历史中移除',onClick:event=>void removeHistory(event,key,r[key])},'×')):null;
+            return node('div',{class:'history-suggestion-row'},pick,remove);
+        });
+        if(state.local===true&&(state.anchorHistory||[]).length)entries.push(keepFocus(node('button',{type:'button',class:'history-clear',onClick:event=>void removeHistory(event,'all')},'清空全部输入历史')));
+        menu.replaceChildren(...entries);
+        menu.hidden=!entries.length;place();
     };
     input.addEventListener('focus',show);input.addEventListener('input',show);
     input.addEventListener('keydown',event=>{if(event.key==='Escape')hide();});

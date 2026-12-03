@@ -204,7 +204,7 @@ function createApp(options = {}) {
             res.end(contents);
             return;
         }
-        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup'))) throw errorOf('删除与备份仅限本机',403);
+        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('删除与备份仅限本机',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
@@ -279,6 +279,12 @@ function createApp(options = {}) {
             const item = await body(req);
             if (typeof item.enabled !== 'boolean') throw errorOf('无效的网络开关');
             return reply(res, await setLan(item.enabled));
+        }
+        if (method === 'DELETE' && path === '/api/anchor-history') {
+            const input=await body(req);
+            const anchorHistory=archive.forgetHistory(input?.mode,input?.value);
+            change('rooms');
+            return reply(res,{anchorHistory});
         }
         if (method === 'GET' && path === '/api/rooms') return reply(res, { rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history() });
         if (method === 'POST' && path === '/api/rooms') {

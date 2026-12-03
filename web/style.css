@@ -116,6 +116,12 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
 .history-input input{width:100%}
 .history-suggestions{position:fixed;z-index:200;max-height:280px;overflow:auto;box-sizing:border-box;display:grid;gap:3px;padding:5px;background:var(--glass);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);backdrop-filter:blur(24px)}
 .history-suggestions button{text-align:left;white-space:normal;border:0;background:transparent;font-size:12px}
+.history-suggestion-row{display:flex;align-items:center;gap:3px;min-width:0}
+.history-suggestion-row .history-pick{flex:1;min-width:0;overflow-wrap:anywhere;text-align:left}
+.history-suggestions .history-remove{flex:none;width:29px;min-width:29px;height:29px;min-height:29px;padding:0;text-align:center;font-size:19px;line-height:1;color:var(--muted);border-radius:7px}
+.history-suggestions .history-remove:hover,.history-suggestions .history-remove:focus-visible{color:#dc5266;background:rgba(220,82,102,.12)}
+.history-suggestions .history-clear{margin-top:3px;padding:7px 9px;border-top:1px solid var(--line);color:var(--muted);border-radius:0;text-align:center}
+.history-suggestions .history-clear:hover{color:#dc5266}
 .amount-custom{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:12px}
 .amount-custom input{width:85px;min-height:30px;padding:4px 6px}
 .section-head:has(.amount-custom){flex-wrap:wrap}

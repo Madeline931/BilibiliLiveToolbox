@@ -6,6 +6,8 @@ const source = process.argv[2];
 if (!source) throw Error('Pass the v1.5.3 userscript path');
 let js = readFileSync(source, 'utf8').replace(/\r\n/g, '\n');
 const bridge = readFileSync(join(__dirname, 'local-sync-userscript.js'), 'utf8').trimEnd();
+const guardSource=readFileSync(join(__dirname,'../server/guards.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports=', 'return ');
+const guardBridge='    const GuardMerge = (() => {\n'+guardSource+'\n    })();';
 function replace(before, after) {
     const index = js.indexOf(before);
     if (index === -1 || js.indexOf(before, index + 1) !== -1) throw Error('Userscript anchor not unique: ' + before.slice(0, 100));
@@ -14,7 +16,7 @@ function replace(before, after) {
 replace('// @version      1.5.3', '// @version      ' + require('../package.json').version);
 replace('// @grant        GM_addStyle', '// @grant        GM_addStyle\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// @connect      localhost');
 
-replace('    const LiveArchive = (() => {', bridge + '\n\n    const LiveArchive = (() => {');
+replace('    const LiveArchive = (() => {', guardBridge + '\n\n' + bridge + '\n\n    const LiveArchive = (() => {');
 replace("indexedDB.open('bili-toolbox-live-records', 2)", "indexedDB.open('bili-toolbox-live-records', 3)");
 replace("                    records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);\n                    const chats = db.createObjectStore('chats', { keyPath: 'key' });\n                    chats.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);",
 "                    if (!records.indexNames.contains('sceneTime')) records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    if (!records.indexNames.contains('sceneKindTime')) records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);\n                    if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'key' }).createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    if (!db.objectStoreNames.contains('scenes')) db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);\n                    db.createObjectStore(LocalSyncModule.outbox, { keyPath: ['table', 'key'] }).createIndex('stamp', 'stamp');");
@@ -34,7 +36,7 @@ replace("                        tx.oncomplete = resolve;\n                     
 replace("const tx = db.transaction('records', 'readwrite');\n                    tx.oncomplete = resolve;\n                    tx.onabort = () => reject(tx.error);\n                    const store = tx.objectStore('records');\n                    for (const item of tagged)",
 "const tx = db.transaction(['records', LocalSyncModule.outbox], 'readwrite');\n                    tx.oncomplete = () => { LocalSyncModule.success(); resolve(); };\n                    tx.onabort = () => reject(tx.error);\n                    const store = tx.objectStore('records');\n                    function commit(row) { store.put(row); LocalSyncModule.enqueue(tx, 'records', row); }\n                    for (const item of tagged)");
 replace('                                    store.put({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });\n                                } else {\n                                    store.put(record);\n                                }\n                            };\n                        } else {\n                            store.put(record);',
-'                                    commit({ ...record, price: existing.price, priceExact: true, unit: existing.unit || record.unit });\n                                } else {\n                                    commit(record);\n                                }\n                            };\n                        } else {\n                            commit(record);');
+'                                    commit({...GuardMerge.mergeGuard(existing,record),key:record.key});\n                                } else {\n                                    commit({...GuardMerge.mergeGuard(existing,record),key:record.key});\n                                }\n                            };\n                        } else {\n                            commit(record);');
 replace('coinType, price, bagValued: isBagValued\n', 'coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true\n');
 replace('bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text))', 'bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId');
 replace('                AutoLikeModule.start();','                LocalSyncModule.attach();\n                AutoLikeModule.start();');
@@ -115,4 +117,44 @@ const style = [
     '.desktop-sync progress::-webkit-progress-value { background:linear-gradient(90deg,var(--pink),var(--blue)); }'
 ].join('\n');
 replace('    const PANEL_CSS = ' + quote, '    const PANEL_CSS = ' + quote + '\n' + style + '\n');
+// v1.6.4 cross-command guard deduplication. Browser raw keys remain
+// in IndexedDB/outbox for safe server aliasing and synchronized deletion.
+replace('guardCommand: cmd,','guardCommand: cmd,\n                    guardCommands: [cmd],');
+replace("price: null, priceExact: false, coinType: 'gold', source: 'dom'","price: null, priceExact: false, coinType: 'gold', source: 'dom', guardCommands:['DOM']");
+const guardStart=js.indexOf('        function reconcileRoomRecords(rawList) {');
+const guardEnd=js.indexOf('        function cleanAndDedupeRoomRecords(rawList)',guardStart);
+if(guardStart<0||guardEnd<0)throw Error('Guard presentation anchors missing');
+js=js.slice(0,guardStart)+`        function reconcileRoomRecords(rawList) {
+            const usable=rawList.filter(r=>r&&!(r.kind==='guard'&&r.source==='dom'&&!r.price&&/^在主播|的直播间$/.test(String(r.user||''))));
+            const output=usable.filter(r=>r.kind!=='guard');
+            const guardRows=[], buckets=new Map(), orders=new Map();
+            const bucketKey=(row,bucket)=>row.room+'|'+row.guardLevel+'|'+bucket;
+            for(const row of usable.filter(r=>r.kind==='guard').sort((a,b)=>a.time-b.time||String(a.key).localeCompare(String(b.key)))){
+                const order=GuardMerge.guardOrder(row), orderKey=order?row.room+'|'+order:'';
+                const bucket=Math.floor(row.time/GuardMerge.GUARD_WINDOW);
+                const nearby=[-1,0,1].flatMap(i=>buckets.get(bucketKey(row,bucket+i))||[]);
+                const chosen=orderKey&&orders.get(orderKey)||GuardMerge.guardCandidate(row,nearby);
+                if(chosen){
+                    const oldBucket=bucketKey(chosen,Math.floor(chosen.time/GuardMerge.GUARD_WINDOW));
+                    Object.assign(chosen,GuardMerge.mergeGuard(chosen,row));
+                    const newBucket=bucketKey(chosen,Math.floor(chosen.time/GuardMerge.GUARD_WINDOW));
+                    if(oldBucket!==newBucket){
+                        buckets.set(oldBucket,(buckets.get(oldBucket)||[]).filter(r=>r!==chosen));
+                        if(!buckets.has(newBucket))buckets.set(newBucket,[]);
+                        buckets.get(newBucket).push(chosen);
+                    }
+                    if(chosen.orderId)orders.set(chosen.room+'|'+chosen.orderId,chosen);
+                }else{
+                    const fresh=GuardMerge.mergeGuard(null,row);
+                    guardRows.push(fresh);
+                    const key=bucketKey(fresh,bucket);
+                    if(!buckets.has(key))buckets.set(key,[]);
+                    buckets.get(key).push(fresh);
+                    if(orderKey)orders.set(orderKey,fresh);
+                }
+            }
+            return output.concat(guardRows);
+        }
+
+`+js.slice(guardEnd);
 writeFileSync(process.argv[3] || join(__dirname, '..', 'bilibili-live-toolbox.user.js'), js);
