@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.6.1
-// @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC(SC)本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
+// @version      1.6.2
+// @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
 // @match        https://space.bilibili.com/*
@@ -819,8 +819,8 @@
 
         async function queryGuardInfo(mid) {
             try {
-                const roomData = await requestJson(`https://api.live.bilibili.com/room/v1/Room/get_room_info_old?mid=${mid}`);
-                const roomId = roomData?.roomid || roomData?.room_id;
+                const roomData = await requestJson(`https://api.live.bilibili.com/room/v2/Room/room_id_by_uid?uid=${mid}`);
+                const roomId = roomData?.room_id;
                 if (roomId) {
                     const info = await requestJson(`https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser?room_id=${roomId}`);
                     if (info) {
@@ -3044,7 +3044,7 @@
 
         function parseCustomList(raw) {
             const seen = new Map();
-            for (const part of String(raw || '').split(/[\r\n,，;；]+/)) {
+            for (const part of String(raw || '').split(/[\r\n,，、;；]+/)) {
                 const w = normalize(part);
                 if (!w || w.length > 24) continue;
                 const key = w.toLowerCase();
@@ -3975,7 +3975,7 @@
             try { return decoder.decode(arr[0].value); } catch { return ''; }
         }
 
-        function extractPbSender(fields) {
+        function extractPbSender(fields, room) {
             const subArr = fields.get(2);
             if (subArr?.length && subArr[0].wire === 2) {
                 const sub = decodeProtobufFields(subArr[0].value);
@@ -4020,7 +4020,7 @@
                 if (uid || name) {
                     const uidStr = uid ? String(uid) : '';
                     const userStr = name || '未知用户';
-                    const badge = UserBadgeCache.resolve(uidStr, userStr, { wealthLevel, medalName, medalLevel, medalGuard });
+                    const badge = UserBadgeCache.resolve(uidStr, userStr, { wealthLevel, medalName, medalLevel, medalGuard }, room);
                     return { uid: uidStr, user: userStr, ...badge };
                 }
             }
@@ -4028,7 +4028,7 @@
             const flatName = pbStr(fields, 2) || pbStr(fields, 4);
             const uidStr = flatUid ? String(flatUid) : '';
             const userStr = (flatName && !/[\x00-\x1f]/.test(flatName)) ? flatName : '未知用户';
-            const badge = UserBadgeCache.resolve(uidStr, userStr, null);
+            const badge = UserBadgeCache.resolve(uidStr, userStr, null, room);
             return { uid: uidStr, user: userStr, ...badge };
         }
 
@@ -4049,7 +4049,7 @@
             if (typeof data.pb !== 'string' || !data.pb) return [];
             try {
                 const root = decodeProtobufFields(base64ToBytes(data.pb));
-                const sender = extractPbSender(root);
+                const sender = extractPbSender(root, room);
                 // B站 SEND_GIFT_V2 礼物项列表通常位于 field 10 (repeated EventGiftItem) 或 field 11/12
                 const itemEntries = root.get(10) || root.get(11) || root.get(12) || [];
                 const giftSubMsgs = itemEntries.filter(e => e.wire === 2).map(e => decodeProtobufFields(e.value));
@@ -4091,7 +4091,8 @@
                     const price = !isFree ? Math.round(totalCoin / 10) / 100 : 0;
                     const time = timestamp(tsRaw);
                     const eventId = tid ? `${tid}|${idx}` : JSON.stringify(['v2', time, sender.uid, sender.user, giftId, giftName, num, idx]);
-                    const resolvedBadge = UserBadgeCache.resolve(sender.uid, sender.user, sender, room);
+                    const wsBadge = extractWsBadges(data);
+                    const resolvedBadge = UserBadgeCache.resolve(sender.uid, sender.user, { ...sender, guardLevel: wsBadge.guardLevel || sender.guardLevel || 0 }, room);
                     results.push({
                         key: roomKey + 'gift|' + eventId,
                         room, kind: 'gift', time,
@@ -4101,6 +4102,7 @@
                         medalName: resolvedBadge.medalName || '',
                         medalLevel: resolvedBadge.medalLevel || 0,
                         medalGuard: resolvedBadge.medalGuard || 0,
+                        guardLevel: resolvedBadge.guardLevel || 0,
                         text: giftName,
                         quantity: num,
                         coinType,
@@ -4226,6 +4228,7 @@
                     medalName: badge.medalName,
                     medalLevel: badge.medalLevel,
                     medalGuard: badge.medalGuard,
+                    guardLevel: badge.guardLevel,
                     text, price, coinType: 'gold'
                 };
             }
@@ -4263,6 +4266,7 @@
                     medalName: badge.medalName,
                     medalLevel: badge.medalLevel,
                     medalGuard: badge.medalGuard,
+                    guardLevel: badge.guardLevel,
                     text, quantity,
                     coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true
                 };
@@ -4337,6 +4341,7 @@
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
+                guardLevel: badge.guardLevel,
                 text, quantity,
                 coinType, price, bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId
             };
@@ -4678,6 +4683,7 @@
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
+                guardLevel: badge.guardLevel,
                 text: giftName, quantity,
                 coinType, price, source: 'dom'
             };
@@ -4706,6 +4712,7 @@
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
+                guardLevel: badge.guardLevel,
                 text: giftName, quantity, coinType, price
             };
         }
@@ -4849,7 +4856,8 @@
                 wealthLevel: badge.wealthLevel,
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
-                medalGuard: badge.medalGuard
+                medalGuard: badge.medalGuard,
+                guardLevel: badge.guardLevel || item.guardLevel || 0
             };
             if (next.kind !== 'gift') return next;
             const currentPrice = Number(next.price);
@@ -8447,7 +8455,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         }
 
         // =====================================================================
-        // Tab 3 & Tab 4: 独立「礼物/大航海」与「SC SC」概览页 + 可停靠/独立实时流窗口
+        // Tab 3 & Tab 4: 独立「礼物/大航海」与「SC」概览页 + 可停靠/独立实时流窗口
         // =====================================================================
         const REC_STREAM_LIMIT = 200;
         let recordsRoom = '';
@@ -9305,7 +9313,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
             tabId: 'sc',
             winId: 'sc-win',
             winTitle: '实时SC窗口',
-            cardTitle: 'SC(SC)记录',
+            cardTitle: 'SC记录',
             allowedKinds: ['sc'],
             subTabs: null,
             amountPresets: [[0, '全部金额'], [30, '≥¥30'], [50, '≥¥50'], [100, '≥¥100'], [500, '≥¥500']],
@@ -9318,9 +9326,9 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 ['#AB1A32', '¥2000+']
             ],
             searchPlaceholder: '搜索SC内容关键词、用户名或UID…',
-            exportPrefix: 'B站SCSC',
+            exportPrefix: 'B站SC',
             clearLabel: '清空SC',
-            emptyAllText: '本场直播暂无SC(SC)记录。',
+            emptyAllText: '本场直播暂无SC记录。',
             footerNote: '支持按留言正文关键词、用户昵称或UID在本场搜索；清空SC不影响礼物。',
             extraSettingsCard: null
         });

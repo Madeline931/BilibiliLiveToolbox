@@ -1,4 +1,4 @@
-import { getWordInitialLetter, sortWordsAlphaPinyin } from './words.mjs';
+import { getWordInitialLetter, normalizeDict, parseCustomList } from './words.mjs';
 
 const $ = id => document.getElementById(id);
 const selectAll = selector => Array.from(document.querySelectorAll(selector));
@@ -136,7 +136,7 @@ function rowCard(row) {
         for(const emoji of emojis)for(const key of [emoji.rawName,emoji.id,emoji.name])if(key)map.set(clean(key),emoji);
         let position=0;
         const used=new Set();
-        for(const match of content.matchAll(/\[[^\]\n]+\]/g)){
+        for(const match of content.matchAll(/\[[^\[\]\r\n]{1,150}\]/g)){
             text.append(content.slice(position,match.index));
             const emoji=map.get(clean(match[0]));
             const img=emoji&&image(emoji);
@@ -397,7 +397,7 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
     const scope=JSON.stringify([args,state[prefix+'Order']]);
     feed(target,data.items,message,mode?'merge':'replace',scope);
     if(!mode||earlier){state[prefix+'Earlier']=data.next;$(prefix+'-more').hidden=!data.next;}
-    $(prefix+'-newer').hidden=false;
+    $(prefix+'-newer').hidden=!(data.items.length && (earlier || (later && data.next)));
     state[prefix+'Next']=data.next;
 }
 async function loadArchive(mode='') {
@@ -432,7 +432,7 @@ async function loadTimeline(mode='') {
 
 let bulkDirty = false;
 function dictionaryWords(key) {
-    return sortWordsAlphaPinyin([...new Set(String(state.dictionary[key]||'').split(/[\s,，、;；]+/).map(w=>w.trim()).filter(Boolean))]);
+    return normalizeDict(state.dictionary[key]).split('\n').filter(Boolean);
 }
 function renderDictionary(highlight) {
     const groups = new Map();
@@ -469,7 +469,7 @@ function edited(key, value) {
 }
 function pushValues(batch) { return api('/api/sync/push', { method: 'POST', body: batch }); }
 async function saveDictionary(entries, highlight) {
-    entries=entries.map(e=>({...e,value:sortWordsAlphaPinyin([...new Set(e.value.split(/[\s,，、;；]+/).map(w=>w.trim()).filter(Boolean))]).join('\n')}));
+    entries=entries.map(e=>({...e,value:normalizeDict(e.value)}));
     const result = await pushValues({ custom_dict: entries });
     if (result.rejected.length) throw Error('词库内容超出允许长度');
     for (const item of entries) state.dictionary[item.key] = item.value;
@@ -601,12 +601,11 @@ bindForm('room-form', async ({ room }, form) => {
     state.room = data.room; form.reset(); await refreshRooms(); chooseTab('live');
 });
 bindForm('dict-add', async ({ kind, word }, form) => {
-    const cleaned = word.normalize('NFKC').trim();
-    if (!cleaned) return;
+    const additions = parseCustomList(word);
+    if (!additions.length) { notice('请输入 1–24 字符的有效词条', true); return; }
     const key = dictKeys[Number(kind)];
-    const list = dictionaryWords(key);
-    for(const w of cleaned.split(/[,，、;；\n]+/).map(w=>w.trim()).filter(Boolean)) if(!list.some(item=>item.toLowerCase()===w.toLowerCase()))list.push(w);
-    await saveDictionary([edited(key, sortWordsAlphaPinyin(list).join('\n'))], cleaned);
+    const merged = normalizeDict([...dictionaryWords(key), ...additions].join('\n'));
+    await saveDictionary([edited(key, merged)], additions[0]);
     form.elements.word.value = '';
 });
 for (const id of ['keep-words','ignore-words']) $(id).addEventListener('input', () => { bulkDirty = true; });

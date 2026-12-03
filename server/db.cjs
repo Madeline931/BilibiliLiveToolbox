@@ -7,9 +7,10 @@ const { isSea, getAsset } = require('node:sea');
 const { CONFIG_SCHEMA } = require('./original-config.cjs');
 
 const {mergeEmojis} = require('./emojis.cjs');
+const {parseCustomList, sortWordsAlphaPinyin} = require('./words.cjs');
 const normalizedName = s => String(s||'').normalize('NFKC').trim().toLowerCase();
 const samePerson = (a,b) => a.uid && b.uid ? a.uid===b.uid : named(a.user) && named(b.user) && normalizedName(a.user)===normalizedName(b.user);
-const normalizeDict = v => [...new Set(v.split(/[\s,，、;；]+/u).map(s=>s.trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-Hans-CN-u-co-pinyin')).join('\n');
+const normalizeDict = v => sortWordsAlphaPinyin(parseCustomList(v)).join('\n');
 const kinds = ['gift', 'guard', 'sc'];
 const dictKeys = ['toolbox.customWords', 'toolbox.ignoreWords'];
 const defaultSettings = Object.fromEntries(Object.entries(CONFIG_SCHEMA).map(([key, value]) => [key, value.default]));
@@ -127,10 +128,24 @@ class Archive {
         return this.one('SELECT room FROM room_aliases WHERE alias=?', room)?.room || room;
     }
     remember(meta) {
-        if (!roomId(meta?.room)) return;
-        this.run("INSERT INTO anchor_history VALUES (?,?,?,?) ON CONFLICT(room) DO UPDATE SET uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE uid END,anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE anchorName END,lastUsedAt=excluded.lastUsedAt",this.canonical(String(meta.room)),roomId(meta.uid),str(meta.anchorName,200),Date.now());
+        const room = roomId(meta?.room);
+        const uid = roomId(meta?.uid);
+        const name = str(meta?.anchorName, 200);
+        const now = Date.now();
+        if (room) {
+            const prior = uid ? this.one('SELECT anchorName FROM anchor_uid_history WHERE uid=?', uid) : null;
+            this.run("INSERT INTO anchor_history VALUES (?,?,?,?) ON CONFLICT(room) DO UPDATE SET uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE uid END,anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE anchorName END,lastUsedAt=excluded.lastUsedAt",
+                this.canonical(room), uid, name || prior?.anchorName || '', now);
+            if (uid) this.run('DELETE FROM anchor_uid_history WHERE uid=?', uid);
+        } else if (uid) {
+            // A transient room lookup failure must not discard a previously known room mapping.
+            const updated = this.run("UPDATE anchor_history SET anchorName=CASE WHEN ?!='' THEN ? ELSE anchorName END,lastUsedAt=? WHERE uid=?", name, name, now, uid);
+            if (!updated.changes) this.run("INSERT INTO anchor_uid_history VALUES (?,?,?) ON CONFLICT(uid) DO UPDATE SET anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE anchorName END,lastUsedAt=excluded.lastUsedAt", uid, name, now);
+        }
     }
-    history() { return this.rows("SELECT * FROM anchor_history ORDER BY lastUsedAt DESC LIMIT 200"); }
+    history() {
+        return this.rows("SELECT room,uid,anchorName,lastUsedAt FROM anchor_history UNION ALL SELECT '',uid,anchorName,lastUsedAt FROM anchor_uid_history AS u WHERE NOT EXISTS (SELECT 1 FROM anchor_history AS r WHERE r.uid=u.uid) ORDER BY lastUsedAt DESC LIMIT 200");
+    }
     active(scene, now=Date.now()) { return !!scene && !scene.endedAt && now-(scene.coverage?.at(-1)?.[1]||0)<=60000; }
     watched() { return this.rows('SELECT * FROM monitored_rooms ORDER BY addedAt, room'); }
     watch(meta, enabled = true) {

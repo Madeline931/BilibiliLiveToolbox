@@ -33,4 +33,15 @@ function sortWordsAlphaPinyin(list) {
         return pinyinCollator.compare(a, b);
     });
 }
-export { sortWordsAlphaPinyin, getWordInitialLetter };
+function parseCustomList(raw) {
+    const seen = new Map();
+    for (const part of String(raw || '').split(/[\r\n,，、;；]+/)) {
+        const word = part.normalize('NFKC').trim().replace(/\s+/g, ' ');
+        if (!word || word.length > 24) continue;
+        const key = word.toLowerCase();
+        if (!seen.has(key)) seen.set(key, word);
+    }
+    return [...seen.values()];
+}
+function normalizeDict(raw) { return sortWordsAlphaPinyin(parseCustomList(raw)).join('\n'); }
+export { sortWordsAlphaPinyin, getWordInitialLetter, parseCustomList, normalizeDict };

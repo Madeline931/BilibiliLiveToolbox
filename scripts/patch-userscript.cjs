@@ -11,7 +11,7 @@ function replace(before, after) {
     if (index === -1 || js.indexOf(before, index + 1) !== -1) throw Error('Userscript anchor not unique: ' + before.slice(0, 100));
     js = js.slice(0, index) + after + js.slice(index + before.length);
 }
-replace('// @version      1.5.3', '// @version      1.6.1');
+replace('// @version      1.5.3', '// @version      ' + require('../package.json').version);
 replace('// @grant        GM_addStyle', '// @grant        GM_addStyle\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// @connect      localhost');
 
 replace('    const LiveArchive = (() => {', bridge + '\n\n    const LiveArchive = (() => {');
@@ -45,8 +45,23 @@ replace('        return nodes;\n    }\n\n    function formatMedalCsv','        i
 replace("                guard ? el('span', { className: \`guard-role g\${guard}\` }, names[guard]) : null,\n",'');
 replace("id: row.getAttribute('data-dmid') || row.getAttribute('data-msg-id') || '',","id: row.getAttribute('data-dmid') || row.getAttribute('data-msg-id') || LocalSyncModule.matchDanmu(room,uid,user,displayText,row) || '',");
 replace('const dm = extractDanmuWsBadges(JSON.parse(body));','const parsed = JSON.parse(body);\n                    LocalSyncModule.rememberDanmu(room,parsed);\n                    const dm = extractDanmuWsBadges(parsed);');
-js=js.replace(/醒目留言/g,'SC');
-js=js.replace('room/v1/Room/get_room_info?uid=', 'room/v1/Room/get_room_info_old?mid=').replace('const roomId = roomData?.room_id;', 'const roomId = roomData?.roomid || roomData?.room_id;');
+js = js.replace(/醒目留言\s*[（(]?\s*SC\s*[）)]?/g, 'SC');
+js = js.replace(/醒目留言/g, 'SC');
+replace('room/v1/Room/get_room_info?uid=', 'room/v2/Room/room_id_by_uid?uid=');
+replace('split(/[\\r\\n,，;；]+/)', 'split(/[\\r\\n,，、;；]+/)');
+replace('function extractPbSender(fields)', 'function extractPbSender(fields, room)');
+replace('UserBadgeCache.resolve(uidStr, userStr, { wealthLevel, medalName, medalLevel, medalGuard });', 'UserBadgeCache.resolve(uidStr, userStr, { wealthLevel, medalName, medalLevel, medalGuard }, room);');
+replace('UserBadgeCache.resolve(uidStr, userStr, null);', 'UserBadgeCache.resolve(uidStr, userStr, null, room);');
+replace('const sender = extractPbSender(root);', 'const sender = extractPbSender(root, room);');
+replace('const resolvedBadge = UserBadgeCache.resolve(sender.uid, sender.user, sender, room);', 'const wsBadge = extractWsBadges(data);\n                    const resolvedBadge = UserBadgeCache.resolve(sender.uid, sender.user, { ...sender, guardLevel: wsBadge.guardLevel || sender.guardLevel || 0 }, room);');
+replace('medalGuard: resolvedBadge.medalGuard || 0,', 'medalGuard: resolvedBadge.medalGuard || 0,\n                        guardLevel: resolvedBadge.guardLevel || 0,');
+let guardFixCount = 0;
+js = js.replace(/^(\s*)medalGuard: badge\.medalGuard,\n(\s*)text/gm, (_m, indent, textIndent) => {
+    guardFixCount++;
+    return indent + 'medalGuard: badge.medalGuard,\n' + indent + 'guardLevel: badge.guardLevel,\n' + textIndent + 'text';
+});
+if (guardFixCount !== 5) throw Error('Expected five WS/DOM gift/SC guard propagation anchors, got ' + guardFixCount);
+replace('medalGuard: badge.medalGuard\n            };\n            if (next.kind', 'medalGuard: badge.medalGuard,\n                guardLevel: badge.guardLevel || item.guardLevel || 0\n            };\n            if (next.kind');
 js=js.replace(/!used.has\(candidate\) && \[candidate.id, candidate.rawName\]/g,'[candidate.id, candidate.rawName]');
 replace("        const panel = el('section', {", "        const localSyncCard = LocalSyncModule.card();\n        const panel = el('section', {");
 replace('        function mountHost() {', '        panel.insertBefore(localSyncCard, panel.children[2] || null);\n\n        function mountHost() {');

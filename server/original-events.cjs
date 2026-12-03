@@ -185,7 +185,7 @@ function createEventParser(readConfig) {
         try { return decoder.decode(arr[0].value); } catch { return ''; }
     }
 
-    function extractPbSender(fields) {
+    function extractPbSender(fields, room) {
         const subArr = fields.get(2);
         if (subArr?.length && subArr[0].wire === 2) {
             const sub = decodeProtobufFields(subArr[0].value);
@@ -230,7 +230,7 @@ function createEventParser(readConfig) {
             if (uid || name) {
                 const uidStr = uid ? String(uid) : '';
                 const userStr = name || '未知用户';
-                const badge = UserBadgeCache.resolve(uidStr, userStr, { wealthLevel, medalName, medalLevel, medalGuard });
+                const badge = UserBadgeCache.resolve(uidStr, userStr, { wealthLevel, medalName, medalLevel, medalGuard }, room);
                 return { uid: uidStr, user: userStr, ...badge };
             }
         }
@@ -238,7 +238,7 @@ function createEventParser(readConfig) {
         const flatName = pbStr(fields, 2) || pbStr(fields, 4);
         const uidStr = flatUid ? String(flatUid) : '';
         const userStr = (flatName && !/[\x00-\x1f]/.test(flatName)) ? flatName : '未知用户';
-        const badge = UserBadgeCache.resolve(uidStr, userStr, null);
+        const badge = UserBadgeCache.resolve(uidStr, userStr, null, room);
         return { uid: uidStr, user: userStr, ...badge };
     }
 
@@ -259,7 +259,7 @@ function createEventParser(readConfig) {
         if (typeof data.pb !== 'string' || !data.pb) return [];
         try {
             const root = decodeProtobufFields(base64ToBytes(data.pb));
-            const sender = extractPbSender(root);
+            const sender = extractPbSender(root, room);
             // B站 SEND_GIFT_V2 礼物项列表通常位于 field 10 (repeated EventGiftItem) 或 field 11/12
             const itemEntries = root.get(10) || root.get(11) || root.get(12) || [];
             const giftSubMsgs = itemEntries.filter(e => e.wire === 2).map(e => decodeProtobufFields(e.value));
@@ -301,7 +301,8 @@ function createEventParser(readConfig) {
                 const price = !isFree ? Math.round(totalCoin / 10) / 100 : 0;
                 const time = timestamp(tsRaw);
                 const eventId = tid ? `${tid}|${idx}` : JSON.stringify(['v2', time, sender.uid, sender.user, giftId, giftName, num, idx]);
-                const resolvedBadge = UserBadgeCache.resolve(sender.uid, sender.user, sender, room);
+                const wsBadge = extractWsBadges(data);
+                const resolvedBadge = UserBadgeCache.resolve(sender.uid, sender.user, { ...sender, guardLevel: wsBadge.guardLevel || sender.guardLevel || 0 }, room);
                 results.push({
                     key: roomKey + 'gift|' + eventId,
                     room, kind: 'gift', time,
@@ -311,6 +312,7 @@ function createEventParser(readConfig) {
                     medalName: resolvedBadge.medalName || '',
                     medalLevel: resolvedBadge.medalLevel || 0,
                     medalGuard: resolvedBadge.medalGuard || 0,
+                    guardLevel: resolvedBadge.guardLevel || 0,
                     text: giftName,
                     quantity: num,
                     coinType,
@@ -394,6 +396,7 @@ function createEventParser(readConfig) {
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
+                guardLevel: badge.guardLevel,
                 text, price, coinType: 'gold'
             };
         }
@@ -431,6 +434,7 @@ function createEventParser(readConfig) {
                 medalName: badge.medalName,
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
+                guardLevel: badge.guardLevel,
                 text, quantity,
                 coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true
             };
@@ -505,6 +509,7 @@ function createEventParser(readConfig) {
             medalName: badge.medalName,
             medalLevel: badge.medalLevel,
             medalGuard: badge.medalGuard,
+            guardLevel: badge.guardLevel,
             text, quantity,
             coinType, price, bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId
         };

@@ -63,7 +63,7 @@ test('161 UID resolves room and actual guard; MedalWall fallback; startup retry'
  const dir=mkdtempSync(join(tmpdir(),'toolbox161-auth-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
  const b=new Bilibili(dir);b.cookies={SESSDATA:'fixture'};
  let calls=[];b.data=async raw=>{const u=new URL(raw);calls.push(u);
- if(u.pathname.endsWith('get_room_info_old')){assert.equal(u.searchParams.get('mid'),uid);return {roomid:Number(room),uname:'示例主播'};}
+ if(u.pathname.endsWith('room_id_by_uid')){assert.equal(u.searchParams.get('uid'),uid);return {room_id:Number(room)};}
  if(u.pathname.endsWith('getInfoByUser')){assert.equal(u.searchParams.get('room_id'),room);return {privilegeType:0};}
  if(u.pathname.endsWith('MedalWall'))return {list:[{medal_info:{target_id:uid,guard_level:3,level:29}}]};
  throw Error('unexpected '+u.pathname);

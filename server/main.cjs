@@ -12,6 +12,7 @@ const { Archive, roomId, millis } = require('./db.cjs');
 const { Bilibili } = require('./bilibili.cjs');
 const { RoomManager } = require('./collector.cjs');
 const { Queries } = require('./query.cjs');
+const { version: VERSION } = require('../package.json');
 
 const assets = Object.freeze({
     '/': ['index.html', 'text/html; charset=utf-8'],
@@ -193,7 +194,7 @@ function createApp(options = {}) {
             res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
             if (method === 'OPTIONS') { res.writeHead(204).end(); return; }
         }
-        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: '1.6.1' });
+        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: VERSION });
         if (method === 'GET' && Object.hasOwn(assets, path)) {
             const [file, type] = assets[path];
             let contents = isSea() ? getAsset(file, 'utf8') : readFileSync(join(__dirname, '..', 'web', file), 'utf8');
@@ -214,7 +215,7 @@ function createApp(options = {}) {
             tickets.set(ticket, { origin: self, expiry: Date.now() + 15000 });
             return reply(res, { ticket });
         }
-        if (method === 'GET' && path === '/api/sync/status') return reply(res, { online: true, lastSync, revision: archive.change, initialRevision: revision, boot: bootRevision, version: '1.6.0' });
+        if (method === 'GET' && path === '/api/sync/status') return reply(res, { online: true, lastSync, revision: archive.change, initialRevision: revision, boot: bootRevision, version: VERSION });
         if (method === 'GET' && path === '/api/sync/pull') return reply(res, archive.pull(Math.max(0, Number(url.searchParams.get('since')) || 0)));
         if (method === 'POST' && path === '/api/sync/push') {
             const item = await body(req);

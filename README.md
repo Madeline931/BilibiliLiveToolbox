@@ -1,10 +1,10 @@
-# B 站直播工具箱 v1.6.1
+# B 站直播工具箱 v1.6.2
 
 Windows x64 桌面版与 Edge 脚本猫联动版。基于原 v1.5.3 脚本的字段、分词、礼物解析及配色实现。
 
 ## 安装与使用
 
-1. 双击 `BilibiliLiveToolbox-1.6.1-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
+1. 双击 `BilibiliLiveToolbox-1.6.2-win-x64-setup.exe` 安装到当前用户目录。需要 Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
 2. 从开始菜单打开“直播工具箱”。网页端也可访问 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)。
 3. 在左栏添加房间号。可同时开启多个房间。通过“B 站账号”生成登录二维码或手动粘贴自己的 B 站登录 Cookie。登录成功后监控房间自动重连。
 4. 在“联动设置”复制配对 Token。使用脚本猫导入安装目录中的 `bilibili-live-toolbox.user.js`（也可使用单独提供的 JS 文件）。
@@ -55,7 +55,7 @@ npm test
 npm run build:windows
 ```
 
-该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.1-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
+该命令执行 scripts/package-windows.ps1，重新生成联动脚本、Node SEA、Tauri release 二进制，并调用本项目 scripts/installer.nsi 生成 dist/BilibiliLiveToolbox-1.6.2-win-x64-setup.exe。GNU/MSVC 目标通过 TOOLBOX_TARGET 指定，Node 架构须与目标一致。自定义输出目录可直接运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -OutputDirectory .\dist
@@ -70,7 +70,7 @@ node scripts/patch-userscript.cjs original-v1.5.3.user.js
 node --check bilibili-live-toolbox.user.js
 ```
 
-## v1.6.1 使用体验
+## v1.6.2 使用体验
 
 - 房间及主播 UID 的输入历史保留数字与主播名称，对应查询模式分别展示。
 - 实时流旧上新下、差分更新、智能吸底；向上浏览时显示新消息回底按钮。脚本猫单路同步也显示实时场次。
@@ -79,6 +79,16 @@ node --check bilibili-live-toolbox.user.js
 - 金额范围支持单边或包含端点的双边筛选；免费包括零和未知价格的礼物。粉丝牌与大航海徽章分离。
 - 标题历史区分初始标题与变更；首次未采集与中途缺失分离，60 秒以内轮询间隔合并。
 - 专属词支持逗号批量、删除、去重、拼音排序；联动点赞上下限联动校验。
+
+## v1.6.2 收尾修复（基于已实测的 v1.6.1）
+
+- UID 表情查询使用 room/v2/Room/room_id_by_uid，主播昵称由 live_user/v1/Master/info 补充。无直播间的主播也可记录 UID 历史；获得房间号后自动合并，不丢弃已有房间映射。
+- 礼物、连击、V2 礼物与 SC 的 WS 解析和脚本猫 DOM 兜底保留本房间 guardLevel；粉丝牌等级与大航海身份分开显示。
+- 消除脚本猫重复 SC 文案；复盘/个人时间轴初次加载及更晚数据耗尽时隐藏「加载更晚」。
+- 词库按换行、逗号、顿号和分号拆分，保留英文短语；忽略大小写去重、保留首种写法、单条不超过 24 字符，中英文统一 A–Z 排序。
+- 同步状态和健康接口版本取自 package.json；未闭合表情左括号不会吞掉后续正常表情。
+
+升级不重置 v1.6.1 数据库和配对信息。首次启动会补建 UID 历史表及索引。
 
 ## 联调验收
 

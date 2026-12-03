@@ -251,19 +251,23 @@ class Bilibili {
             this.data(query(base + path, { platform: 'pc', room_id: room }), { signal }));
         return (await Promise.allSettled(requests)).filter(result => result.status === 'fulfilled').map(result => result.value);
     }
+    async roomByUid(uid) {
+        const data = await this.data(query(LIVE + '/room/v2/Room/room_id_by_uid', { uid }));
+        return roomId(data?.room_id);
+    }
     async anchor(uid) {
-        const data=await this.data(query(LIVE+'/room/v1/Room/get_room_info_old',{mid:uid}));
-        const room=roomId(data?.roomid||data?.room_id);
-        if(!room) return null;
-        const meta=await this.room(room).catch(()=>null);
-        return {...meta,room,uid:String(uid),anchorName:meta?.anchorName||data?.uname||''};
+        const [room, master] = await Promise.all([
+            this.roomByUid(uid).catch(() => ''),
+            this.data(query(LIVE + '/live_user/v1/Master/info', { uid })).catch(() => null)
+        ]);
+        // A valid UID can have no live room; retain the identity and nickname independently.
+        const meta = room ? await this.room(room).catch(() => null) : null;
+        return { ...meta, room: meta?.room || room, uid: String(uid),
+            anchorName: meta?.anchorName || master?.info?.uname || '' };
     }
     async guardInfo(uid, room) {
         if (!this.cookies.SESSDATA) return { privilegeType: 0, medalLevel: 0 };
-        if (!room) {
-            const data=await this.data(query(LIVE+'/room/v1/Room/get_room_info_old',{mid:uid})).catch(()=>null);
-            room=roomId(data?.roomid||data?.room_id);
-        }
+        if (room === undefined) room = await this.roomByUid(uid).catch(() => '');
         if (room) {
             const info = await this.data(query(LIVE + '/xlive/web-room/v1/index/getInfoByUser', { room_id: room })).catch(() => null);
             if(info && (info.privilegeType!=null || info.fans_medal || info.fansMedal)) {
@@ -288,10 +292,10 @@ class Bilibili {
             粉丝团: this.data(query(WEB + '/x/emote/live/user/list', { business: 'reply', up_mid: uid, build: 6501000, mobi_app: 'android' })),
             充电: this.data(query(WEB + '/x/upowerv2/gw/rights/guide', { up_mid: uid, csrf: this.cookies.bili_jct || '' }))
         };
-        if (meta) tasks.直播间 = this.data(query(LIVE + '/xlive/web-ucenter/v2/emoticon/GetEmoticons', { platform: 'pc', room_id: meta.room }));
+        if (meta?.room) tasks.直播间 = this.data(query(LIVE + '/xlive/web-ucenter/v2/emoticon/GetEmoticons', { platform: 'pc', room_id: meta.room }));
         const entries = Object.entries(tasks);
         const [settled, guard] = await Promise.all([
-            Promise.allSettled(entries.map(([, task]) => task)), this.guardInfo(uid, meta?.room)
+            Promise.allSettled(entries.map(([, task]) => task)), this.guardInfo(uid, meta?.room || '')
         ]);
         const groups = [];
         const errors = [];

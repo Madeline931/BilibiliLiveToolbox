@@ -1,46 +1,30 @@
-# Bilibili Live Toolbox v1.6.1 验收记录
+# Bilibili Live Toolbox v1.6.2 验收记录
 
-验收日期：2026-12-03；基线：v1.6.0。采用独立 SQLite/账号目录、虚拟 B 站响应、真实浏览器及 Windows x64 构建。未改动当前正在运行的用户真实 v1.6.0 归档或安装目录。
+日期：2026-12-03。基线：v1.6.1（其原生窗口亮/暗主题、托盘单实例唤醒、后端复用已完成实机验收）。本次为定向收尾，不覆盖旧版本交付物和真实账号数据。
 
 ## 自动化回归
 
-实际执行 npm test（Node 24.22.3），23 项全部通过，其中 13 项原有回归、10 项 v1.6.1 专项。测试包括：
+实际执行 npm test：30 项通过、0 失败（原有 23 项 + v1.6.2 新增 7 项），Node 24.22.3。
 
-| 缺陷 | 核验内容 | 结果 |
+| 用户反馈 | 验收内容 | 结果 |
 |---|---|---|
-| #1 双路弹幕与表情 | 两种到达顺序、local-local、重试别名、DMID 不相互合并、旧库迁移、UID/徽章/带图信息保留、图片聚合键、UP/UPOWER 名称、重复 token 顺序 | PASS |
-| #2 UID 表情权限 | get_room_info_old(mid)、getInfoByUser(room_id)、MedalWall 兜底及解锁分级 | PASS（接口夹具） |
-| #3 Windows 稳定性 | Windows Mutex、已有应用健康探测、端口环境变量、stderr 捕获、退出等待、NSIS tasklist 检测、SetOverwrite on | PASS（构建、端口冲突、原生窗口复用/托盘再启动）；安装/卸载实际拦截需复测 |
-| #4 查询/协议 | CSV rank、金额过滤共用查询、历史锚定、单条坏消息隔离、保存 Cookie 网络恢复自动重试、iframe host 判定 | PASS |
-| #5 输入建议 | 主播房号/UID/名称映射持久化、空字段不覆盖已有信息、按模式选择 | PASS（后端专项与浏览器界面） |
-| #6 徽章 | 弹幕/礼物/大航海/SC 的独立舰长徽章、粉丝牌无文字前缀 | PASS（前端专项与截图） |
-| #7 消息流 | 双向游标、脚本单路活跃场次、时间正序、差分 DOM、底部提示 | 查询 PASS；真实浏览器查看正序及 script-only 场次 |
-| #8 历史场次 | 起止日期、直播中、初始未采集、60 秒容差及中途缺失 | PASS（查询专项、浏览器场次下拉） |
-| #9 筛选/配色/词表 | 双边闭区间、单边、免费 0/null、CSV 同范围、词表去重排序、点赞上下限、分级金额 | PASS（数据与前端专项；双主题截图） |
-| #10 同步卡片 | 执行真实联动版 LocalSyncModule.card，套用原 PANEL_CSS 的 wrap 变量，亮/暗主题及按钮对比度 | PASS（真实浏览器隔离夹具，非真实直播页注入） |
+| 1. UID 接口 | room_id_by_uid?uid=、Master/info?uid=、getInfoByUser 及 MedalWall；昵称兜底、无房间时仍查询表情、旧库补表及重启记忆、UID 与后续房间归并 | PASS |
+| 2. guardLevel | 原始协议结构的 SEND_GIFT、COMBO_SEND、SUPER_CHAT_MESSAGE、SEND_GIFT_V2 JSON/PB；真实解析函数→SQLite→实际前端 rowCard；生成的脚本猫解析器和 DOM 礼物行/横幅路径 | PASS |
+| 3. SC 文案 | 最终生成 JS 无 SC(SC) 或 B站SCSC | PASS |
+| 4. 加载更晚 | 初次、空列表、已到最新均隐藏；向前加载历史后的可用状态与继续分页 | PASS |
+| 5. 词库 | 前后端及原生分词 matcher 规则一致；英文短语保留、大小写去重、24 字符限制、拼音排序、数据库持久化 | PASS |
+| 6. 微瑕 | /api/health 与 /api/sync/status 版本等于 package.json；标题准确；未闭合括号不吞表情；老 sidecar-build-cQJiYx 目录已清理 | PASS |
 
-测试文件：tests/backend.test.cjs、tests/bridge.test.cjs、tests/v161.test.cjs、tests/ui161.test.cjs。
-测试中使用 mock B 站接口以及 fake-indexeddb；真实 HTTP、WebSocket ticket、SQLite WAL、CSV 流、IDB 升级、双向 GM 配置均运行。
+新增 tests/v162.test.cjs，原有 tests/backend.test.cjs、tests/bridge.test.cjs、tests/v161.test.cjs、tests/ui161.test.cjs 全部保留。WS 测试输入采用真实协议字段结构和 Protobuf wire format 的测试夹具；guardLevel 由原始消息解析得到，不在数据库记录或 UI 组件中手填。
 
-## 可执行文件验证
+## 构建
 
-- Node SEA 已生成 toolbox-server.exe；独立端口 18863 的 GET /api/health 返回 ready=true、app=bilibili-live-toolbox、version=1.6.1。
-- 相同端口启动第二个后端返回退出码 1 与明确 stderr：TOOLBOX_PORT occupied: 18863。
-- Tauri Windows x64 GNU release 构建成功，NSIS 3.11 安装包编译成功。原始 v1.6.0 产物保留。
-- 沙箱进程早期出现 WebView2 HRESULT 0x8000FFFF；随后在正常 Windows 用户会话、独立端口 18861 与测试数据库复测，真实 Tauri WebView2 主窗口成功加载既有网页后端，未产生第二个后端。主窗口亮/暗两套截图均已核对；点击关闭后窗口从可见列表消失，再次启动同一启动器，原窗口 ID 2622156 恢复为前景，未创建第二个主窗口。真实用户的旧版数据及安装目录未改动。安装/卸载拦截未执行实际覆盖安装或卸载。
+- Node SEA（toolbox-server.exe）、Tauri 2.13.0 Windows x64 GNU release（bilibili-live-toolbox.exe）及 NSIS 3.11 安装包。
+- 生成脚本版本与 package.json 一致，源包含完整构建及回归测试源码。
+- 构建临时目录在完成/异常路径清理，原 v1.6.1 交付物保持不变。
+- 最终安装包的 PE FileVersion 为 1.6.2；实际启动最后构建的 SEA 使用独立数据目录及 18864 端口，/api/health 返回 ready=true、version=1.6.2，/api/sync/status 返回 online=true、version=1.6.2。内嵌 HTML 的场次详情标题也已核对。
+- 最终构建后重跑 npm test：30/30 通过，脚本和前端语法检查通过。
 
-## 真实桌面与浏览器视觉核验
+## 复验范围
 
-独立测试服务 18861：实际应用 HTML、CSS、JS、REST 接口和 SQLite 测试数据，而非静态设计稿。正常 Windows 会话下，真实原生 WebView2 主窗口与真实浏览器均完成亮/暗主题截图核验。
-- 暗色亮色各截图，核对粉蓝毛玻璃、SC 色阶、免费/舰长/1000 元礼物配色及独立大航海徽章。
-- 自定义 30–500 元闭区间筛选，显示 30、50、138、500 元记录，排除 0 与 1000。
-- 弹幕 [点赞][点赞] 返回两个 img 节点，且多条重复 token 正常渲染。夹具请求的外部示例图片未成功加载；图片归一及 URL 保留使用自动化 fixture 验证。
-- 脚本单路活跃场次正确显示；场次选项显示 2026-12-03 / 起始时间 / 直播中 / 标题。
-- 双主题脚本猫卡片（18862）使用同一份实际生成脚本中的 card() 与 PANEL_CSS；实际浏览器截图中两种背景颜色不同，主按钮为粉蓝渐变且文字暗色可读，展开操作、折叠摘要及灰色状态胶囊可见；未向用户账号真实安装脚本或发起点赞/同步。
-
-## 已知边界与真实账号复测
-
-- 无 DMID 的内容去重依照指定时间窗；同一用户在窗口内真正重复发送完全相同文本时，缺少平台 ID 不能确定是否为两条独立消息。不同 DMID 始终独立。
-- B 站接口返回及解锁状态受真实 Cookie、接口状态影响；本次验证使用结构化替代响应，未读取真实 Cookie。
-- 升级前退出桌面托盘和网页模式，备份整个归档目录，再启动新版一次性重复数据迁移。脚本猫只保留一个联动脚本启用。
-- 建议验收真实账号同时开启桌面 WS 和脚本猫：至少 100 条弹幕，检查数据库单条主键、同图表情 Top10、具体 UID 的解锁状态、CSV、刷新/断线以及托盘重启。
+本轮针对六项缺陷执行独立数据及协议响应夹具的回归，不在真实登录账号、已安装旧版或真实直播归档上执行覆盖安装。UID 接口地址和响应路径依据用户真实账号联调结果；登录态下的服务端实际解锁结果仍以 B 站接口返回为准。v1.6.1 既有 UI 和 Windows 功能的回归测试均继续通过。

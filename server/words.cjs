@@ -99,7 +99,7 @@ let customIgnoreSet = new Set();
 
 function parseCustomList(raw) {
     const seen = new Map();
-    for (const part of String(raw || '').split(/[\r\n,，;；]+/)) {
+    for (const part of String(raw || '').split(/[\r\n,，、;；]+/)) {
         const w = normalize(part);
         if (!w || w.length > 24) continue;
         const key = w.toLowerCase();
