@@ -19,6 +19,7 @@
         let timer, scheduledAt = 0, working = false, running = false, delay = 1500, retryAt = 0;
         let revision = 0, boot = '', identity = '';
         let ignoreWatcher = false;
+        let syncEpoch = 0, activeAbort = null;
         const draftKey = entry => 'toolbox.desktopDraft.' + entry.key;
         const remoteKey = entry => 'toolbox.desktopRemote.' + entry.key;
         const pair = () => gmGet(pairingKey, null);
@@ -30,25 +31,49 @@
             Object.assign(state, patch);
             for (const listener of listeners) listener(state);
         }
-        function request(connection, path, payload) {
+        function request(connection, path, payload, epoch = syncEpoch) {
             return new Promise((resolve, reject) => {
+                if (epoch !== syncEpoch) { reject(Error('本次请求已取消')); return; }
                 if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本猫未开启本地网络请求权限')); return; }
-                GM_xmlhttpRequest({
-                    method: payload === undefined ? 'GET' : 'POST',
-                    url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
-                    headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
-                    anonymous: true, timeout: 5000,
-                    data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
-                    onload: response => {
-                        if (response.status === 401) { reject(Error('配对 Token 无效')); return; }
-                        if (response.status < 200 || response.status >= 300) { reject(Error('同步响应 ' + response.status)); return; }
-                        try { resolve(JSON.parse(response.responseText)); }
-                        catch { reject(Error('同步响应无效')); }
-                    },
-                    onerror: () => reject(Error('桌面端离线，本地继续记录')),
-                    ontimeout: () => reject(Error('桌面端连接超时，本地继续记录')),
-                    onabort: () => reject(Error('本次请求已取消'))
-                });
+                let settled = false, handle = null;
+                const finish = (err, val) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(hardTimer);
+                    if (activeAbort === cancel) activeAbort = null;
+                    if (err) reject(err);
+                    else resolve(val);
+                };
+                const cancel = () => {
+                    try { handle?.abort?.(); } catch {}
+                    finish(Error('本次请求已取消'));
+                };
+                activeAbort = cancel;
+                const hardTimer = setTimeout(() => {
+                    try { handle?.abort?.(); } catch {}
+                    finish(Error('桌面端连接超时（脚本猫未返回响应），请确认桌面端已运行且已放行 127.0.0.1'));
+                }, 8000);
+                try {
+                    handle = GM_xmlhttpRequest({
+                        method: payload === undefined ? 'GET' : 'POST',
+                        url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
+                        headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
+                        anonymous: true, timeout: 5000,
+                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
+                        onload: response => {
+                            if (response.status === 401) { finish(Error('配对 Token 无效')); return; }
+                            if (response.status === 403) { finish(Error('本地同步来源被拒绝（403），请升级桌面端与脚本')); return; }
+                            if (response.status < 200 || response.status >= 300) { finish(Error('同步响应 ' + response.status)); return; }
+                            try { finish(null, JSON.parse(response.responseText)); }
+                            catch { finish(Error('同步响应无效')); }
+                        },
+                        onerror: () => finish(Error('桌面端离线，本地继续记录')),
+                        ontimeout: () => finish(Error('桌面端连接超时，本地继续记录')),
+                        onabort: () => finish(Error('本次请求已取消'))
+                    });
+                } catch (error) {
+                    finish(Error('脚本猫网络请求异常：' + String(error?.message || error).slice(0, 80)));
+                }
             });
         }
         const tombstones='desktopDeletions';
@@ -75,6 +100,9 @@
                     Math.abs(row.time-f.time)<=(String(key).includes(':local:')&&String(f.key).includes(':local:')?3000:5000)&&
                     (row.uid&&f.uid?String(row.uid)===String(f.uid):goodName(row.user)&&goodName(f.user)&&normName(row.user)===normName(f.user))&&row.text===f.text)return true;
                 return false;
+            }
+            if(t.roomCutoffTime>0&&Number(table==='scenes'?row.startedAt:row.time)<=t.roomCutoffTime){
+                return table==='scenes'?t.kind==='all':t.kind==='all'||table==='chats'&&t.kind==='chat'||table==='records'&&(t.kind==='sc'&&row.kind==='sc'||t.kind==='gifts'&&['gift','guard'].includes(row.kind));
             }
             const same=swapRoom(scene,t.room)===t.sceneId;
             if(table==='scenes')return same&&t.kind==='all';
@@ -113,6 +141,13 @@
                         cursorDelete(store.index('roomTime'),IDBKeyRange.bound([room,Math.max(0,time-5000)],[room,time+5000,[]]),r=>matchesDeletion(table,r,t));
                     }
                     continue;
+                }
+                if(t.roomCutoffTime>0){
+                    if(t.kind==='all')cursorDelete(tx.objectStore('scenes').index('roomStart'),IDBKeyRange.bound([room,0],[room,t.roomCutoffTime,[]]),r=>matchesDeletion('scenes',r,t));
+                    for(const table of ['chats','records']){
+                        if(table==='chats'&&t.kind!=='all'&&t.kind!=='chat'||table==='records'&&t.kind==='chat')continue;
+                        cursorDelete(tx.objectStore(table).index('roomTime'),IDBKeyRange.bound([room,0],[room,t.roomCutoffTime,[]]),r=>matchesDeletion(table,r,t));
+                    }
                 }
                 if(t.kind==='all'&&scene!=='unassigned')tx.objectStore('scenes').delete(scene);
                 const range=IDBKeyRange.bound([room,scene,0],[room,scene,t.cutoffTime,[]]);
@@ -279,9 +314,9 @@
             if (result.rejected.length) show({ errors: state.errors + result.rejected.length });
             await pull(connection, true);
         }
-        async function advance(connection) {
-            const status = await request(connection, 'status');
-            if (!same(connection)) return;
+        async function advance(connection, epoch) {
+            const status = await request(connection, 'status', undefined, epoch);
+            if (epoch !== syncEpoch || !same(connection)) return;
             const signature = connection.port + ':' + connection.token;
             const newPair = identity !== signature;
             if (newPair) {
@@ -290,26 +325,31 @@
             if (newPair || boot !== status.boot || revision > status.revision) {
                 boot = status.boot;
                 await pull(connection, true);
+                if (epoch !== syncEpoch || !same(connection)) return;
             }
             await pull(connection);
+            if (epoch !== syncEpoch || !same(connection)) return;
             await sendPendingDeletions(connection);
+            if (epoch !== syncEpoch || !same(connection)) return;
             await sendValues(connection, newPair);
+            if (epoch !== syncEpoch || !same(connection)) return;
             identity = signature;
             let remaining = false;
             if (IS_LIVE_HOST) {
                 const queued = await queuedPage(outbox, 'stamp');
+                if (epoch !== syncEpoch || !same(connection)) return;
                 remaining = queued.length >= batchSize;
                 if (queued.length) {
                     const packet = {};
                     for (const item of queued) (packet[item.table] ||= []).push(item.row);
-                    const result = await request(connection, 'push', packet);
-                    if (!same(connection)) return;
+                    const result = await request(connection, 'push', packet, epoch);
+                    if (epoch !== syncEpoch || !same(connection)) return;
                     await acknowledge(queued);
                     show({ sent: state.sent + queued.length - result.rejected.length, errors: state.errors + result.rejected.length });
                 }
             }
             await pull(connection);
-            if (same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
+            if (epoch === syncEpoch && same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
             delay = remaining ? 120 : 8000;
         }
         const host=()=>!IS_LIVE_HOST || isLiveRoomHostFrame();
@@ -319,13 +359,21 @@
             scheduledAt = 0;
             const connection = pair();
             if (!connection || working || state.migrating) return;
+            const epoch = syncEpoch;
             working = true;
-            try { await advance(connection); retryAt = 0; }
+            try { await advance(connection, epoch); if (epoch === syncEpoch) retryAt = 0; }
             catch (error) {
-                if (same(connection)) show({ text: error.message || '桌面端离线，本地继续记录' });
-                delay = Math.min(45000, Math.max(2500, delay * 2));
-                retryAt = Date.now() + delay;
-            } finally { working = false; schedule(delay); }
+                if (epoch === syncEpoch && same(connection)) {
+                    show({ text: error.message || '桌面端离线，本地继续记录' });
+                    delay = Math.min(45000, Math.max(2500, delay * 2));
+                    retryAt = Date.now() + delay;
+                }
+            } finally {
+                if (epoch === syncEpoch) {
+                    working = false;
+                    schedule(delay);
+                }
+            }
         }
         function schedule(wait) {
             if (!running || !pair() || state.migrating || working) return;
@@ -334,6 +382,19 @@
             if (timer) clearTimeout(timer);
             scheduledAt = next;
             timer = setTimeout(tick, Math.max(0, next - Date.now()));
+        }
+        function kick(message) {
+            syncEpoch++;
+            const abort = activeAbort;
+            activeAbort = null;
+            if (abort) try { abort(); } catch {}
+            working = false;
+            delay = 1500;
+            retryAt = 0;
+            if (timer) { clearTimeout(timer); timer = null; scheduledAt = 0; }
+            if (message !== undefined) show({ text: message });
+            if (!running && host()) attach();
+            if (pair()) schedule(10);
         }
         function attach() {
             if (running || !host()) return;
@@ -345,10 +406,12 @@
             for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
                 if (prev !== next) track(entry, next, remote);
             });
-            gmWatch(pairingKey, () => {
-                retryAt = 0;
-                show({ text: pair() ? '正在连接…' : '等待配对' });
-                schedule(20);
+            gmWatch(pairingKey, (_key, prev, next, remote) => {
+                const changed = prev?.port !== next?.port || prev?.token !== next?.token;
+                if (!remote && !changed) return;
+                const current = pair();
+                if (!remote && current && identity === current.port + ':' + current.token && state.text.startsWith('已连接')) return;
+                kick(current ? '正在连接…' : '等待配对');
             });
             schedule(20);
         }
@@ -410,6 +473,8 @@
             } else await run();
         }
         const dmCache=[],dmNodes=new WeakMap();
+        const normDmText=s=>String(s||'').replace(/upower_(?=\[)/gi,'').trim();
+        const normDmToken=s=>normDmText(s).replace(/^\[(.*)\]$/,'$1').replace(/^(?:UPOWER|UP)_\d+_/i,'').trim().toLowerCase();
         function rememberDanmu(room,parsed){
             const info=parsed?.info;if(!Array.isArray(info))return;
             const parse=x=>{try{return typeof x==='string'?JSON.parse(x):x||{};}catch{return {};}};
@@ -417,15 +482,19 @@
             const id=[data.id_str,data.dmid_str,data.dmid,parsed.dmid,extra.dmid_str,extra.dmid,meta.dmid_str,meta.dmid,extra.id_str,parsed.msg_id].find(x=>x&&String(x)!=='0');
             if(!id)return;
             const now=Date.now();
-            dmCache.push({room:String(room),uid:String(info[2]?.[0]||''),user:String(info[2]?.[1]||''),text:String(info[1]||extra.content||'').trim(),id:String(id),at:now});
+            const text=normDmText(info[1]||extra.content||'');
+            const emote=normDmToken(info[0]?.[13]?.emoticon_unique||extra.emoticon_unique||text);
+            dmCache.push({room:String(room),uid:String(info[2]?.[0]||''),user:String(info[2]?.[1]||''),text,emote,imageOnly:Boolean(info[0]?.[13]?.url||extra.emoticon_unique||Number(extra.dm_type)===1),id:String(id),at:now});
             while(dmCache.length>500||dmCache[0]&&now-dmCache[0].at>10000)dmCache.shift();
         }
         function matchDanmu(room,uid,user,text,row){
-            const previous=row&&dmNodes.get(row);if(previous?.text===text&&previous?.room===room&&previous?.uid===uid)return previous.id;
+            const cleanText=normDmText(text), cleanToken=normDmToken(text);
+            const previous=row&&dmNodes.get(row);if(previous?.text===cleanText&&previous?.room===room&&previous?.uid===uid)return previous.id;
             const now=Date.now(),norm=s=>String(s||'').normalize('NFKC').trim().toLowerCase();
-            const i=dmCache.findIndex(d=>!d.used&&now-d.at<=5000&&d.room===String(room)&&d.text===String(text).trim()&&(d.uid&&uid?d.uid===String(uid):norm(d.user)===norm(user)));
+            const sameText=d=>d.text===cleanText || (cleanToken && (d.imageOnly || /^\[[^\[\]\r\n]{1,150}\]$/.test(cleanText) || /^\[[^\[\]\r\n]{1,150}\]$/.test(d.text)) && (normDmToken(d.text)===cleanToken || d.emote===cleanToken));
+            const i=dmCache.findIndex(d=>!d.used&&now-d.at<=5000&&d.room===String(room)&&sameText(d)&&(d.uid&&uid?d.uid===String(uid):norm(d.user)===norm(user)));
             if(i<0)return '';
-            dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text,id:dmCache[i].id});return dmCache[i].id;
+            dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text:cleanText,id:dmCache[i].id});return dmCache[i].id;
         }
         function card() {
             const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
@@ -443,23 +512,26 @@
                 const token = entered.trim();
                 if (!/^[a-f0-9]{64}$/.test(token)) { show({ text: '配对 Token 应为 64 位十六进制字符' }); return; }
                 gmSet(pairingKey, { port, token });
-                retryAt = 0;
-                show({ text: '正在连接…' });
-                schedule(10);
+                kick('正在连接…');
             } }, '设置端口与 Token');
+            const reconnectBtn = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
+                if (!pair() || state.migrating) return;
+                kick('正在连接…');
+            } }, '立即重连');
             const upload = el('button', { type: 'button', className: 'btn btn-sm btn-blue',
                 onClick: () => { void migrate(); } }, '迁移 IndexedDB 历史');
             const disconnect = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
                 gmSet(pairingKey, null);
-                show({ text: '等待配对' });
+                kick('等待配对');
             } }, '解除配对');
             details.append(el('summary', {}, '本地桌面端同步',pill,count), status,
-                el('div', { className: 'desktop-sync-actions' }, bind, upload, disconnect), progress);
+                el('div', { className: 'desktop-sync-actions' }, bind, reconnectBtn, upload, disconnect), progress);
             const render = current => {
                 pill.className='status-pill '+(current.text.startsWith('已连接')?'ok live-dot':pair()?'warn':'');
                 pill.textContent=current.text.startsWith('已连接')?'已连接':pair()?'待连接':'未配对';
                 count.textContent=current.sent+' 条';
                 status.textContent = (pair()?'127.0.0.1:'+pair().port+' · ':'')+current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
+                reconnectBtn.disabled = !pair() || current.migrating;
                 upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
                 upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';
                 disconnect.disabled = !pair() || current.migrating;

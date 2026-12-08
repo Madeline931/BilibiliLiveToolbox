@@ -6,13 +6,48 @@ const { join } = require('node:path');
 const { isSea, getAsset } = require('node:sea');
 const { CONFIG_SCHEMA } = require('./original-config.cjs');
 
-const {mergeEmojis} = require('./emojis.cjs');
+const {stripUpower,cleanName,cleanId,imageKey,mergeEmojis,fullEmojiName} = require('./emojis.cjs');
 const D = require('./deletions.cjs');
 const G = require('./guards.cjs');
 const {randomUUID}=require('node:crypto');
 const {parseCustomList, sortWordsAlphaPinyin} = require('./words.cjs');
 const normalizedName = s => String(s||'').normalize('NFKC').trim().toLowerCase();
 const samePerson = (a,b) => a.uid && b.uid ? a.uid===b.uid : named(a.user) && named(b.user) && normalizedName(a.user)===normalizedName(b.user);
+const normChatText = s => stripUpower(s).trim();
+function isPureEmoteChat(row) {
+    const emojis = Array.isArray(row?.emojis) ? row.emojis : [];
+    if (!emojis.length) return false;
+    if (row.imageOnly) return true;
+    const text = normChatText(row.text);
+    if (!text) return true;
+    if (emojis.length === 1) {
+        const e = emojis[0];
+        const stripped = text.replace(/^\[|\]$/g, '').trim();
+        return /^\[[^\[\]\r\n]{1,150}\]$/.test(text)
+            || cleanId(stripped) === cleanId(e.id || e.rawName || e.fullName || e.name)
+            || (cleanName(stripped) && cleanName(stripped).toLowerCase() === cleanName(e.name || e.rawName || e.fullName || e.id).toLowerCase());
+    }
+    return false;
+}
+function chatEmoteSignals(row) {
+    const out = new Set();
+    for (const e of (row?.emojis || [])) {
+        const img = imageKey(e.image); if (img) out.add(img);
+        const id = cleanId(e.id); if (id) out.add('id:' + id);
+        const full = fullEmojiName(e).toLowerCase(); if (full) out.add('full:' + full);
+        const name = cleanName(e.name || e.rawName || e.fullName || e.id).toLowerCase(); if (name) out.add('name:' + name);
+    }
+    return out;
+}
+function sameChatContent(a, b) {
+    const ta = normChatText(a?.text), tb = normChatText(b?.text);
+    if (ta === tb) return true;
+    if (isPureEmoteChat(a) && isPureEmoteChat(b)) {
+        const sa = chatEmoteSignals(a), sb = chatEmoteSignals(b);
+        for (const sig of sa) if (sb.has(sig)) return true;
+    }
+    return false;
+}
 const normalizeDict = v => sortWordsAlphaPinyin(parseCustomList(v)).join('\n');
 const kinds = ['gift', 'guard', 'sc'];
 const dictKeys = ['toolbox.customWords', 'toolbox.ignoreWords'];
@@ -46,9 +81,17 @@ function validSetting(key, value) {
     return meta.values.includes(value) ? value : undefined;
 }
 
+const SCENE_GAP_LIMIT = 2 * 3600 * 1000;
+const ENDED_REOPEN_GRACE = 10 * 60 * 1000;
+
 function mergeScene(old, row) {
+    const oldEnd = old ? (old.endedAt || old.lastLiveAt || old.startedAt) : 0;
+    const staleRevival = Boolean(old && (
+        (old.endedAt > 0 && row.lastLiveAt - old.endedAt > ENDED_REOPEN_GRACE) ||
+        (oldEnd > 0 && row.lastLiveAt - oldEnd > SCENE_GAP_LIMIT)
+    ));
     const ordered = new Map();
-    for (const item of [old, row]) {
+    for (const item of [old, staleRevival ? null : row]) {
         if (!item) continue;
         const entries = Array.isArray(item.titleHistory) && item.titleHistory.length
             ? item.titleHistory : [{ title: item.title, at: item.lastLiveAt || item.startedAt }];
@@ -60,31 +103,58 @@ function mergeScene(old, row) {
     }
     const titleHistory = [...ordered.values()].sort((a, b) => a.at - b.at || a.title.localeCompare(b.title))
         .filter((entry, index, history) => index === 0 || history[index - 1].title !== entry.title);
+    const oldCov = Array.isArray(old?.coverage) ? old.coverage : [];
+    const maxOldCovEnd = oldCov.length ? Math.max(...oldCov.map(r => r[1])) : oldEnd;
+    const incomingCov = (Array.isArray(row.coverage) ? row.coverage : []).filter(([a]) =>
+        !old || !maxOldCovEnd || a <= maxOldCovEnd + SCENE_GAP_LIMIT
+    );
+    const mergedLast = staleRevival ? old.lastLiveAt : Math.max(old?.lastLiveAt || 0, row.lastLiveAt);
+    const mergedEnded = staleRevival
+        ? (old.endedAt || old.lastLiveAt)
+        : (old?.endedAt && row.endedAt && row.endedAt - old.endedAt > SCENE_GAP_LIMIT ? old.endedAt : Math.max(old?.endedAt || 0, row.endedAt));
     return {
-        ...old, ...row, titleHistory, title: titleHistory.at(-1)?.title || '',
+        ...old, ...(staleRevival ? {} : row), titleHistory, title: titleHistory.at(-1)?.title || '',
         anchorName: row.anchorName || old?.anchorName || '',
-        lastLiveAt: Math.max(old?.lastLiveAt || 0, row.lastLiveAt),
-        endedAt: Math.max(old?.endedAt || 0, row.endedAt),
-        coverage: rangesUnion([...(old?.coverage || []), ...(row.coverage || [])])
+        lastLiveAt: mergedLast,
+        endedAt: mergedEnded,
+        coverage: rangesUnion([...oldCov, ...incomingCov])
     };
 }
 
 function mergeEvent(old, row) {
     if (!old) return row;
     const result = { ...old, ...row, time: old.time || row.time };
-    if (row.sceneId === 'unassigned') result.sceneId = old.sceneId;
+    if (row.sceneId === 'unassigned' && old.sceneId) result.sceneId = old.sceneId;
     if (present(old.uid) && !present(row.uid)) result.uid = old.uid;
     if (named(old.user) && !named(row.user)) result.user = old.user;
     for (const key of ['medalName', 'medalLevel', 'medalGuard', 'wealthLevel', 'guardLevel', 'orderId', 'stamp']) {
         if (!row[key] && old[key]) result[key] = old[key];
     }
-    if (row.emojis || old.emojis) result.emojis = mergeEmojis(old.emojis || [], row.emojis || []);
+    if (row.emojis || old.emojis) {
+        result.emojis = mergeEmojis(old.emojis || [], row.emojis || []);
+        result.text = normChatText(result.text);
+        if ((old.imageOnly || row.imageOnly) && isPureEmoteChat(old) && isPureEmoteChat(row)) result.imageOnly = true;
+    }
     if (old.priceExact && !row.priceExact) {
         Object.assign(result, { price: old.price, priceExact: true, unit: old.unit, guardCommand: old.guardCommand });
     } else if (row.price == null && old.price != null) {
         result.price = old.price;
     }
     return result;
+}
+function isDomGift(row) {
+    return row?.kind === 'gift' && (row.source === 'dom' || /\|gift\|(?:dom|banner)\|/.test(String(row.key || '')));
+}
+function sameGiftEvent(a, b) {
+    if (!a || !b || a.kind !== 'gift' || b.kind !== 'gift') return false;
+    const ta = String(a.text || '').trim().toLowerCase(), tb = String(b.text || '').trim().toLowerCase();
+    if (!ta || ta !== tb) return false;
+    if (Math.max(1, Number(a.quantity) || 1) !== Math.max(1, Number(b.quantity) || 1)) return false;
+    return samePerson(a, b);
+}
+function giftTidOf(key) {
+    const m = String(key || '').match(/^\d+\|gift\|([^|[\]]+)\|/);
+    return m && m[1] !== 'dom' && m[1] !== 'banner' ? m[1] : '';
 }
 
 class Archive {
@@ -95,6 +165,9 @@ class Archive {
         this.statements = new Map();
         this.change = Number(this.one("SELECT value FROM metadata WHERE key='revision'").value);
         this.dataVersion = 0;
+        this.mutationVersion = 0;
+        this.roomVersions = new Map();
+        this.roomsCache = null;
         if(!this.rows('PRAGMA table_info(monitored_rooms)').some(column=>column.name==='uid')){
             this.atomic(()=>{
                 this.run("ALTER TABLE monitored_rooms ADD COLUMN uid TEXT NOT NULL DEFAULT ''");
@@ -128,6 +201,31 @@ class Archive {
             }
             this.db.exec('DROP TABLE guard_migration');
             this.run("INSERT INTO metadata VALUES ('guard-dedup-164','1')");
+            this.dataVersion++;
+        });
+        if (!this.one("SELECT value FROM metadata WHERE key='chat-emote-dedup-166'")) this.atomic(() => {
+            // Strip leaked upower_ protocol prefixes and coalesce dual-source emote duplicates.
+            let after='';
+            for (;;) {
+                const rows=this.rows("SELECT key,payload FROM chats WHERE key>? AND (text LIKE '%upower_[%' OR key LIKE '%:local:%') ORDER BY key LIMIT 400",after);
+                if (!rows.length) break;
+                for (const raw of rows) if(this.one('SELECT key FROM chats WHERE key=?',raw.key)) this.upsert('chats',dataOf(raw));
+                after=rows.at(-1).key;
+            }
+            this.run("INSERT INTO metadata VALUES ('chat-emote-dedup-166','1')");
+            this.dataVersion++;
+        });
+        if (!this.one("SELECT value FROM metadata WHERE key='gift-dom-dedup-166'")) this.atomic(() => {
+            // Remove legacy DOM fallback gift rows that duplicate a canonical WS gift within 10s (e.g., logged-in self-gifts).
+            const domRows = this.rows("SELECT key,room,time,payload FROM records WHERE kind='gift' AND (key LIKE '%|gift|dom|%' OR key LIKE '%|gift|banner|%' OR json_extract(payload,'$.source')='dom') ORDER BY time,key");
+            for (const raw of domRows) {
+                const dom = dataOf(raw);
+                const nearby = this.rows("SELECT key,payload FROM records WHERE room=? AND kind='gift' AND time BETWEEN ? AND ? AND key!=?", dom.room, dom.time - 10000, dom.time + 10000, dom.key).map(dataOf);
+                if (nearby.some(other => !isDomGift(other) && sameGiftEvent(dom, other))) {
+                    this.run('DELETE FROM records WHERE key=?', dom.key);
+                }
+            }
+            this.run("INSERT INTO metadata VALUES ('gift-dom-dedup-166','1')");
             this.dataVersion++;
         });
     }
@@ -197,6 +295,7 @@ class Archive {
             this.run("INSERT INTO monitored_rooms(room,entered,enabled,anchorName,title,addedAt,uid) VALUES (?,?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE monitored_rooms.anchorName END, title=CASE WHEN excluded.title!='' THEN excluded.title ELSE monitored_rooms.title END, uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE monitored_rooms.uid END",
                 meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', Date.now(), roomId(meta.uid));
         });
+        this.roomsCache = null;
     }
     updateWatchedMeta(room,meta) {
         this.run("UPDATE monitored_rooms SET title=?,anchorName=?,uid=CASE WHEN ?!='' THEN ? ELSE uid END WHERE room=?",
@@ -226,12 +325,20 @@ class Archive {
             if(from!==target)this.run('INSERT INTO guard_aliases VALUES (?,?) ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical',from,target);
         }
         this.dataVersion++;
+        this.mutationVersion++;
+        this.bumpRoom(alias);
+        this.bumpRoom(room);
+        this.invalidateSceneCache(alias);
+        this.invalidateSceneCache(room);
+        this.roomsCache = null;
     }
     scope(row, room) {
         if (typeof row.sceneId === 'string' && row.sceneId.startsWith(room + ':') && millis(row.sceneId.slice(room.length + 1))) return row.sceneId;
         if (row.sceneId && row.sceneId !== 'unassigned') return 'unassigned';
-        return this.one('SELECT id FROM scenes WHERE room=? AND startedAt<=? AND (endedAt>=? OR (endedAt=0 AND lastLiveAt+60000>=?)) ORDER BY startedAt DESC LIMIT 1',
-            room, row.time, row.time, row.time)?.id || 'unassigned';
+        const latest = this.one('SELECT id,endedAt,lastLiveAt FROM scenes WHERE room=? AND startedAt<=? ORDER BY startedAt DESC LIMIT 1', room, row.time);
+        if (!latest) return 'unassigned';
+        if (latest.endedAt ? latest.endedAt >= row.time : latest.lastLiveAt + 60000 >= row.time) return latest.id;
+        return 'unassigned';
     }
     upsert(table, input) {
         const supplied = roomId(input?.room);
@@ -282,6 +389,7 @@ class Archive {
 
         if (table === 'chats') {
             if (!key.startsWith(room + ':dmid:') && !key.startsWith(room + ':local:')) return false;
+            row.text = normChatText(row.text);
             row.emojis = mergeEmojis(Array.isArray(input.emojis) ? input.emojis.slice(0,100) : []);
             const local = k => k.startsWith(room+':local:');
             const original = key;
@@ -289,8 +397,13 @@ class Archive {
             else key = this.one('SELECT canonical FROM chat_aliases WHERE alias=?',key)?.canonical || key;
             if(D.deleted(this,table,{...row,key},[original]))return true;
             const own = this.one('SELECT payload FROM chats WHERE key=?',key);
-            const candidates = this.rows('SELECT key,payload FROM chats WHERE room=? AND text=? AND time BETWEEN ? AND ? AND key!=? ORDER BY ABS(time-?),key',room,row.text,time-5000,time+5000,key,time)
-                .filter(x=> (local(key)||local(x.key)) && (local(key)&&local(x.key)?Math.abs(dataOf(x).time-time)<=3000:true) && samePerson(row,dataOf(x)));
+            const candidates = this.rows('SELECT key,payload FROM chats WHERE room=? AND time BETWEEN ? AND ? AND key!=? ORDER BY ABS(time-?),key',room,time-5000,time+5000,key,time)
+                .filter(x=> {
+                    if (!(local(key)||local(x.key))) return false;
+                    const other = dataOf(x);
+                    if (local(key)&&local(x.key)&&Math.abs(other.time-time)>3000) return false;
+                    return samePerson(row,other) && sameChatContent(row,other);
+                });
             // Never merge two different platform message IDs. Choose nearest candidate and resolve retries through aliases.
             const matches = local(key) ? candidates.filter(x=>!local(x.key)) : candidates.filter(x=>local(x.key));
             const selected = matches[0] || (local(key)?candidates.find(x=>local(x.key)):null);
@@ -324,15 +437,46 @@ class Archive {
         } else {
             if (!kinds.includes(row.kind) || !key.startsWith(room + '|' + row.kind + '|')) return false;
             row.price = input.price != null && Number.isFinite(Number(input.price)) && Number(input.price) >= 0 ? Number(input.price) : null;
-            if (row.kind === 'gift' && row.comboId) {
-                const combo = str(row.comboId, 200);
-                row.comboId = combo;
-                if (row.isCombo === true) {
-                    const detail = this.one("SELECT key FROM records WHERE room=? AND kind='gift' AND json_extract(payload,'$.comboId')=? AND COALESCE(json_extract(payload,'$.isCombo'),0)=0 LIMIT 1", room, combo);
-                    if (detail) return true;
+            if (row.kind === 'gift') {
+                if (row.comboId) {
+                    const combo = str(row.comboId, 200);
+                    row.comboId = combo;
+                    if (row.isCombo === true) {
+                        const detail = this.one("SELECT key FROM records WHERE room=? AND kind='gift' AND json_extract(payload,'$.comboId')=? AND COALESCE(json_extract(payload,'$.isCombo'),0)=0 LIMIT 1", room, combo);
+                        if (detail) return true;
+                    } else {
+                        // Detailed gifts replace the aggregate fallback regardless of arrival order.
+                        this.run("DELETE FROM records WHERE room=? AND kind='gift' AND json_extract(payload,'$.comboId')=? AND json_extract(payload,'$.isCombo')=1", room, combo);
+                    }
+                }
+                const nearby = this.rows("SELECT key,payload FROM records WHERE room=? AND kind='gift' AND time BETWEEN ? AND ? AND key!=?", room, time - 10000, time + 10000, key).map(dataOf);
+                if (isDomGift(row)) {
+                    // Never let an optimistic DOM fallback (common for the logged-in user's own gifts) duplicate a WS gift.
+                    if (nearby.some(other => !isDomGift(other) && sameGiftEvent(row, other))) return true;
                 } else {
-                    // Detailed gifts replace the aggregate fallback regardless of arrival order.
-                    this.run("DELETE FROM records WHERE room=? AND kind='gift' AND json_extract(payload,'$.comboId')=? AND json_extract(payload,'$.isCombo')=1", room, combo);
+                    const tid = giftTidOf(key);
+                    if (tid) {
+                        const dupTid = nearby.find(other => !isDomGift(other) && giftTidOf(other.key) === tid && sameGiftEvent(row, other));
+                        if (dupTid) {
+                            const merged = mergeEvent(dupTid, { ...row, key: dupTid.key });
+                            this.run('UPDATE records SET sceneId=?,time=?,uid=?,user=?,text=?,price=?,guardLevel=?,payload=? WHERE key=?',
+                                merged.sceneId, merged.time, merged.uid, merged.user, merged.text, merged.price, merged.guardLevel, JSON.stringify(merged), dupTid.key);
+                            return true;
+                        }
+                    }
+                    if (row.isCombo === true && !row.comboId && nearby.some(other => !isDomGift(other) && other.isCombo !== true && sameGiftEvent(row, other))) {
+                        return true;
+                    }
+                    // When the canonical WS gift arrives (typically 1-2s after local DOM self-gift), replace any matching DOM fallback row.
+                    for (const other of nearby) {
+                        if (isDomGift(other) && sameGiftEvent(row, other)) {
+                            this.run('DELETE FROM records WHERE key=?', other.key);
+                            for (const f of ['medalName', 'medalLevel', 'medalGuard', 'wealthLevel', 'guardLevel']) {
+                                if (!row[f] && other[f]) row[f] = other[f];
+                            }
+                            if (!present(row.uid) && present(other.uid)) row.uid = other.uid;
+                        }
+                    }
                 }
             }
         }
@@ -390,6 +534,14 @@ class Archive {
     push(batch) {
         const counts = { deletions: 0, scenes: 0, chats: 0, records: 0, settings: 0, custom_dict: 0 };
         const rejected = [];
+        const touchedRooms = new Set();
+        const touchedScenes = new Map();
+        const markTouched = (room, sceneId) => {
+            if (!room) return;
+            touchedRooms.add(room);
+            if (!touchedScenes.has(room)) touchedScenes.set(room, new Set());
+            if (sceneId) touchedScenes.get(room).add(sceneId);
+        };
         this.atomic(() => {
             const total = Object.keys(counts).reduce((sum, table) => sum + (Array.isArray(batch[table]) ? batch[table].length : 0), 0);
             if (total > 500) throw Object.assign(new Error('单批最多 500 条'), { status: 400 });
@@ -397,8 +549,16 @@ class Archive {
                 if (!Array.isArray(batch[table])) continue;
                 batch[table].forEach((row, index) => {
                     const valid = table==='deletions'?this.syncDeletion(row):table === 'settings' || table === 'custom_dict' ? this.setValue(table, row) : this.upsert(table, row);
-                    if (valid) counts[table]++;
-                    else rejected.push({ table, index, key: str(row?.key ?? row?.id, 180) });
+                    if (valid) {
+                        counts[table]++;
+                        if (table === 'scenes' || table === 'chats' || table === 'records') {
+                            const r = roomId(row?.room);
+                            if (r) markTouched(this.canonical(r), table === 'scenes' ? row?.id : row?.sceneId);
+                        } else if (table === 'deletions') {
+                            const r = roomId(row?.room);
+                            if (r) markTouched(this.canonical(r), '');
+                        }
+                    } else rejected.push({ table, index, key: str(row?.key ?? row?.id, 180) });
                 });
             }
             const delayKeys=['likeClickDelayMinRange','likeClickDelayMaxRange'];
@@ -408,8 +568,20 @@ class Archive {
                 if(last) {const other=delayKeys[1-delayKeys.indexOf(last.key)];
                     this.run("INSERT INTO settings VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updatedAt=excluded.updatedAt,author=excluded.author,revision=excluded.revision",other,JSON.stringify(values[last.key]),Date.now(),'desktop',++this.change);}
             }
+            for (const [r, scenes] of touchedScenes) {
+                if (counts.deletions || scenes.has('') || scenes.has('unassigned')) this.invalidateSceneCache(r);
+                else for (const sid of scenes) this.invalidateSceneCache(r, sid);
+            }
         });
-        if (Object.values(counts).some(Boolean)) this.dataVersion++;
+        if (Object.values(counts).some(Boolean)) {
+            this.dataVersion++;
+            if (counts.deletions || counts.custom_dict) this.mutationVersion++;
+            for (const r of touchedRooms) {
+                this.bumpRoom(r);
+                if (this.roomsCache && !this.roomsCache.includes(r)) this.roomsCache = null;
+            }
+            if (counts.deletions) this.roomsCache = null;
+        }
         return { counts, rejected, revision: this.change };
     }
     previewDeletion(spec,options) {return D.publicPlan(D.plan(this,spec,options));}
@@ -419,9 +591,14 @@ class Archive {
             if(expected && JSON.stringify(p.counts)!==JSON.stringify(expected))throw D.fail('待删除数量已变化，请重新预览确认',409);
             if(!Object.values(p.counts).some(Boolean))throw D.fail('没有可删除的记录',409);
             const backupPath=backupDirectory?D.backup(this,p,backupDirectory):null;
-            return {...D.apply(this,p,randomUUID(),'desktop'),backupPath,room:p.room,sceneId:p.sceneId,kind:p.kind};
+            const out = {...D.apply(this,p,randomUUID(),'desktop'),backupPath,room:p.room,sceneId:p.sceneId,kind:p.kind};
+            this.invalidateSceneCache(p.room, p.scope === 'room' ? '' : p.sceneId);
+            return out;
         });
         this.dataVersion++;
+        this.mutationVersion++;
+        this.bumpRoom(result.room);
+        this.roomsCache = null;
         return result;
     }
     syncDeletion(row) {
@@ -467,8 +644,23 @@ class Archive {
         }
         return result;
     }
+    bumpRoom(room) {
+        if (!room) return;
+        this.roomVersions.set(room, (this.roomVersions.get(room) || 0) + 1);
+    }
+    roomVersion(room) {
+        return room ? (this.roomVersions.get(room) || 0) + ':' + this.mutationVersion : this.dataVersion + ':' + this.mutationVersion;
+    }
+    invalidateSceneCache(room, sceneId = '') {
+        if (!room) this.run('DELETE FROM scene_cache');
+        else if (sceneId) this.run('DELETE FROM scene_cache WHERE room=? AND sceneId=?', room, sceneId);
+        else this.run('DELETE FROM scene_cache WHERE room=?', room);
+    }
     rooms() {
-        return this.rows('SELECT room FROM monitored_rooms UNION SELECT DISTINCT room FROM scenes UNION SELECT DISTINCT room FROM chats UNION SELECT DISTINCT room FROM records ORDER BY room').map(row => row.room);
+        if (this.roomsCache) return [...this.roomsCache];
+        const list = this.rows('SELECT room FROM monitored_rooms UNION SELECT DISTINCT room FROM scenes UNION SELECT DISTINCT room FROM chats UNION SELECT DISTINCT room FROM records ORDER BY room').map(row => row.room);
+        this.roomsCache = list;
+        return [...list];
     }
     scenes(room) {
         return this.rows('SELECT payload FROM scenes WHERE room=? ORDER BY startedAt DESC', room).map(dataOf);

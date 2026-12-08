@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.6.5
+// @version      1.6.6
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -706,7 +706,7 @@
     // 3. 模块一：表情增强与直播表情目录（document-start 立即注入拦截器）
     // =========================================================================
     function liveEmojiId(value) {
-        return String(value || '').trim().replace(/^upower_(?=\[UPOWER_)/i, '').replace(/^\[(.*)\]$/, '$1');
+        return String(value || '').trim().replace(/^upower_(?=\[)/i, '').replace(/^\[(.*)\]$/, '$1');
     }
 
     function liveEmojiType(value, imageUrl = '') {
@@ -2147,6 +2147,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
         let timer, scheduledAt = 0, working = false, running = false, delay = 1500, retryAt = 0;
         let revision = 0, boot = '', identity = '';
         let ignoreWatcher = false;
+        let syncEpoch = 0, activeAbort = null;
         const draftKey = entry => 'toolbox.desktopDraft.' + entry.key;
         const remoteKey = entry => 'toolbox.desktopRemote.' + entry.key;
         const pair = () => gmGet(pairingKey, null);
@@ -2158,25 +2159,49 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             Object.assign(state, patch);
             for (const listener of listeners) listener(state);
         }
-        function request(connection, path, payload) {
+        function request(connection, path, payload, epoch = syncEpoch) {
             return new Promise((resolve, reject) => {
+                if (epoch !== syncEpoch) { reject(Error('本次请求已取消')); return; }
                 if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本猫未开启本地网络请求权限')); return; }
-                GM_xmlhttpRequest({
-                    method: payload === undefined ? 'GET' : 'POST',
-                    url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
-                    headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
-                    anonymous: true, timeout: 5000,
-                    data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
-                    onload: response => {
-                        if (response.status === 401) { reject(Error('配对 Token 无效')); return; }
-                        if (response.status < 200 || response.status >= 300) { reject(Error('同步响应 ' + response.status)); return; }
-                        try { resolve(JSON.parse(response.responseText)); }
-                        catch { reject(Error('同步响应无效')); }
-                    },
-                    onerror: () => reject(Error('桌面端离线，本地继续记录')),
-                    ontimeout: () => reject(Error('桌面端连接超时，本地继续记录')),
-                    onabort: () => reject(Error('本次请求已取消'))
-                });
+                let settled = false, handle = null;
+                const finish = (err, val) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(hardTimer);
+                    if (activeAbort === cancel) activeAbort = null;
+                    if (err) reject(err);
+                    else resolve(val);
+                };
+                const cancel = () => {
+                    try { handle?.abort?.(); } catch {}
+                    finish(Error('本次请求已取消'));
+                };
+                activeAbort = cancel;
+                const hardTimer = setTimeout(() => {
+                    try { handle?.abort?.(); } catch {}
+                    finish(Error('桌面端连接超时（脚本猫未返回响应），请确认桌面端已运行且已放行 127.0.0.1'));
+                }, 8000);
+                try {
+                    handle = GM_xmlhttpRequest({
+                        method: payload === undefined ? 'GET' : 'POST',
+                        url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
+                        headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
+                        anonymous: true, timeout: 5000,
+                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
+                        onload: response => {
+                            if (response.status === 401) { finish(Error('配对 Token 无效')); return; }
+                            if (response.status === 403) { finish(Error('本地同步来源被拒绝（403），请升级桌面端与脚本')); return; }
+                            if (response.status < 200 || response.status >= 300) { finish(Error('同步响应 ' + response.status)); return; }
+                            try { finish(null, JSON.parse(response.responseText)); }
+                            catch { finish(Error('同步响应无效')); }
+                        },
+                        onerror: () => finish(Error('桌面端离线，本地继续记录')),
+                        ontimeout: () => finish(Error('桌面端连接超时，本地继续记录')),
+                        onabort: () => finish(Error('本次请求已取消'))
+                    });
+                } catch (error) {
+                    finish(Error('脚本猫网络请求异常：' + String(error?.message || error).slice(0, 80)));
+                }
             });
         }
         const tombstones='desktopDeletions';
@@ -2203,6 +2228,9 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     Math.abs(row.time-f.time)<=(String(key).includes(':local:')&&String(f.key).includes(':local:')?3000:5000)&&
                     (row.uid&&f.uid?String(row.uid)===String(f.uid):goodName(row.user)&&goodName(f.user)&&normName(row.user)===normName(f.user))&&row.text===f.text)return true;
                 return false;
+            }
+            if(t.roomCutoffTime>0&&Number(table==='scenes'?row.startedAt:row.time)<=t.roomCutoffTime){
+                return table==='scenes'?t.kind==='all':t.kind==='all'||table==='chats'&&t.kind==='chat'||table==='records'&&(t.kind==='sc'&&row.kind==='sc'||t.kind==='gifts'&&['gift','guard'].includes(row.kind));
             }
             const same=swapRoom(scene,t.room)===t.sceneId;
             if(table==='scenes')return same&&t.kind==='all';
@@ -2241,6 +2269,13 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         cursorDelete(store.index('roomTime'),IDBKeyRange.bound([room,Math.max(0,time-5000)],[room,time+5000,[]]),r=>matchesDeletion(table,r,t));
                     }
                     continue;
+                }
+                if(t.roomCutoffTime>0){
+                    if(t.kind==='all')cursorDelete(tx.objectStore('scenes').index('roomStart'),IDBKeyRange.bound([room,0],[room,t.roomCutoffTime,[]]),r=>matchesDeletion('scenes',r,t));
+                    for(const table of ['chats','records']){
+                        if(table==='chats'&&t.kind!=='all'&&t.kind!=='chat'||table==='records'&&t.kind==='chat')continue;
+                        cursorDelete(tx.objectStore(table).index('roomTime'),IDBKeyRange.bound([room,0],[room,t.roomCutoffTime,[]]),r=>matchesDeletion(table,r,t));
+                    }
                 }
                 if(t.kind==='all'&&scene!=='unassigned')tx.objectStore('scenes').delete(scene);
                 const range=IDBKeyRange.bound([room,scene,0],[room,scene,t.cutoffTime,[]]);
@@ -2407,9 +2442,9 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             if (result.rejected.length) show({ errors: state.errors + result.rejected.length });
             await pull(connection, true);
         }
-        async function advance(connection) {
-            const status = await request(connection, 'status');
-            if (!same(connection)) return;
+        async function advance(connection, epoch) {
+            const status = await request(connection, 'status', undefined, epoch);
+            if (epoch !== syncEpoch || !same(connection)) return;
             const signature = connection.port + ':' + connection.token;
             const newPair = identity !== signature;
             if (newPair) {
@@ -2418,26 +2453,31 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             if (newPair || boot !== status.boot || revision > status.revision) {
                 boot = status.boot;
                 await pull(connection, true);
+                if (epoch !== syncEpoch || !same(connection)) return;
             }
             await pull(connection);
+            if (epoch !== syncEpoch || !same(connection)) return;
             await sendPendingDeletions(connection);
+            if (epoch !== syncEpoch || !same(connection)) return;
             await sendValues(connection, newPair);
+            if (epoch !== syncEpoch || !same(connection)) return;
             identity = signature;
             let remaining = false;
             if (IS_LIVE_HOST) {
                 const queued = await queuedPage(outbox, 'stamp');
+                if (epoch !== syncEpoch || !same(connection)) return;
                 remaining = queued.length >= batchSize;
                 if (queued.length) {
                     const packet = {};
                     for (const item of queued) (packet[item.table] ||= []).push(item.row);
-                    const result = await request(connection, 'push', packet);
-                    if (!same(connection)) return;
+                    const result = await request(connection, 'push', packet, epoch);
+                    if (epoch !== syncEpoch || !same(connection)) return;
                     await acknowledge(queued);
                     show({ sent: state.sent + queued.length - result.rejected.length, errors: state.errors + result.rejected.length });
                 }
             }
             await pull(connection);
-            if (same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
+            if (epoch === syncEpoch && same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
             delay = remaining ? 120 : 8000;
         }
         const host=()=>!IS_LIVE_HOST || isLiveRoomHostFrame();
@@ -2447,13 +2487,21 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             scheduledAt = 0;
             const connection = pair();
             if (!connection || working || state.migrating) return;
+            const epoch = syncEpoch;
             working = true;
-            try { await advance(connection); retryAt = 0; }
+            try { await advance(connection, epoch); if (epoch === syncEpoch) retryAt = 0; }
             catch (error) {
-                if (same(connection)) show({ text: error.message || '桌面端离线，本地继续记录' });
-                delay = Math.min(45000, Math.max(2500, delay * 2));
-                retryAt = Date.now() + delay;
-            } finally { working = false; schedule(delay); }
+                if (epoch === syncEpoch && same(connection)) {
+                    show({ text: error.message || '桌面端离线，本地继续记录' });
+                    delay = Math.min(45000, Math.max(2500, delay * 2));
+                    retryAt = Date.now() + delay;
+                }
+            } finally {
+                if (epoch === syncEpoch) {
+                    working = false;
+                    schedule(delay);
+                }
+            }
         }
         function schedule(wait) {
             if (!running || !pair() || state.migrating || working) return;
@@ -2462,6 +2510,19 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             if (timer) clearTimeout(timer);
             scheduledAt = next;
             timer = setTimeout(tick, Math.max(0, next - Date.now()));
+        }
+        function kick(message) {
+            syncEpoch++;
+            const abort = activeAbort;
+            activeAbort = null;
+            if (abort) try { abort(); } catch {}
+            working = false;
+            delay = 1500;
+            retryAt = 0;
+            if (timer) { clearTimeout(timer); timer = null; scheduledAt = 0; }
+            if (message !== undefined) show({ text: message });
+            if (!running && host()) attach();
+            if (pair()) schedule(10);
         }
         function attach() {
             if (running || !host()) return;
@@ -2473,10 +2534,12 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             for (const entry of entries) gmWatch(entry.gm, (_key, prev, next, remote) => {
                 if (prev !== next) track(entry, next, remote);
             });
-            gmWatch(pairingKey, () => {
-                retryAt = 0;
-                show({ text: pair() ? '正在连接…' : '等待配对' });
-                schedule(20);
+            gmWatch(pairingKey, (_key, prev, next, remote) => {
+                const changed = prev?.port !== next?.port || prev?.token !== next?.token;
+                if (!remote && !changed) return;
+                const current = pair();
+                if (!remote && current && identity === current.port + ':' + current.token && state.text.startsWith('已连接')) return;
+                kick(current ? '正在连接…' : '等待配对');
             });
             schedule(20);
         }
@@ -2538,6 +2601,8 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             } else await run();
         }
         const dmCache=[],dmNodes=new WeakMap();
+        const normDmText=s=>String(s||'').replace(/upower_(?=\[)/gi,'').trim();
+        const normDmToken=s=>normDmText(s).replace(/^\[(.*)\]$/,'$1').replace(/^(?:UPOWER|UP)_\d+_/i,'').trim().toLowerCase();
         function rememberDanmu(room,parsed){
             const info=parsed?.info;if(!Array.isArray(info))return;
             const parse=x=>{try{return typeof x==='string'?JSON.parse(x):x||{};}catch{return {};}};
@@ -2545,15 +2610,19 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             const id=[data.id_str,data.dmid_str,data.dmid,parsed.dmid,extra.dmid_str,extra.dmid,meta.dmid_str,meta.dmid,extra.id_str,parsed.msg_id].find(x=>x&&String(x)!=='0');
             if(!id)return;
             const now=Date.now();
-            dmCache.push({room:String(room),uid:String(info[2]?.[0]||''),user:String(info[2]?.[1]||''),text:String(info[1]||extra.content||'').trim(),id:String(id),at:now});
+            const text=normDmText(info[1]||extra.content||'');
+            const emote=normDmToken(info[0]?.[13]?.emoticon_unique||extra.emoticon_unique||text);
+            dmCache.push({room:String(room),uid:String(info[2]?.[0]||''),user:String(info[2]?.[1]||''),text,emote,imageOnly:Boolean(info[0]?.[13]?.url||extra.emoticon_unique||Number(extra.dm_type)===1),id:String(id),at:now});
             while(dmCache.length>500||dmCache[0]&&now-dmCache[0].at>10000)dmCache.shift();
         }
         function matchDanmu(room,uid,user,text,row){
-            const previous=row&&dmNodes.get(row);if(previous?.text===text&&previous?.room===room&&previous?.uid===uid)return previous.id;
+            const cleanText=normDmText(text), cleanToken=normDmToken(text);
+            const previous=row&&dmNodes.get(row);if(previous?.text===cleanText&&previous?.room===room&&previous?.uid===uid)return previous.id;
             const now=Date.now(),norm=s=>String(s||'').normalize('NFKC').trim().toLowerCase();
-            const i=dmCache.findIndex(d=>!d.used&&now-d.at<=5000&&d.room===String(room)&&d.text===String(text).trim()&&(d.uid&&uid?d.uid===String(uid):norm(d.user)===norm(user)));
+            const sameText=d=>d.text===cleanText || (cleanToken && (d.imageOnly || /^\[[^\[\]\r\n]{1,150}\]$/.test(cleanText) || /^\[[^\[\]\r\n]{1,150}\]$/.test(d.text)) && (normDmToken(d.text)===cleanToken || d.emote===cleanToken));
+            const i=dmCache.findIndex(d=>!d.used&&now-d.at<=5000&&d.room===String(room)&&sameText(d)&&(d.uid&&uid?d.uid===String(uid):norm(d.user)===norm(user)));
             if(i<0)return '';
-            dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text,id:dmCache[i].id});return dmCache[i].id;
+            dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text:cleanText,id:dmCache[i].id});return dmCache[i].id;
         }
         function card() {
             const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
@@ -2571,23 +2640,26 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 const token = entered.trim();
                 if (!/^[a-f0-9]{64}$/.test(token)) { show({ text: '配对 Token 应为 64 位十六进制字符' }); return; }
                 gmSet(pairingKey, { port, token });
-                retryAt = 0;
-                show({ text: '正在连接…' });
-                schedule(10);
+                kick('正在连接…');
             } }, '设置端口与 Token');
+            const reconnectBtn = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
+                if (!pair() || state.migrating) return;
+                kick('正在连接…');
+            } }, '立即重连');
             const upload = el('button', { type: 'button', className: 'btn btn-sm btn-blue',
                 onClick: () => { void migrate(); } }, '迁移 IndexedDB 历史');
             const disconnect = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
                 gmSet(pairingKey, null);
-                show({ text: '等待配对' });
+                kick('等待配对');
             } }, '解除配对');
             details.append(el('summary', {}, '本地桌面端同步',pill,count), status,
-                el('div', { className: 'desktop-sync-actions' }, bind, upload, disconnect), progress);
+                el('div', { className: 'desktop-sync-actions' }, bind, reconnectBtn, upload, disconnect), progress);
             const render = current => {
                 pill.className='status-pill '+(current.text.startsWith('已连接')?'ok live-dot':pair()?'warn':'');
                 pill.textContent=current.text.startsWith('已连接')?'已连接':pair()?'待连接':'未配对';
                 count.textContent=current.sent+' 条';
                 status.textContent = (pair()?'127.0.0.1:'+pair().port+' · ':'')+current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
+                reconnectBtn.disabled = !pair() || current.migrating;
                 upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
                 upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';
                 disconnect.disabled = !pair() || current.migrating;
@@ -2621,6 +2693,9 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
         function open() {
             if (database) return database;
             database = new Promise((resolve, reject) => {
+                let openSettled = false;
+                const doneOpen = (fn, arg) => { if (openSettled) return; openSettled = true; clearTimeout(openGuard); fn(arg); };
+                const openGuard = setTimeout(() => doneOpen(reject, Error('浏览器本地归档打开超时，请关闭或刷新其他 B 站直播标签页')), 5000);
                 const request = indexedDB.open('bili-toolbox-live-records', 4);
                 request.onupgradeneeded = () => {
                     const db = request.result;
@@ -2643,13 +2718,14 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     const db = request.result;
                     db.onversionchange = () => { db.close(); database = null; };
                     const tombReq=db.transaction(LocalSyncModule.tombstones).objectStore(LocalSyncModule.tombstones).getAll();
-                    tombReq.onsuccess=()=>{LocalSyncModule.rememberTombstones(tombReq.result);resolve(db);};
-                    tombReq.onerror=()=>{db.close();reject(tombReq.error);};
+                    tombReq.onsuccess=()=>{LocalSyncModule.rememberTombstones(tombReq.result);doneOpen(resolve,db);};
+                    tombReq.onerror=()=>{db.close();doneOpen(reject,tombReq.error);};
                 };
-                request.onerror = () => reject(request.error);
+                request.onerror = () => doneOpen(reject, request.error);
                 request.onblocked = () => {
                     chatError = '归档升级受阻，请关闭正在运行旧版脚本的直播标签页';
                     notifyUI('archive');
+                    setTimeout(() => doneOpen(reject, Error('浏览器本地归档升级受阻，请关闭或刷新其他 B 站直播标签页')), 1200);
                 };
             }).catch(error => { database = null; throw error; });
             return database;
@@ -2886,6 +2962,20 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     if (entry !== roomState || epoch !== entry.epoch) return entry;
                     if (status === 1) {
                         const id = room + ':' + startedAt;
+                        const allScenes = await listScenes(room);
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        const matchedPrior = allScenes.find(s => s.id === id) || (prior?.id === id ? prior : null);
+                        const newerScene = allScenes.some(s => s.startedAt > startedAt);
+                        const staleRevival = Boolean(newerScene || (matchedPrior && (
+                            (matchedPrior.endedAt > 0 && now - matchedPrior.endedAt > 600000) ||
+                            (matchedPrior.lastLiveAt > 0 && now - matchedPrior.lastLiveAt > 7200000)
+                        )));
+                        if (staleRevival) {
+                            entry.live = true;
+                            entry.scene = null;
+                            presence = null;
+                            return entry;
+                        }
                         const previousScene = prior?.id === id ? null : prior;
                         if (previousScene && !previousScene.endedAt) {
                             await saveScene({ ...previousScene, endedAt: previousScene.lastLiveAt || now });
@@ -4110,30 +4200,70 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 price: unitCoin,
                 coinType: coinType === 'gold' ? 'gold' : 'silver'
             };
-            if (cleanName) giftCatalogByName.set(cleanName, entry);
             if (entry.id) giftCatalogById.set(entry.id, entry);
+            if (cleanName) {
+                const existing = giftCatalogByName.get(cleanName);
+                if (!existing) {
+                    giftCatalogByName.set(cleanName, entry);
+                } else if (existing.builtin) {
+                    if (existing.price === entry.price && existing.coinType === entry.coinType && !existing.id && entry.id) {
+                        giftCatalogByName.set(cleanName, { ...existing, id: entry.id });
+                    } else if (existing.price !== entry.price && entry.coinType === 'gold') {
+                        giftCatalogByName.set(cleanName, { ...existing, hasVariants: true });
+                    }
+                } else if (existing.price !== entry.price || existing.coinType !== entry.coinType) {
+                    const chosen = existing.coinType === 'gold' && entry.coinType === 'gold'
+                        ? (entry.price < existing.price ? entry : existing)
+                        : (entry.coinType === 'gold' ? entry : existing);
+                    giftCatalogByName.set(cleanName, { ...chosen, ambiguous: true });
+                }
+            }
         }
 
         function ingestGiftConfigData(data) {
             if (!data || typeof data !== 'object') return;
-            const lists = [
-                data.list,
-                data.global_gift?.list,
-                data.room_gift_list?.gold_list,
-                data.room_gift_list?.silver_list,
-                data.activity_list,
-                data.discount_gift_list,
-                data.tab_list?.flatMap?.(t => t?.list || [])
+            const groups = [
+                { arr: data.room_gift_list?.gold_list, fromRoomPanel: true },
+                { arr: data.room_gift_list?.silver_list, fromRoomPanel: true },
+                { arr: data.list, fromRoomPanel: false },
+                { arr: data.global_gift?.list, fromRoomPanel: false },
+                { arr: data.activity_list, fromRoomPanel: false },
+                { arr: data.discount_gift_list, fromRoomPanel: false },
+                { arr: data.tab_list?.flatMap?.(t => t?.list || []), fromRoomPanel: false }
             ];
-            for (const arr of lists) {
+            for (const { arr, fromRoomPanel } of groups) {
                 if (!Array.isArray(arr)) continue;
                 for (const g of arr) {
                     const id = Number(g?.id ?? g?.gift_id);
                     const name = String(g?.name || '').trim();
                     const price = Number(g?.price) || 0;
                     const coinType = String(g?.coin_type || '').toLowerCase() === 'gold' ? 'gold' : 'silver';
-                    if (name) giftCatalogByName.set(name, { id, name, price, coinType });
                     if (Number.isFinite(id) && id > 0) giftCatalogById.set(id, { id, name, price, coinType });
+                    if (!name) continue;
+                    const existing = giftCatalogByName.get(name);
+                    if (!existing) {
+                        giftCatalogByName.set(name, { id, name, price, coinType, fromRoomPanel });
+                    } else if (existing.builtin) {
+                        if (existing.price === price && existing.coinType === coinType && !existing.id && Number.isFinite(id) && id > 0) {
+                            giftCatalogByName.set(name, { ...existing, id });
+                        } else if (coinType === 'gold' && price > 0 && existing.price !== price) {
+                            giftCatalogByName.set(name, { ...existing, hasVariants: true });
+                        }
+                    } else if (fromRoomPanel && !existing.fromRoomPanel) {
+                        const diffGold = existing.coinType === 'gold' && coinType === 'gold' && existing.price > 0 && price > 0 && existing.price !== price;
+                        giftCatalogByName.set(name, { id, name, price, coinType, fromRoomPanel: true, ambiguous: Boolean(existing.ambiguous || diffGold) });
+                    } else if (existing.fromRoomPanel && !fromRoomPanel) {
+                        if (existing.coinType === 'gold' && coinType === 'gold' && existing.price > 0 && price > 0 && existing.price !== price) {
+                            giftCatalogByName.set(name, { ...existing, ambiguous: true });
+                        }
+                    } else if (existing.coinType === 'gold' && coinType === 'gold' && existing.price > 0 && price > 0) {
+                        if (existing.price !== price) {
+                            const chosen = price < existing.price ? { id, name, price, coinType, fromRoomPanel } : existing;
+                            giftCatalogByName.set(name, { ...chosen, ambiguous: true });
+                        }
+                    } else if (coinType === 'gold' && price > 0 && (existing.coinType !== 'gold' || existing.price <= 0)) {
+                        giftCatalogByName.set(name, { id, name, price, coinType, fromRoomPanel, ambiguous: Boolean(existing.ambiguous) });
+                    }
                 }
             }
         }
@@ -4157,13 +4287,13 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
 
         function lookupGiftCatalog(id, name) {
             const numId = Number(id);
-            if (Number.isFinite(numId) && numId > 0 && giftCatalogById.has(numId)) return giftCatalogById.get(numId);
+            if (Number.isFinite(numId) && numId > 0 && giftCatalogById.has(numId)) return { ...giftCatalogById.get(numId), byId: true };
             const key = String(name || '').trim();
             if (!key) return null;
-            if (giftCatalogByName.has(key)) return giftCatalogByName.get(key);
+            if (giftCatalogByName.has(key)) return { ...giftCatalogByName.get(key), byId: false };
             // 兼容限时改名/活动副标题礼物，如「喜欢你（钟意你）」回退匹配「喜欢你」
             const stripped = key.replace(/[（(][^）)]*[）)]\s*$/, '').trim();
-            if (stripped && stripped !== key && giftCatalogByName.has(stripped)) return giftCatalogByName.get(stripped);
+            if (stripped && stripped !== key && giftCatalogByName.has(stripped)) return { ...giftCatalogByName.get(stripped), byId: false };
             return null;
         }
 
@@ -4331,11 +4461,13 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     if (!giftName || /[\x00-\x1f]/.test(giftName)) continue;
 
                     let coinType = catalog?.coinType || (rawCoin > 0 ? 'gold' : 'silver');
+                    const unitLooksTotal = num > 1 && pbUnitCoin > 0 && catalog && (catalog.byId || !catalog.ambiguous) && catalog.price > 0
+                        && pbUnitCoin === catalog.price * num;
                     let totalCoin = pbTotalCoin > 0 && pbUnitCoin > 0
-                        ? Math.max(pbTotalCoin, pbUnitCoin * num)
-                        : (pbTotalCoin > 0 ? pbTotalCoin : pbUnitCoin * num);
-                    // 若协议只传了单价（如薯条×10传了100），按数量乘以单价修正总价
-                    if (num > 1 && catalog?.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
+                        ? Math.max(pbTotalCoin, unitLooksTotal ? pbUnitCoin : pbUnitCoin * num)
+                        : (pbTotalCoin > 0 ? pbTotalCoin : (unitLooksTotal ? pbUnitCoin : pbUnitCoin * num));
+                    // 若协议只传了单价（如薯条×10传了100），仅在无单价且目录非歧义时按数量乘以单价修正总价
+                    if (num > 1 && pbUnitCoin <= 0 && catalog && (catalog.byId || !catalog.ambiguous) && catalog.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
                         totalCoin = catalog.price * num;
                     }
                     if (totalCoin <= 0 && catalog && catalog.coinType === 'gold' && catalog.price > 0) {
@@ -4362,6 +4494,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         medalLevel: resolvedBadge.medalLevel || 0,
                         medalGuard: resolvedBadge.medalGuard || 0,
                         guardLevel: resolvedBadge.guardLevel || 0,
+                        giftId: Number(giftId) || 0,
                         text: giftName,
                         quantity: num,
                         coinType,
@@ -4528,6 +4661,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     medalGuard: badge.medalGuard,
                     guardLevel: badge.guardLevel,
                     text, quantity,
+                    giftId: Number(data.gift_id ?? data.giftId) || 0,
                     coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true
                 };
             }
@@ -4559,9 +4693,11 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     : (catalog && catalog.coinType === 'gold' && catalog.price > 0 ? catalog.price * quantity : 0));
             // 防止 B站部分批量/连击包 total_coin 只返回单件价格（如薯条×10 返回 100 金瓜子）导致少乘数量
             if (quantity > 1) {
-                if (unitCoin > 0 && totalCoin > 0 && totalCoin < unitCoin * quantity && totalCoin === unitCoin) {
-                    totalCoin = unitCoin * quantity;
-                } else if (catalog && catalog.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
+                if (unitCoin > 0) {
+                    if (totalCoin > 0 && totalCoin < unitCoin * quantity && totalCoin === unitCoin) {
+                        totalCoin = unitCoin * quantity;
+                    }
+                } else if (catalog && (catalog.byId || !catalog.ambiguous) && catalog.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
                     totalCoin = catalog.price * quantity;
                 }
             }
@@ -4603,6 +4739,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 medalGuard: badge.medalGuard,
                 guardLevel: badge.guardLevel,
                 text, quantity,
+                giftId: Number(data.giftId ?? data.gift_id) || 0,
                 coinType, price, bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId
             };
         }
@@ -4617,6 +4754,17 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     tx.oncomplete = () => { LocalSyncModule.success(); resolve(); };
                     tx.onabort = () => reject(tx.error);
                     const store = tx.objectStore('records');
+                    const outboxStore = tx.objectStore(LocalSyncModule.outbox);
+                    const isDomGiftRow = r => r?.kind === 'gift' && (r.source === 'dom' || /\|gift\|(?:dom|banner)\|/.test(String(r.key || '')));
+                    const sameGiftRow = (a, b) => {
+                        if (!a || !b || a.kind !== 'gift' || b.kind !== 'gift') return false;
+                        if (String(a.text || '').trim().toLowerCase() !== String(b.text || '').trim().toLowerCase()) return false;
+                        if (Math.max(1, Number(a.quantity) || 1) !== Math.max(1, Number(b.quantity) || 1)) return false;
+                        const ua = String(a.uid || '').trim(), ub = String(b.uid || '').trim();
+                        if (ua && ua !== '0' && ub && ub !== '0') return ua === ub;
+                        const na = String(a.user || '').trim().toLowerCase(), nb = String(b.user || '').trim().toLowerCase();
+                        return Boolean(na && na === nb);
+                    };
                     function commit(row) { LocalSyncModule.guard(tx,'records',row,()=>{store.put(row);LocalSyncModule.enqueue(tx,'records',row);}); }
                     for (const item of tagged) {
                         const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
@@ -4632,6 +4780,28 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                                 } else {
                                     commit({...GuardMerge.mergeGuard(existing,record),key:record.key});
                                 }
+                            };
+                        } else if (record.kind === 'gift' && store.indexNames.contains('roomKindTime')) {
+                            const incomingDom = isDomGiftRow(record);
+                            const range = IDBKeyRange.bound([room, 'gift', record.time - 10000, ''], [room, 'gift', record.time + 10000, '\uffff']);
+                            const req = store.index('roomKindTime').openCursor(range);
+                            let skip = false;
+                            req.onsuccess = () => {
+                                const cursor = req.result;
+                                if (!cursor) {
+                                    if (!skip) commit(record);
+                                    return;
+                                }
+                                const other = cursor.value;
+                                if (other.key !== record.key && sameGiftRow(record, other)) {
+                                    if (incomingDom && !isDomGiftRow(other)) {
+                                        skip = true;
+                                    } else if (!incomingDom && isDomGiftRow(other)) {
+                                        cursor.delete();
+                                        outboxStore.delete(['records', other.key]);
+                                    }
+                                }
+                                cursor.continue();
                             };
                         } else {
                             commit(record);
@@ -5023,7 +5193,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     domSeenNodes.add(row);
                     const parsed = parseDomGiftRow(id, row);
                     if (!parsed) return;
-                    setTimeout(() => commitDomGiftRecord(id, parsed), 500);
+                    setTimeout(() => commitDomGiftRecord(id, parsed), connected.get(id) ? 2500 : 500);
                 };
 
                 domObserver = new MutationObserver(mutations => {
@@ -5053,7 +5223,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     const timer = setTimeout(() => {
                         bannerPendingTimers.delete(key);
                         commitDomGiftRecord(id, parsed);
-                    }, 750);
+                    }, connected.get(id) ? 2500 : 750);
                     bannerPendingTimers.set(key, { timer, parsed });
                 };
                 domBannerObserver = new MutationObserver(scheduleBannerCheck);
@@ -5116,13 +5286,14 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             const currentPrice = Number(next.price);
             const qty = Math.max(1, Number(next.quantity) || 1);
             const baseName = String(next.text || '').split('→')[0].trim();
-            const catalog = lookupGiftCatalog(0, baseName);
+            const catalog = lookupGiftCatalog(next.giftId || 0, baseName);
             if (catalog && catalog.coinType === 'gold' && catalog.price > 0) {
                 const singleYuan = Math.round(catalog.price / 10) / 100;
                 const totalYuan = Math.round((catalog.price * qty) / 10) / 100;
-                // 修正此前无价或只算了单价（如薯条×10记成0.1元）的旧礼物记录
+                const canScaleLegacy = catalog.byId || (!catalog.ambiguous && (catalog.builtin || !catalog.hasVariants));
+                // 修正此前无价或只算了单价（如薯条×10记成0.1元）的旧礼物记录，绝不对同名高价活动礼物误翻倍
                 if (!Number.isFinite(currentPrice) || currentPrice <= 0 ||
-                    (qty > 1 && Math.abs(currentPrice - singleYuan) < 0.001 && totalYuan > currentPrice)) {
+                    (canScaleLegacy && qty > 1 && Math.abs(currentPrice - singleYuan) < 0.001 && totalYuan > currentPrice)) {
                     next = {
                         ...next,
                         coinType: 'gold',
@@ -7593,7 +7764,8 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
 .timeline-dialog .card-sub { margin: 0; }
 .timeline-list { overflow: auto; min-height: 64px; overscroll-behavior: contain; }
 .timeline-item { padding: 8px 2px; border-bottom: 1px solid var(--border); }
-.timeline-detail { margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.timeline-detail { margin-top: 5px; white-space: pre-wrap; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+.timeline-detail .feed-emote { height: 28px; max-width: 72px; vertical-align: middle; object-fit: contain; }
 .wrap[data-theme="dark"] .timeline-dialog { background: #1b2233; color: #e2e8f0; }
 .warning-pill { color: #914700; background: #fef3c7; }
 .dm-win-foot { flex-wrap: wrap; }
@@ -9193,9 +9365,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                     el('div', { className: 'rec-user-row' },
                         ...buildUserBadgeNodes(item),
                         userTimelineButton(item, 'rec-user', recordsRoom),
-                        item.uid ? el('span', { className: 'rec-uid',
-                            title: item.uidInferred ? '根据同房间本次会话的昵称或配对记录补全' : undefined
-                        }, `UID${item.uid}${item.uidInferred ? '（补全）' : ''}`) : null
+                        item.uid ? el('span', { className: 'rec-uid' }, `UID${item.uid}`) : null
                     ),
                     isSc
                         ? el('div', { className: 'rec-sc-bubble' }, item.text || '（无文字）')
@@ -9735,7 +9905,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                         item.possibleDuplicate ? el('span', { className: 'rec-pill warning-pill' }, '疑似重复') : null,
                         el('time', { className: 'rec-time', datetime: new Date(item.time).toISOString() }, formatCompactDateTime(item.time))
                     ),
-                    el('div', { className: 'timeline-detail' }, item.text || '（无文字）', quantity),
+                    el('div', { className: 'timeline-detail' }, ...(item.kind === 'chat' ? renderDanmakuContent(item) : [item.text || '（无文字）', quantity])),
                     Number(item.price) > 0 ? el('div', { className: 'card-sub' },
                         (item.kind === 'guard' && item.priceExact === false ? '标价 ' : '') + formatYuan(Number(item.price))) : null
                 );
@@ -11363,10 +11533,13 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 img.addEventListener('error', () => img.replaceWith(document.createTextNode(fallback)), { once: true });
                 return img;
             }
-            const text = String(record.text || '');
-            const imageCode = pending.some(emoji => [emoji.id, emoji.rawName, emoji.fullName, ...(!emoji.rawName&&!emoji.fullName?[emoji.name]:[])]
+            const text = String(record.text || '').replace(/upower_(?=\[)/gi, '');
+            const bareEmoteCode = !text.includes('[') && Boolean(liveEmojiType(text));
+            const imageCode = bareEmoteCode || pending.some(emoji => [emoji.id, emoji.rawName, emoji.fullName, ...(!emoji.rawName&&!emoji.fullName?[emoji.name]:[])]
                 .filter(Boolean).some(label => liveEmojiName(label) === liveEmojiName(text)));
-            const tokens = imageCode && !text.includes('[') ? [{ 0: text, index: 0 }] : text.matchAll(/\[[^\[\]\r\n]{1,150}\]/g);
+            const tokens = imageCode && !text.includes('[')
+                ? [{ 0: text, index: 0 }]
+                : text.matchAll(/(?:room|official|emoji|sys|default|common|general)_\d+(?:_\d+)*|\[[^\[\]\r\n]{1,150}\]/gi);
             let end = 0;
             for (const match of tokens) {
                 nodes.push(document.createTextNode(text.slice(end, match.index)));
@@ -11380,7 +11553,15 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
                 } else {
                     const catalog = EmoteModule.lookupLiveEmoji({ id: tokenId, name: token });
                     if (catalog?.image) nodes.push(icon(catalog, token));
-                    else nodes.push(document.createTextNode(token));
+                    else {
+                        const fallbackImg = (record.imageOnly || bareEmoteCode) && pending.length === 1 ? pending[0] : null;
+                        if (fallbackImg) {
+                            used.add(fallbackImg);
+                            nodes.push(icon(fallbackImg, displayEmojiName(fallbackImg.name || token) || token));
+                        } else {
+                            nodes.push(document.createTextNode(displayEmojiName(token) || token));
+                        }
+                    }
                 }
                 end = match.index + token.length;
             }

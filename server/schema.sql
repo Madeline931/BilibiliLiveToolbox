@@ -1,6 +1,8 @@
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
+PRAGMA cache_size = -32768;
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS scenes (
   id TEXT PRIMARY KEY, room TEXT NOT NULL, startedAt INTEGER NOT NULL,
@@ -24,6 +26,9 @@ CREATE TABLE IF NOT EXISTS anchor_history (room TEXT PRIMARY KEY, uid TEXT NOT N
 CREATE INDEX IF NOT EXISTS anchor_history_uid ON anchor_history(uid);
 CREATE TABLE IF NOT EXISTS anchor_uid_history (uid TEXT PRIMARY KEY, anchorName TEXT NOT NULL DEFAULT '', lastUsedAt INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chats_room_uid_time ON chats(room, uid, time, key);
+CREATE INDEX IF NOT EXISTS chats_uid_time ON chats(uid, time, key);
+CREATE INDEX IF NOT EXISTS chats_time_key ON chats(time, key);
+CREATE INDEX IF NOT EXISTS chats_stats_idx ON chats(room, sceneId, guardLevel, uid, user, time);
 
 CREATE TABLE IF NOT EXISTS records (
   key TEXT PRIMARY KEY, room TEXT NOT NULL, sceneId TEXT NOT NULL, time INTEGER NOT NULL,
@@ -35,6 +40,9 @@ CREATE INDEX IF NOT EXISTS records_room_scene_time ON records(room, sceneId, tim
 CREATE INDEX IF NOT EXISTS records_room_uid_time ON records(room, uid, time, key);
 CREATE INDEX IF NOT EXISTS records_room_kind_time ON records(room, kind, time, key);
 CREATE INDEX IF NOT EXISTS records_combo ON records(room, json_extract(payload,'$.comboId')) WHERE kind='gift';
+CREATE INDEX IF NOT EXISTS records_uid_time ON records(uid, time, key);
+CREATE INDEX IF NOT EXISTS records_time_key ON records(time, key);
+CREATE INDEX IF NOT EXISTS records_stats_idx ON records(room, sceneId, kind, price, time);
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value)), updatedAt INTEGER NOT NULL,
@@ -69,3 +77,14 @@ CREATE INDEX IF NOT EXISTS deletion_keys_id ON deletion_keys(deletionId);
 -- Persistent key aliases for merged guard purchase packets (not user deletions).
 CREATE TABLE IF NOT EXISTS guard_aliases (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS guard_aliases_target ON guard_aliases(canonical);
+
+-- Persistent statistics & rank cache for finished scenes.
+CREATE TABLE IF NOT EXISTS scene_cache (
+  cacheKey TEXT PRIMARY KEY,
+  room TEXT NOT NULL,
+  sceneId TEXT NOT NULL,
+  dictHash TEXT NOT NULL,
+  sceneRev INTEGER NOT NULL,
+  payload TEXT NOT NULL CHECK(json_valid(payload))
+);
+CREATE INDEX IF NOT EXISTS scene_cache_room ON scene_cache(room, sceneId);

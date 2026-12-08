@@ -6,6 +6,7 @@ const {win32:path}=require('node:path');
 const RUN_KEY='HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const RUN_VALUE='BilibiliLiveToolbox';
 const EXE_NAME='bilibili-live-toolbox.exe';
+const STATUS_TTL=60000;
 const unsupported=()=>({supported:false,enabled:false,path:'',message:'未检测到桌面版 EXE，请使用 Bilibili Live Toolbox 桌面版开启开机自启。'});
 function defaultExecutor(file,args,options){
     return new Promise(resolve=>execFile(file,args,{...options,encoding:'buffer'},(error,stdout,stderr)=>
@@ -43,6 +44,7 @@ class Autostart {
         this.execute=options.executor??defaultExecutor;
         this.isFile=options.isFile??isFile;
         this.pending=Promise.resolve();
+        this.now=options.now??Date.now;this.cache=null;
     }
     resolveExe(){
         if(this.platform!=='win32')return '';
@@ -88,26 +90,41 @@ class Autostart {
         const result=await this.run(['delete',RUN_KEY,'/v',RUN_VALUE,'/f']);
         if(result.status!==0)throw Error('关闭 Windows 开机自启失败');
     }
-    status(){return this.serial(async()=>{
-        const exe=this.resolveExe();if(!exe)return unsupported();
-        const values=await this.read();return {supported:true,enabled:values!==null,path:exe};
+    cacheStatus(value){
+        this.cache={value:{...value},at:this.now()};
+        return {...value};
+    }
+    status({fresh=false}={}){return this.serial(async()=>{
+        const exe=this.resolveExe();
+        if(!exe)return this.cacheStatus(unsupported());
+        const age=this.cache?this.now()-this.cache.at:Infinity;
+        if(!fresh&&this.cache?.value.path===exe&&age>=0&&age<STATUS_TTL)return {...this.cache.value};
+        this.cache=null;
+        const values=await this.read();
+        return this.cacheStatus({supported:true,enabled:values!==null,path:exe});
     });}
     setEnabled(enabled){return this.serial(async()=>{
         if(typeof enabled!=='boolean')throw Object.assign(Error('enabled 必须是布尔值'),{status:400});
+        this.cache=null;
         const exe=this.resolveExe();
-        if(!exe)return unsupported();
+        if(!exe)return this.cacheStatus(unsupported());
         const current=await this.read();
         if(enabled){if(!current?.some(v=>sameCommand(v,startupCommand(exe))))await this.write(exe);}
         else if(current!==null)await this.remove();
         const after=await this.read();
         if(enabled?!after?.some(v=>sameCommand(v,startupCommand(exe))):after!==null)throw Error('开机自启注册表验证失败');
-        return {supported:true,enabled,path:exe};
+        return this.cacheStatus({supported:true,enabled,path:exe});
     });}
     reconcile(){return this.serial(async()=>{
-        const exe=this.resolveExe();if(!exe)return unsupported();
-        const values=await this.read();
-        if(values!==null&&!values.some(v=>sameCommand(v,startupCommand(exe))))await this.write(exe);
-        return {supported:true,enabled:values!==null,path:exe};
+        this.cache=null;
+        const exe=this.resolveExe();if(!exe)return this.cacheStatus(unsupported());
+        let values=await this.read();
+        if(values!==null&&!values.some(v=>sameCommand(v,startupCommand(exe)))){
+            await this.write(exe);
+            values=await this.read();
+            if(!values?.some(v=>sameCommand(v,startupCommand(exe))))throw Error('开机自启路径修复验证失败');
+        }
+        return this.cacheStatus({supported:true,enabled:values!==null,path:exe});
     });}
 }
-module.exports={Autostart,RUN_KEY,RUN_VALUE,startupCommand,registryValues,sameCommand};
+module.exports={Autostart,STATUS_TTL,RUN_KEY,RUN_VALUE,startupCommand,registryValues,sameCommand};

@@ -8,6 +8,7 @@ const fail = (message, status=400) => Object.assign(Error(message), {status});
 const validId = value => /^[1-9]\d{0,17}$/.test(String(value||''));
 const validTime = value => Number.isSafeInteger(Number(value)) && Number(value)>0 && Number(value)<=MAX_TIME;
 const clean = value => String(value||'').normalize('NFKC').trim().toLowerCase();
+const cleanChatText = value => String(value||'').replace(/upower_(?=\[)/gi,'').trim();
 const validName = value => value && value!=='未知用户' && !/[*＊]{2,}/.test(value);
 const localKey = key => String(key).includes(':local:');
 const samePerson = (a,b) => a.uid && b.uid ? String(a.uid)===String(b.uid) : validName(a.user)&&validName(b.user)&&clean(a.user)===clean(b.user);
@@ -32,23 +33,37 @@ function deleted(a,table,row,keys=[]) {
                 const prior=details(t).row;
                 if(prior && (localKey(row.key)||localKey(t.targetKey)) &&
                     (localKey(row.key)&&localKey(t.targetKey)?Math.abs(row.time-prior.time)<=3000:true) &&
-                    row.text===prior.text && samePerson(row,prior))return true;
+                    cleanChatText(row.text)===cleanChatText(prior.text) && samePerson(row,prior))return true;
             }
         }
     }
     const sceneId=scope==='scene'?row.id:row.sceneId;
     const time=scope==='scene'?row.startedAt:row.time;
-    const relevant = a.rows("SELECT * FROM deletions WHERE room=? AND scope='scene' AND (sceneId=? OR (?='unassigned' AND rangeFrom>0 AND rangeFrom<=? AND rangeTo>=?))",room,sceneId||'unassigned',sceneId||'unassigned',time,time);
-    return relevant.some(t=>scope==='scene'?t.kind==='all'&&t.sceneId===sceneId:t.cutoffTime>=time&&kindCovers(t.kind,table,row));
+    // Optional finite room cutoff on the standard unassigned scene marker
+    // catches older offline-only browser scenes in the same indexed lookup.
+    const relevant = a.rows("SELECT * FROM deletions WHERE room=? AND scope='scene' AND (sceneId=? OR (?='unassigned' AND rangeFrom>0 AND rangeFrom<=? AND rangeTo>=?) OR (sceneId='unassigned' AND json_extract(details,'$.roomCutoffTime')>=?))",room,sceneId||'unassigned',sceneId||'unassigned',time,time,time);
+    return relevant.some(t=>{
+        if(t.sceneId==='unassigned'&&Number(details(t).roomCutoffTime||0)>=time)return scope==='scene'?t.kind==='all':kindCovers(t.kind,table,row);
+        // The extra room-cutoff candidate must not escape its time boundary.
+        if(t.sceneId!==sceneId&&!(sceneId==='unassigned'&&t.rangeFrom>0&&time>=t.rangeFrom&&time<=t.rangeTo))return false;
+        return scope==='scene'?t.kind==='all'&&t.sceneId===sceneId:t.cutoffTime>=time&&kindCovers(t.kind,table,row);
+    });
 }
 
 function plan(a,spec,{remote=false,allowActive=false}={}) {
     if(!spec || !validId(spec.room)) throw fail('请选择有效房间');
-    const room=a.canonical(String(spec.room)), scope=spec.scope, kind=spec.kind;
+    const room=a.canonical(String(spec.room)), scope=spec.scope, kind=spec.kind??(scope==='room'?'all':undefined);
     const now=Date.now();
     const selected={};
     let sceneId='',targetKey='',cutoffTime=now, scene=null,row=null,rangeFrom=0,rangeTo=0;
-    if(scope==='scene'){
+    if(scope==='room'){
+        if(remote)throw fail('脚本猫不支持整房删除');
+        if(!['all','chat','gifts','sc'].includes(kind))throw fail('无效删除类型');
+        if(kind==='all'&&!allowActive&&a.scenes(room).some(scene=>a.active(scene,now)))throw fail('该房间有正在直播或近期同步中的场次，请先暂停双端采集并等待下播，或改用单场分类清空',409);
+        if(kind==='all')selected.scenes={where:'room=?',args:[room]};
+        if(kind==='all'||kind==='chat')selected.chats={where:'room=?',args:[room]};
+        if(kind!=='chat')selected.records={where:'room=?'+(kind==='gifts'?" AND kind IN ('gift','guard')":kind==='sc'?" AND kind='sc'":''),args:[room]};
+    }else if(scope==='scene'){
         if(!['all','chat','gifts','sc'].includes(kind))throw fail('无效删除类型');
         const input=String(spec.sceneId||'');
         if(input==='unassigned')sceneId=input;
@@ -92,8 +107,9 @@ function plan(a,spec,{remote=false,allowActive=false}={}) {
     }else throw fail('无效删除范围');
     const count=(table,extra='')=>selected[table]?a.one('SELECT COUNT(*) AS n FROM '+table+' WHERE '+selected[table].where+extra,...selected[table].args).n:0;
     const counts={chats:count('chats'),gifts:count('records'," AND kind='gift'"),guards:count('records'," AND kind='guard'"),sc:count('records'," AND kind='sc'"),scenes:count('scenes')};
-    const name=scene?.anchorName||a.one('SELECT anchorName FROM anchor_history WHERE room=?',room)?.anchorName||'';
-    return {scope,room,sceneId,kind:scope==='chat'?'chat':scope==='record'?(row.kind==='sc'?'sc':'gifts'):kind,targetKey,cutoffTime,rangeFrom,rangeTo,selected,counts,scene,row,anchorName:name};
+    const watched=a.one('SELECT anchorName FROM monitored_rooms WHERE room=?',room);
+    const name=scene?.anchorName||a.one('SELECT anchorName FROM anchor_history WHERE room=?',room)?.anchorName||watched?.anchorName||a.scenes(room)[0]?.anchorName||'';
+    return {scope,room,sceneId,kind:scope==='chat'?'chat':scope==='record'?(row.kind==='sc'?'sc':'gifts'):kind,targetKey,cutoffTime,rangeFrom,rangeTo,selected,counts,scene,row,anchorName:name,...(scope==='room'?{watched:!!watched}:{})};
 }
 
 function backup(a,p,directory) {
@@ -126,9 +142,33 @@ function backup(a,p,directory) {
 
 // Must run inside Archive.atomic. Exact keys supplement scene cutoff rules when a replay was reclassified or retimestamped.
 function apply(a,p,id,author) {
-    const at=Date.now();
-    a.run('INSERT INTO deletions (id,scope,room,sceneId,kind,targetKey,cutoffTime,deletedAt,author,revision,rangeFrom,rangeTo,details) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        id,p.scope,p.room,p.sceneId,p.kind,p.targetKey,p.cutoffTime,at,author,++a.change,p.rangeFrom,p.rangeTo,JSON.stringify(p.scope==='chat'?{row:p.row}:{}));
+    const at=Date.now();let effectiveCutoff=p.cutoffTime;
+    const marker=(markerId,scope,sceneId,kind,cutoff,from=0,to=0,target='',detail={})=>a.run(
+        'INSERT INTO deletions (id,scope,room,sceneId,kind,targetKey,cutoffTime,deletedAt,author,revision,rangeFrom,rangeTo,details) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        markerId,scope,p.room,sceneId,kind,target,cutoff,at,author,++a.change,from,to,JSON.stringify(detail));
+    if(p.scope==='room'){
+        // Expand to the existing scene protocol; never store a room scope in
+        // the CHECK-constrained table. Include orphan scene IDs and unassigned.
+        const sceneMap=new Map(a.scenes(p.room).map(scene=>[scene.id,scene]));
+        const times=a.rows("SELECT sceneId,MIN(time) AS first,MAX(time) AS last FROM (SELECT sceneId,time FROM chats WHERE room=? UNION ALL SELECT sceneId,time FROM records WHERE room=?) GROUP BY sceneId",p.room,p.room);
+        const timeMap=new Map(times.map(row=>[row.sceneId||'unassigned',row]));
+        const ids=new Set([...sceneMap.keys(),...timeMap.keys()]);
+        ids.delete('unassigned');ids.delete('');
+        for(const sceneId of ids){
+            const scene=sceneMap.get(sceneId),bounds=timeMap.get(sceneId);
+            const parsed=Number(String(sceneId).slice(String(sceneId).indexOf(':')+1));
+            const from=scene?.startedAt||(validTime(parsed)?parsed:bounds?.first)||0;
+            const to=scene?(scene.endedAt||Math.min(MAX_TIME,Math.max(scene.lastLiveAt||from,from)+60000)):(bounds?.last||from);
+            marker(randomUUID(),'scene',sceneId,p.kind,MAX_TIME,from,Math.max(from,to));
+        }
+        // The root marker also owns all exact deleted keys. A finite cutoff
+        // deliberately permits later unassigned data and future broadcasts.
+        const cutoff=Math.max(at,timeMap.get('unassigned')?.last||0);
+        effectiveCutoff=cutoff;
+        marker(id,'scene','unassigned',p.kind,cutoff,0,0,'',{roomCutoffTime:at});
+    }else{
+        marker(id,p.scope,p.sceneId,p.kind,p.cutoffTime,p.rangeFrom,p.rangeTo,p.targetKey,p.scope==='chat'?{row:p.row}:{});
+    }
     if(p.selected.chats){
         const {where,args}=p.selected.chats;
         a.run("INSERT OR IGNORE INTO deletion_keys SELECT 'chat',key,? FROM chats WHERE "+where,id,...args);
@@ -142,7 +182,7 @@ function apply(a,p,id,author) {
     }
     // Send bounded exact-key pages as well as the scope marker: a browser copy
     // can have a different scene assignment or timestamp, especially for DOM aliases.
-    if(p.scope==='scene'){
+    if(p.scope==='scene'||p.scope==='room'){
         let scope='',keys=[];
         const flush=()=>{
             if(!keys.length)return;
@@ -157,14 +197,14 @@ function apply(a,p,id,author) {
         flush();
     }
     for(const [table,{where,args}] of Object.entries(p.selected))a.run('DELETE FROM '+table+' WHERE '+where,...args);
-    return {id,counts:p.counts,cutoffTime:p.cutoffTime};
+    return {id,counts:p.counts,cutoffTime:effectiveCutoff};
 }
 function publicPlan(p) {
     const {selected,...safe}=p;return safe;
 }
 function wire(a,t){
     const d=details(t);
-    return {...t,details:undefined,fingerprint:d.row?{key:d.row.key,time:d.row.time,uid:d.row.uid,user:d.row.user,text:d.row.text}:null,
+    return {...t,details:undefined,...(validTime(d.roomCutoffTime)?{roomCutoffTime:d.roomCutoffTime}:{}),fingerprint:d.row?{key:d.row.key,time:d.row.time,uid:d.row.uid,user:d.row.user,text:d.row.text}:null,
         aliases:aliases(a,t.room),targetKeys:t.scope!=='scene'?(d.targetKeys||a.rows('SELECT targetKey FROM deletion_keys WHERE deletionId=?',t.id).map(x=>x.targetKey)):[]};
 }
 function rehome(a,alias,room) {

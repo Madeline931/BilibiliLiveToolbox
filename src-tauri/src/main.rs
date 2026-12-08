@@ -130,6 +130,12 @@ fn executable() -> std::io::Result<PathBuf> {
 }
 
 fn autostart_request(enabled:Option<bool>)->Option<serde_json::Value>{
+    autostart_request_inner(enabled,false)
+}
+fn autostart_request_fresh()->Option<serde_json::Value>{
+    autostart_request_inner(None,true)
+}
+fn autostart_request_inner(enabled:Option<bool>,fresh:bool)->Option<serde_json::Value>{
     let root=std::env::var_os("TOOLBOX_DATA_DIR").map(PathBuf::from).or_else(||
         std::env::var_os("LOCALAPPDATA").or_else(||std::env::var_os("USERPROFILE")).map(|p|PathBuf::from(p).join("BilibiliLiveToolbox")))?;
     let token=std::fs::read_to_string(root.join("sync-token")).ok()?;
@@ -140,8 +146,9 @@ fn autostart_request(enabled:Option<bool>)->Option<serde_json::Value>{
     stream.set_read_timeout(Some(Duration::from_secs(12))).ok()?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
     let method=if enabled.is_some(){"POST"}else{"GET"};
+    let endpoint=if fresh&&enabled.is_none(){"/api/autostart?fresh=1"}else{"/api/autostart"};
     let body=enabled.map(|v|format!("{{\"enabled\":{v}}}")).unwrap_or_default();
-    write!(stream,"{} /api/autostart HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-Toolbox-Token: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",method,port(),token,body.len(),body).ok()?;
+    write!(stream,"{} {} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-Toolbox-Token: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",method,endpoint,port(),token,body.len(),body).ok()?;
     let mut bytes=Vec::new();stream.take(65536).read_to_end(&mut bytes).ok()?;
     let text=String::from_utf8(bytes).ok()?;
     let (head,body)=text.split_once("\r\n\r\n")?;
@@ -165,6 +172,8 @@ fn main() {
         .manage(Backend::new(None))
         .manage(AtomicBool::new(false))
         .setup(move |app| {
+            let backend_ready=Arc::new(AtomicBool::new(false));
+            let tray_ready=backend_ready.clone();
             let tray_result=(|| -> Result<(),Box<dyn std::error::Error>> {
             let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)
                 .map_err(|e| std::io::Error::other(format!("tray menu: {e}")))?;
@@ -188,11 +197,11 @@ fn main() {
                         std::thread::spawn(move||{
                             let Ok(_guard)=lock.lock()else{return};
                             let _=item.set_enabled(false);
-                            let status=autostart_request(None);
+                            let status=autostart_request_fresh();
                             if let Some(current)=status.as_ref().filter(|v|v.get("supported").and_then(|x|x.as_bool())==Some(true)){
                                 let desired=!current.get("enabled").and_then(|v|v.as_bool()).unwrap_or(false);
                                 if let Some(result)=autostart_request(Some(desired)){update_autostart_menu(&item,Some(result));}
-                                else{update_autostart_menu(&item,autostart_request(None));let _=item.set_text("开机自启（设置失败，请在联动设置重试）");}
+                                else{update_autostart_menu(&item,autostart_request_fresh());let _=item.set_text("开机自启（设置失败，请在联动设置重试）");}
                             }else{update_autostart_menu(&item,status);}
                         });
                     },
@@ -208,11 +217,16 @@ fn main() {
                 tray = tray.icon(icon);
             }
             tray.build(app)?;
-            std::thread::spawn(move||loop{
-                if let Ok(_guard)=task_lock.try_lock(){
-                    update_autostart_menu(&startup,autostart_request(None));
+            std::thread::spawn(move||{
+                // The sidecar ready callback signals us only after the server
+                // is listening. No premature one-minute initialization delay.
+                while !tray_ready.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(200));}
+                loop{
+                    if let Ok(_guard)=task_lock.try_lock(){
+                        update_autostart_menu(&startup,autostart_request(None));
+                    }
+                    std::thread::sleep(Duration::from_secs(60));
                 }
-                std::thread::sleep(Duration::from_secs(5));
             });
             Ok(())
             })();
@@ -254,6 +268,7 @@ fn main() {
                     } else { eprintln!("Startup failed: {message}"); }
                 };
                 let ready = || {
+                    backend_ready.store(true,Ordering::Release);
                     if let Some(w)=&window {let _=w.navigate(url().parse().unwrap());}else if !silent_effective{browser();}
                 };
                 if health(){ready();return;}

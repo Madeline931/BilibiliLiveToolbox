@@ -62,6 +62,7 @@ class Queries {
         this.archive = archive;
         this.wordCache = new Map();
         this.rankCache = new Map();
+        this.statsCache = new Map();
         this.dictRevision = '';
     }
     dictionary() {
@@ -71,6 +72,8 @@ class Queries {
             this.dictRevision = revision;
             words.compileCustomDict(...dictKeys.map(key => dict[key]));
             this.wordCache.clear();
+            this.rankCache.clear();
+            this.statsCache.clear();
         }
         return dict;
     }
@@ -78,7 +81,7 @@ class Queries {
         if (row.imageOnly || !row.text) return [];
         if (this.wordCache.has(row.text)) return this.wordCache.get(row.text);
         const result = words.extractWords(row.text);
-        if (this.wordCache.size >= 20000) this.wordCache.delete(this.wordCache.keys().next().value);
+        if (this.wordCache.size >= 60000) this.wordCache.delete(this.wordCache.keys().next().value);
         this.wordCache.set(row.text, result);
         return result;
     }
@@ -132,15 +135,44 @@ class Queries {
         return ranked;
     }
     stats(params, now = Date.now()) {
+        const summaryOnly = params.get('summary') === '1';
+        const room = roomId(params.get('room'));
+        const sceneParam = params.get('scene') ? params.get('scene').slice(0, 100) : '';
+        const windowParam = params.get('window') || 'all';
+        const hasCustomRange = Boolean(millis(params.get('from')) || millis(params.get('to')));
+        const sceneRow = sceneParam && !summaryOnly ? this.archive.one('SELECT revision,payload FROM scenes WHERE id=?', sceneParam) : null;
+        const scene = sceneRow ? dataOf(sceneRow) : null;
+        const latestScene = summaryOnly ? null : (scene || (room ? this.archive.scenes(room)[0] : null));
+        const active = summaryOnly ? false : this.archive.active(latestScene, now);
+        const cacheableFinished = Boolean(!summaryOnly && scene && scene.endedAt > 0 && !active && !hasCustomRange && ['all', '5', '10', '30'].includes(windowParam));
+        const dictHash = summaryOnly ? '' : (this.dictionary(), this.dictRevision);
+        if (cacheableFinished) {
+            const cacheKey = JSON.stringify([scene.room, scene.id, windowParam]);
+            const persisted = this.archive.one('SELECT payload FROM scene_cache WHERE cacheKey=? AND dictHash=? AND sceneRev=?', cacheKey, dictHash, sceneRow.revision);
+            if (persisted) {
+                const cached = JSON.parse(persisted.payload);
+                this.emojiAliases = new Map(cached.aliases || []);
+                return cached.stats;
+            }
+        }
+        const statsKey = !summaryOnly ? JSON.stringify([room, sceneParam, windowParam, params.get('from') || '', params.get('to') || '', active ? 1 : 0]) : '';
+        const roomVer = this.archive.roomVersion(room);
+        const mutVer = this.archive.mutationVersion;
+        if (!summaryOnly) {
+            const mem = this.statsCache.get(statsKey);
+            if (mem && mem.dict === dictHash && mem.mutVer === mutVer && (!active || mem.value.total >= 5000)) {
+                if (mem.ver === roomVer || (mem.value.total >= 5000 && Date.now() - mem.at < 10000)) {
+                    this.emojiAliases = mem.aliases;
+                    return mem.value;
+                }
+            }
+        }
         const { where, args } = scope(params, 'chats', false);
         const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT CASE WHEN uid!='' THEN 'uid:'||uid WHEN user!='' THEN 'name:'||user END) AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
         const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(CASE WHEN kind='gift' THEN price ELSE 0 END),0) AS giftYuan,COALESCE(SUM(CASE WHEN kind='guard' THEN price ELSE 0 END),0) AS guardYuan,COALESCE(SUM(CASE WHEN kind='sc' THEN price ELSE 0 END),0) AS scYuan,MAX(time) AS latest FROM records" + where, ...args);
         rec.totalYuan=rec.giftYuan+rec.guardYuan+rec.scYuan;
         const latest=Math.max(count.latest||0,rec.latest||0)||null;
-        if(params.get('summary')==='1')return {...count,latest,records:rec};
-        const scene = params.get('scene') ? dataOf(this.archive.one('SELECT payload FROM scenes WHERE id=?', params.get('scene'))) : null;
-        const latestScene=scene || (params.get('room')?this.archive.scenes(params.get('room'))[0]:null);
-        const active=this.archive.active(latestScene,now);
+        if(summaryOnly)return {...count,latest,records:rec};
         const end = millis(params.get('to')) || (active?now:scene?.endedAt || (scene?Math.max(scene.lastLiveAt||0,latest||0):latest) || latestScene?.lastLiveAt || now);
         const bucket = Math.floor(end / 60000) * 60000;
         const since = bucket - 9 * 60000;
@@ -152,8 +184,21 @@ class Queries {
         const ranked = this.rankedParams(params, end);
         const rank = this.ranks(ranked);
         const coverage = scene ? this.coverage(scene, end) : null;
-        return { ...count, latest, rate: bins.at(-1).count, bins, records: rec, ...rank, coverage,
+        const result = { ...count, latest, rate: bins.at(-1).count, bins, records: rec, ...rank, coverage,
             rankFrom: millis(ranked.get('from')), rankTo: millis(ranked.get('to')) };
+        if (this.statsCache.size >= 24) this.statsCache.delete(this.statsCache.keys().next().value);
+        this.statsCache.set(statsKey, { value: result, aliases: this.emojiAliases, ver: roomVer, mutVer, dict: dictHash, at: Date.now() });
+        if (cacheableFinished) {
+            const cacheKey = JSON.stringify([scene.room, scene.id, windowParam]);
+            try {
+                this.archive.run(
+                    'INSERT INTO scene_cache(cacheKey,room,sceneId,dictHash,sceneRev,payload) VALUES (?,?,?,?,?,?) ON CONFLICT(cacheKey) DO UPDATE SET dictHash=excluded.dictHash,sceneRev=excluded.sceneRev,payload=excluded.payload',
+                    cacheKey, scene.room, scene.id, dictHash, sceneRow.revision,
+                    JSON.stringify({ stats: result, aliases: [...(this.emojiAliases || [])] })
+                );
+            } catch {}
+        }
+        return result;
     }
     coverage(scene, end) {
         const stop=scene.endedAt||end;
@@ -176,24 +221,60 @@ class Queries {
     ranks(params) {
         this.dictionary();
         const { where, args } = scope(params, 'chats', false);
-        const key = JSON.stringify([this.archive.dataVersion, where, args]);
-        if(this.rankCache.has(key)){const cached=this.rankCache.get(key);this.emojiAliases=cached.aliases;return cached.value;}
-        const aliases=new Map();
-        const emojisForRow=row=>row.emojis||[];
-        const statement=this.archive.sql('SELECT payload FROM chats'+where+' ORDER BY time DESC,key DESC LIMIT 300000');
-        for(const raw of statement.iterate(...args)) for(const e of emojisForRow(dataOf(raw))) if(e.image){const k=emojiKey(e);for(const a of [e.id?'id:'+cleanId(e.id):null,'name:'+fullEmojiName(e).toLowerCase()]) if(a){if(!aliases.has(a))aliases.set(a,k);else if(aliases.get(a)!==k)aliases.set(a,null);}}
-        this.emojiAliases=aliases;
-        const entries = new Map();
+        const room = roomId(params.get('room'));
+        const ver = this.archive.roomVersion(room);
+        const mutVer = this.archive.mutationVersion;
+        const scopeKey = JSON.stringify([where, args]);
+        const cached = this.rankCache.get(scopeKey);
+        if (cached && cached.dict === this.dictRevision && cached.mutVer === mutVer) {
+            if (cached.ver === ver || (cached.value.sample >= 5000 && Date.now() - cached.at < 10000)) {
+                this.emojiAliases = cached.aliases;
+                return cached.value;
+            }
+        }
+        const aliases = new Map();
+        const emojiRows = [];
         const terms = new Map();
         let sample = 0;
-        for (const raw of this.archive.sql('SELECT payload FROM chats' + where + ' ORDER BY time DESC,key DESC LIMIT 300000').iterate(...args)) {
-            const row = dataOf(raw);
+        // Single-pass scan: filter payload to NULL in SQLite for emoji-free rows (~80%) to avoid V8 string allocation & JSON.parse.
+        const statement = this.archive.sql(
+            "SELECT text, CASE WHEN instr(payload,'\"emojis\":[{')>0 OR instr(payload,'\"emojis\": [')>0 OR instr(payload,'\"imageOnly\":true')>0 OR instr(payload,'\"imageOnly\": true')>0 THEN payload ELSE NULL END AS payload FROM chats" +
+            where + ' ORDER BY time DESC,key DESC LIMIT 300000'
+        );
+        for (const raw of statement.iterate(...args)) {
             sample++;
+            const payload = raw.payload;
+            if (payload === null) {
+                if (raw.text) {
+                    for (const word of this.tokens({ text: raw.text, imageOnly: false })) terms.set(word, (terms.get(word) || 0) + 1);
+                }
+                continue;
+            }
+            const row = JSON.parse(payload);
             for (const word of this.tokens(row)) terms.set(word, (terms.get(word) || 0) + 1);
+            const emojis = row.emojis;
+            if (Array.isArray(emojis) && emojis.length) {
+                emojiRows.push(emojis);
+                for (const e of emojis) {
+                    if (e.image) {
+                        const k = emojiKey(e);
+                        for (const a of [e.id ? 'id:' + cleanId(e.id) : null, 'name:' + fullEmojiName(e).toLowerCase()]) {
+                            if (a) {
+                                if (!aliases.has(a)) aliases.set(a, k);
+                                else if (aliases.get(a) !== k) aliases.set(a, null);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        this.emojiAliases = aliases;
+        const entries = new Map();
+        for (const emojis of emojiRows) {
             const seen = new Set();
-            for (const emoji of row.emojis || []) {
-                const rawKey=emojiKey(emoji);
-                const key=aliases.get(rawKey)||rawKey;
+            for (const emoji of emojis) {
+                const rawKey = emojiKey(emoji);
+                const key = aliases.get(rawKey) || rawKey;
                 if (!entries.has(key)) entries.set(key, { ...normalize(emoji), key, count: 0 });
                 const current = entries.get(key);
                 if (!seen.has(key)) current.count++;
@@ -205,8 +286,8 @@ class Queries {
             .sort((a, b) => b.count - a.count || a.word.localeCompare(b.word)).slice(0, 10);
         const emojiRank = [...entries.values()].sort((a, b) => b.count - a.count || String(a.name).localeCompare(String(b.name))).slice(0, 10);
         const value = { sample, wordRank, emojiRank };
-        if (this.rankCache.size >= 16) this.rankCache.delete(this.rankCache.keys().next().value);
-        this.rankCache.set(key, {value,aliases});
+        if (this.rankCache.size >= 24) this.rankCache.delete(this.rankCache.keys().next().value);
+        this.rankCache.set(scopeKey, { value, aliases, ver, mutVer, dict: this.dictRevision, at: Date.now() });
         return value;
     }
     async export(table, params, response) {

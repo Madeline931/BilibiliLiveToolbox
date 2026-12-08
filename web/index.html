@@ -10,64 +10,91 @@
   <script type="module" src="/app.mjs"></script>
 </head>
 <body>
-  <aside class="sidebar">
-    <a class="brand" href="/" aria-label="直播工具箱首页"><span class="brand-mark">▰</span><span>直播工具箱<small>BILIBILI LIVE</small></span></a>
+  <aside id="sidebar" class="sidebar" aria-label="主侧边栏">
+    <div class="sidebar-head">
+      <a class="brand" href="/" aria-label="直播工具箱首页"><span class="brand-mark">▰</span><span>直播工具箱<small>BILIBILI LIVE</small></span></a>
+      <button id="sidebar-collapse" type="button" class="icon-btn" aria-label="隐藏侧边栏" title="隐藏侧边栏（Ctrl+B）">⟨</button>
+    </div>
     <nav aria-label="功能">
-      <button class="nav active" data-tab="live">◉ <span>实时监控</span></button>
-      <button class="nav" data-tab="history">▥ <span>历史复盘</span></button>
-      <button class="nav" data-tab="dictionary">≡ <span>专属分词表</span></button>
-      <button class="nav" data-tab="emotes">☺ <span>表情预览</span></button>
-      <button class="nav" data-tab="settings">⚙ <span>联动设置</span></button>
+      <button class="nav active" data-tab="live"><span class="nav-icon">◉</span><span>实时监控</span></button>
+      <button class="nav" data-tab="history"><span class="nav-icon">▥</span><span>历史复盘</span></button>
+      <button class="nav" data-tab="dictionary"><span class="nav-icon">≡</span><span>专属分词表</span></button>
+      <button class="nav" data-tab="emotes"><span class="nav-icon">☺</span><span>表情预览</span></button>
+      <button class="nav" data-tab="settings"><span class="nav-icon">⚙</span><span>联动设置</span></button>
     </nav>
     <div class="sidebar-section">
-      <h2>监测房间 <span id="room-count" class="muted"></span></h2>
-      <form id="room-form">
-        <input name="room" autocomplete="off" aria-label="添加房间号" placeholder="输入直播间号" inputmode="numeric" required pattern="[0-9]+">
-        <button class="primary square" aria-label="添加房间">＋</button>
+      <h2>监测房间 <span id="room-count" class="count-badge"></span></h2>
+      <form id="room-form" autocomplete="off">
+        <input name="room" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="添加房间号" placeholder="输入直播间号" inputmode="numeric" required pattern="[0-9]+">
+        <button class="primary square" aria-label="添加房间" title="添加监测房间">＋</button>
       </form>
       <div id="room-list"></div>
     </div>
     <div class="sidebar-foot">
-      <div><span id="sync-dot" class="dot"></span><span id="sync-state">正在连接本地服务</span></div>
-      <button id="account-open" class="subtle">B 站账号</button>
+      <div class="sync-pill"><span id="sync-dot" class="dot"></span><span id="sync-state">正在连接本地服务</span></div>
+      <button id="account-open" class="subtle account-btn">B 站账号</button>
     </div>
   </aside>
+  <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="左右拖动调节左侧面板宽度" title="左右拖动调节侧边栏宽度 · 双击重置"></div>
   <main>
     <header class="topbar">
-      <div><h1 id="page-title">实时监控</h1><p id="page-info">多房间直播数据采集与归档</p></div>
-      <a class="button" id="browser-open" href="http://127.0.0.1:18765/" target="_blank" rel="noopener" hidden>打开网页端 ↗</a>
+      <div class="topbar-left">
+        <button id="sidebar-expand" type="button" class="icon-btn sidebar-expand" aria-label="展开侧边栏" title="展开侧边栏（Ctrl+B）" hidden>☰</button>
+        <div><h1 id="page-title">实时监控</h1><p id="page-info">多房间直播数据采集与归档</p></div>
+      </div>
+      <a class="button top-action" id="browser-open" href="http://127.0.0.1:18765/" target="_blank" rel="noopener" hidden>打开网页端 ↗</a>
     </header>
     <div id="alert" class="notice" role="status" hidden></div>
 
     <section id="live" class="view">
       <div id="live-scope" class="scope glass"></div>
       <section id="live-kpis" class="kpis revenue-kpis" aria-label="本场营收与弹幕指标"></section>
-      <div class="toolbar">
-        <input id="live-q" placeholder="搜索弹幕、礼物、留言或观众" aria-label="搜索实时记录">
+      <div class="toolbar filter-bar">
+        <input id="live-q" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="搜索弹幕、礼物、留言或观众" aria-label="搜索实时记录">
         <select id="live-guard" aria-label="大航海筛选">
           <option value="">全部观众</option><option value="any">全部大航海</option><option value="1">总督</option>
           <option value="2">提督</option><option value="3">舰长</option><option value="0">普通观众</option>
         </select>
-        <button id="pause">暂停刷新</button>
+        <button id="pause" type="button">暂停刷新</button>
       </div>
       <div class="streams">
-        <article class="glass stream"><h2>实时弹幕</h2><div class="feed-wrap"><div id="live-chats" class="feed" aria-live="off"></div><button id="live-chats-jump" class="feed-jump" hidden>↓ 回到底部</button></div></article>
         <article class="glass stream">
-          <div class="section-head"><h2 id="record-title">礼物与大航海</h2><select id="live-amount" aria-label="金额分档"></select><span id="live-custom" class="amount-custom" hidden><label>最低 ¥ <input id="live-min" type="number" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="live-max" type="number" min="0" step="0.01" placeholder="不限"></label></span></div>
-          <div class="toggle-group" id="live-kind" aria-label="记录类型"><button data-kind="gifts" class="selected">礼物与大航海</button><button data-kind="gift">礼物</button><button data-kind="guard">大航海</button><button data-kind="sc">SC</button><button data-kind="">全部</button></div>
-          <div class="feed-wrap"><div id="live-records" class="feed" aria-live="off"></div><button id="live-records-jump" class="feed-jump" hidden>↓ 回到底部</button></div>
+          <div class="section-head">
+            <h2>实时弹幕</h2>
+            <div class="guard-legend" aria-label="大航海弹幕图例">
+              <span><i class="lg-dot lg-normal"></i>普通</span>
+              <span><i class="lg-dot lg-g3"></i>舰长</span>
+              <span><i class="lg-dot lg-g2"></i>提督</span>
+              <span><i class="lg-dot lg-g1"></i>总督</span>
+            </div>
+          </div>
+          <div class="feed-wrap"><div id="live-chats" class="feed" aria-live="off"></div><button id="live-chats-jump" type="button" class="feed-jump" hidden>↓ 回到底部</button></div>
+        </article>
+        <article class="glass stream">
+          <div class="section-head">
+            <h2 id="record-title">礼物与大航海</h2>
+            <div class="toolbar compact">
+              <select id="live-amount" aria-label="金额分档"></select>
+              <span id="live-custom" class="amount-custom" hidden><label>最低 ¥ <input id="live-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="live-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
+            </div>
+          </div>
+          <div class="toggle-group" id="live-kind" aria-label="记录类型"><button type="button" data-kind="gifts" class="selected">礼物与大航海</button><button type="button" data-kind="gift">礼物</button><button type="button" data-kind="guard">大航海</button><button type="button" data-kind="sc">SC</button><button type="button" data-kind="">全部</button></div>
+          <div class="feed-wrap"><div id="live-records" class="feed" aria-live="off"></div><button id="live-records-jump" type="button" class="feed-jump" hidden>↓ 回到底部</button></div>
         </article>
       </div>
     </section>
+
     <section id="history" class="view" hidden>
       <section class="glass filter-panel">
         <div class="toolbar compact">
           <label>房间 <select id="history-room"></select></label>
-          <label>场次 <select id="history-scene"></select></label><button id="manage-scene" type="button" class="danger-outline" hidden>管理/删除本场数据</button>
+          <label>场次 <select id="history-scene"></select></label>
+          <button id="manage-scene" type="button" class="danger-outline" hidden>管理/删除本场数据</button>
           <label>榜单时间 <select id="history-window"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="all" selected>当前范围</option><option value="custom">自定义</option></select></label>
         </div>
         <div class="toolbar" id="history-dates" hidden>
-          <label>开始 <input id="history-from" type="datetime-local"></label><label>结束 <input id="history-to" type="datetime-local"></label>
+          <label>开始 <input id="history-from" type="datetime-local" autocomplete="off"></label>
+          <label>结束 <input id="history-to" type="datetime-local" autocomplete="off"></label>
         </div>
         <p id="coverage" class="muted">选择单场直播可查看采集覆盖率与标题历史。</p>
         <details id="scene-details" hidden><summary>标题记录与采集时段</summary><h3>标题记录</h3><ul id="title-history"></ul><h3>采集时段</h3><ul id="coverage-gaps"></ul></details>
@@ -79,86 +106,139 @@
         <article class="glass"><h2>热门表情 Top 10</h2><div id="emoji-rank"></div></article>
       </div>
       <article class="glass history-feed">
-        <div class="section-head"><h2>归档记录</h2><div class="toolbar compact"><button id="export-chats">导出弹幕 CSV</button><button id="export-records">导出礼物与 SC CSV</button></div></div>
-        <div class="toolbar"><input id="history-q" placeholder="按关键词或观众查询" aria-label="查询归档">
+        <div class="section-head">
+          <div class="head-with-legend">
+            <h2>归档记录</h2>
+            <div class="guard-legend" aria-label="大航海弹幕图例">
+              <span><i class="lg-dot lg-normal"></i>普通</span>
+              <span><i class="lg-dot lg-g3"></i>舰长</span>
+              <span><i class="lg-dot lg-g2"></i>提督</span>
+              <span><i class="lg-dot lg-g1"></i>总督</span>
+            </div>
+          </div>
+          <div class="toolbar compact"><button id="export-chats" type="button">导出弹幕 CSV</button><button id="export-records" type="button">导出礼物与 SC CSV</button></div>
+        </div>
+        <div class="toolbar filter-bar">
+          <input id="history-q" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="按关键词或观众查询" aria-label="查询归档">
           <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gift">礼物</option><option value="guard">大航海</option><option value="sc">SC</option><option value="gifts">礼物与大航海</option><option value="records">全部礼物与 SC</option></select>
-          <select id="history-amount" aria-label="归档金额分档"></select><span id="history-custom" class="amount-custom" hidden><label>最低 ¥ <input id="history-min" type="number" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="history-max" type="number" min="0" step="0.01" placeholder="不限"></label></span>
-          <button id="clear-rank" hidden>取消榜单筛选</button></div>
-        <div id="archive-feed" class="feed"></div><div class="toolbar compact"><button id="archive-more" hidden>加载更早</button><button id="archive-newer" hidden>加载更晚</button><button id="archive-order">正序 ↓</button></div>
+          <select id="history-amount" aria-label="归档金额分档"></select>
+          <span id="history-custom" class="amount-custom" hidden><label>最低 ¥ <input id="history-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="history-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
+          <button id="clear-rank" type="button" hidden>取消榜单筛选</button>
+        </div>
+        <div id="archive-feed" class="feed"></div>
+        <div class="toolbar compact feed-pager"><button id="archive-more" type="button" hidden>加载更早</button><button id="archive-newer" type="button" hidden>加载更晚</button><button id="archive-order" type="button">正序 ↓</button></div>
       </article>
     </section>
+
     <section id="dictionary" class="view" hidden>
       <section class="glass">
         <div class="section-head"><h2>全局词库</h2><span id="dict-size" class="muted"></span></div>
-        <form id="dict-add" class="toolbar compact">
+        <form id="dict-add" class="toolbar compact" autocomplete="off">
           <select name="kind" aria-label="词条类型"><option value="0">专属保留词</option><option value="1">屏蔽忽略词</option></select>
-          <input name="word" required maxlength="65536" placeholder="输入词条，逗号分隔" aria-label="词条">
+          <input name="word" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required maxlength="65536" placeholder="输入词条，逗号分隔" aria-label="词条">
           <button class="primary">添加词条</button>
         </form>
         <div id="dict-index" class="letters" aria-label="词库首字母跳转"></div>
         <div id="dict-groups"></div>
       </section>
-      <form id="dict-bulk" class="glass"><h2>批量编辑</h2>
-        <div class="streams"><label>专属保留词 <textarea id="keep-words" rows="8" placeholder="每行一个词"></textarea></label>
-        <label>屏蔽忽略词 <textarea id="ignore-words" rows="8" placeholder="每行一个词"></textarea></label></div>
+      <form id="dict-bulk" class="glass" autocomplete="off"><h2>批量编辑</h2>
+        <div class="streams"><label>专属保留词 <textarea id="keep-words" rows="8" autocomplete="off" spellcheck="false" placeholder="每行一个词"></textarea></label>
+        <label>屏蔽忽略词 <textarea id="ignore-words" rows="8" autocomplete="off" spellcheck="false" placeholder="每行一个词"></textarea></label></div>
         <button class="primary">保存并重算榜单</button>
       </form>
     </section>
+
     <section id="emotes" class="view" hidden>
-      <form id="emote-search" class="glass"><h2>粉丝团与充电表情</h2>
+      <form id="emote-search" class="glass" autocomplete="off"><h2>粉丝团与充电表情</h2>
         <div class="toolbar"><select name="by" aria-label="查询类型"><option value="room">直播间号</option><option value="uid">主播 UID</option></select>
-        <input name="value" autocomplete="off" placeholder="请输入编号" aria-label="房间号或主播 UID" inputmode="numeric" pattern="[0-9]+" required>
+        <input name="value" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="请输入编号" aria-label="房间号或主播 UID" inputmode="numeric" pattern="[0-9]+" required>
         <button class="primary">查询表情</button><button type="button" id="emote-clear" class="subtle" hidden>清空结果</button></div>
       </form>
       <div id="emote-results"></div>
     </section>
+
     <section id="settings" class="view" hidden>
-      <div class="streams">
-        <article class="glass"><h2>脚本猫配对</h2>
-          <p class="muted">在原控制面板打开「本地桌面端同步」，粘贴配对 Token。已有归档可在直播页面迁移。</p>
-          <p class="mono" id="pair-address"></p><button id="pair-copy" class="primary">复制配对 Token</button>
+      <div class="settings-top-grid">
+        <article class="glass">
+          <div class="card-head">
+            <div><h2>脚本猫配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴 Token。</p></div>
+          </div>
+          <div class="mono-box" id="pair-address"></div>
+          <div class="card-actions"><button id="pair-copy" type="button" class="primary">复制配对 Token</button></div>
         </article>
-        <article class="glass"><h2>账号与局域网</h2>
-          <button id="account-settings" class="subtle">管理本机 B 站账号</button>
-          <label class="switch-row"><span>允许局域网访问</span><input id="lan-toggle" type="checkbox"></label>
-          <p id="lan-addresses" class="muted"></p>
+
+        <article id="desktop-behavior" class="glass" hidden>
+          <div class="card-head">
+            <div><h2>桌面端行为</h2><p class="muted">控制 Windows 启动与系统托盘驻留方式。</p></div>
+          </div>
+          <label class="toggle-tile" for="autostart-toggle">
+            <span class="toggle-copy">
+              <strong>开机自动启动（静默运行到托盘）</strong>
+              <small id="autostart-note" class="muted">登录 Windows 时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。</small>
+            </span>
+            <input id="autostart-toggle" type="checkbox" disabled>
+          </label>
+        </article>
+
+        <article class="glass">
+          <div class="card-head">
+            <div><h2>账号与局域网</h2><p class="muted">管理本机登录凭据与局域网只读面板。</p></div>
+            <button id="account-settings" type="button" class="subtle">管理账号</button>
+          </div>
+          <label class="toggle-tile" for="lan-toggle">
+            <span class="toggle-copy">
+              <strong>允许局域网访问</strong>
+              <small id="lan-addresses" class="muted">默认仅在本机开放面板。</small>
+            </span>
+            <input id="lan-toggle" type="checkbox">
+          </label>
         </article>
       </div>
-      <article id="desktop-behavior" class="glass" hidden>
-        <h2>桌面端行为</h2>
-        <label class="switch-row"><span>开机自动启动（静默运行到托盘）</span><input id="autostart-toggle" type="checkbox" disabled></label>
-        <p id="autostart-note" class="muted">登录 Windows 时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。</p>
-      </article>
-      <form id="settings-form" class="glass"><h2>脚本同步设置</h2><div id="settings-fields" class="settings-grid"></div></form>
+
+      <form id="settings-form" class="glass" autocomplete="off">
+        <div class="section-head"><h2>脚本同步设置</h2><span class="muted">修改后实时同步至已配对的脚本猫插件</span></div>
+        <div id="settings-fields" class="settings-grid"></div>
+      </form>
     </section>
   </main>
 
-  <dialog id="token-dialog"><form id="token-form">
+  <dialog id="token-dialog"><form id="token-form" autocomplete="off">
     <h2>连接直播工具箱</h2><p class="muted">请在主机的联动设置复制配对 Token。</p>
-    <label>配对 Token <input name="token" type="password" minlength="64" maxlength="64" required autocomplete="off"></label>
-    <button class="primary">连接</button>
+    <label class="field-stack"><span>配对 Token</span><input name="token" type="password" minlength="64" maxlength="64" required autocomplete="off"></label>
+    <div class="dialog-actions"><button class="primary">连接</button></div>
   </form></dialog>
+
   <dialog id="timeline-dialog">
-    <div class="section-head"><h2 id="timeline-title">个人时间轴</h2><button data-close="timeline-dialog" aria-label="关闭">×</button></div>
-    <label><input id="timeline-all" type="checkbox"> 跨房间与场次查询</label>
-    <div id="timeline-items" class="feed"></div><div class="toolbar compact"><button id="timeline-more" hidden>加载更早</button><button id="timeline-newer" hidden>加载更晚</button><button id="timeline-order">正序 ↓</button></div>
+    <div class="section-head"><h2 id="timeline-title">个人时间轴</h2><button type="button" class="icon-btn" data-close="timeline-dialog" aria-label="关闭">×</button></div>
+    <label class="inline-switch"><input id="timeline-all" type="checkbox"><span>跨房间与场次查询</span></label>
+    <div id="timeline-items" class="feed"></div>
+    <div class="toolbar compact feed-pager"><button id="timeline-more" type="button" hidden>加载更早</button><button id="timeline-newer" type="button" hidden>加载更晚</button><button id="timeline-order" type="button">正序 ↓</button></div>
   </dialog>
+
   <dialog id="delete-dialog" aria-labelledby="delete-title">
-    <div class="section-head"><h2 id="delete-title">确认删除历史数据</h2><button type="button" id="delete-dismiss" aria-label="取消删除">×</button></div>
+    <div class="section-head"><h2 id="delete-title">确认删除历史数据</h2><button type="button" id="delete-dismiss" class="icon-btn" aria-label="取消删除">×</button></div>
     <p id="delete-target" class="delete-target muted"></p>
-    <label id="delete-scope-options" hidden>删除范围
+    <label id="delete-scope-options" class="field-stack" hidden><span>删除范围</span>
       <select id="delete-kind"><option value="chat">仅清空弹幕</option><option value="gifts">仅清空礼物与大航海</option><option value="sc">仅清空 SC</option><option value="all">删除整场全部数据（含场次本身）</option></select>
     </label>
     <p class="delete-counts" id="delete-counts" aria-live="polite"></p>
     <p class="muted" id="delete-warning">删除后无法直接撤销；墓碑将在已配对脚本猫重新连接时同步。</p>
-    <label class="delete-backup"><input type="checkbox" id="delete-backup"> 删除前先备份受影响数据</label>
+    <label class="delete-backup inline-switch"><input type="checkbox" id="delete-backup"><span>删除前先备份受影响数据</span></label>
     <div class="toolbar delete-actions"><button type="button" id="delete-cancel" autofocus>取消</button><button type="button" id="delete-confirm" class="danger" disabled>确认永久删除</button></div>
   </dialog>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="section-head"><h2 id="confirm-title">确认操作</h2><button type="button" id="confirm-dismiss" class="icon-btn" aria-label="取消">×</button></div>
+    <p id="confirm-message" class="delete-target"></p>
+    <div class="toolbar delete-actions"><button type="button" id="confirm-cancel" autofocus>取消</button><button type="button" id="confirm-ok" class="danger">确认</button></div>
+  </dialog>
+
   <dialog id="account-dialog">
-    <div class="section-head"><h2>B 站账号</h2><button data-close="account-dialog" aria-label="关闭">×</button></div>
-    <div id="account-status" class="muted"></div><div class="toolbar compact"><button id="qr-start" class="primary">生成官方登录二维码</button><button id="account-logout" hidden>退出已保存账号</button></div>
+    <div class="section-head"><h2>B 站账号</h2><button type="button" class="icon-btn" data-close="account-dialog" aria-label="关闭">×</button></div>
+    <div id="account-status" class="muted"></div>
+    <div class="toolbar compact"><button id="qr-start" type="button" class="primary">生成官方登录二维码</button><button id="account-logout" type="button" class="danger-outline" hidden>退出已保存账号</button></div>
     <div id="qr-content"></div>
-    <form id="cookie-form"><label>手动粘贴 Cookie <textarea name="cookie" rows="3" autocomplete="off" spellcheck="false" required></textarea></label><button>验证并保存</button></form>
+    <form id="cookie-form" autocomplete="off"><label class="field-stack"><span>手动粘贴 Cookie</span><textarea name="cookie" rows="3" autocomplete="off" spellcheck="false" required></textarea></label><div class="dialog-actions"><button type="submit">验证并保存</button></div></form>
   </dialog>
 </body>
 </html>

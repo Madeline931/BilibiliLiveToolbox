@@ -194,8 +194,9 @@ function createApp(options = {}) {
         const sync = path.startsWith('/api/sync/');
         const local = localListener && isLoopback(req.socket.remoteAddress);
         if (origin && origin !== self) {
-            if (!local || !sync || !externalOrigin(origin)) throw errorOf('来源未获授权', 403);
-            res.setHeader('Access-Control-Allow-Origin', origin);
+            const allowNull = origin === 'null' && local && sync && (method === 'OPTIONS' || matchToken(req.headers['x-toolbox-token']));
+            if (!allowNull && (!local || !sync || !externalOrigin(origin))) throw errorOf('来源未获授权', 403);
+            res.setHeader('Access-Control-Allow-Origin', allowNull ? 'null' : origin);
             res.setHeader('Vary', 'Origin');
             res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Toolbox-Token');
             res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -225,7 +226,10 @@ function createApp(options = {}) {
             return reply(res, { ticket });
         }
         function checkSceneDelete(p) {
-            if(p.scope==='scene'&&p.kind==='all'&&p.sceneId!=='unassigned'){
+            if(p.scope==='room'&&p.kind==='all'){
+                if(rooms.statuses().some(r=>r.room===p.room&&r.live===true)||archive.scenes(p.room).some(scene=>archive.active(scene)))throw errorOf('该房间有正在直播或近期同步中的场次，请先暂停双端采集并等待下播，或改用单场分类清空',409);
+            }
+            if(p.scope==='scene' &&p.kind==='all'&&p.sceneId!=='unassigned'){
                 const active=rooms.statuses().find(r=>r.room===p.room&&r.live===true&&r.sceneId===p.sceneId);
                 if(active)throw errorOf('本场仍在直播或正在同步，请先暂停双端采集并等待场次结束，或按分类清空',409);
             }
@@ -278,7 +282,7 @@ function createApp(options = {}) {
             return reply(res, result);
         }
         if(path==='/api/autostart'){
-            if(method==='GET')return reply(res,await autostart.status());
+            if(method==='GET')return reply(res,await autostart.status({fresh:url.searchParams.get('fresh')==='1'}));
             if(method==='POST'){
                 const item=await body(req);
                 if(typeof item.enabled!=='boolean')throw errorOf('enabled 必须是布尔值');

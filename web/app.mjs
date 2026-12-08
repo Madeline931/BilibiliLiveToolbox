@@ -133,13 +133,13 @@ function rowCard(row, canDelete=false) {
         if (row.bagValued || row.possibleDuplicate) text.append(node('small', {}, '　' + [row.bagValued && '背包估值', row.possibleDuplicate && '疑似重复'].filter(Boolean).join(' · ')));
     } else {
         const emojis=row.emojis||[];
-        const content=row.text||'';
-        const clean=v=>String(v||'').replace(/^\[|\]$/g,'').toLowerCase();
+        const content=String(row.text||'').replace(/upower_(?=\[)/gi,'');
+        const clean=v=>String(v||'').replace(/^upower_(?=\[)/i,'').replace(/^\[|\]$/g,'').trim().toLowerCase();
         const map=new Map();
         for(const emoji of emojis)for(const key of [emoji.rawName,emoji.fullName,emoji.id,...(!emoji.rawName&&!emoji.fullName?[emoji.name]:[])])if(key)map.set(clean(key),emoji);
         let position=0;
         const used=new Set();
-        for(const match of content.matchAll(/\[[^\[\]\r\n]{1,150}\]/g)){
+        for(const match of content.matchAll(/(?:upower_)?\[[^\[\]\r\n]{1,150}\]/gi)){
             text.append(content.slice(position,match.index));
             const emoji=map.get(clean(match[0]));
             const img=emoji&&image(emoji);
@@ -150,7 +150,8 @@ function rowCard(row, canDelete=false) {
         for(const emoji of emojis)if(!used.has(emoji)&&(row.imageOnly||!content.includes(emoji.rawName||emoji.name)))text.append(image(emoji)||node('span',{class:'pill'},emoji.name||'表情'));
 
     }
-    return node('article', { class: 'row ' + (chat ? 'comment' : 'rec-card ' + tier) }, header, text);
+    const chatGuard = chat && row.guardLevel >= 1 && row.guardLevel <= 3 ? ' guard-' + row.guardLevel : '';
+    return node('article', { class: 'row ' + (chat ? 'comment' + chatGuard : 'rec-card ' + tier) }, header, text);
 }
 const feedStates=new Map();
 function feed(target, rows, message, mode='replace', scope='') {
@@ -269,7 +270,7 @@ function renderRooms() {
     });
     list.replaceChildren(...(cards.length ? cards : [blank('添加要监测的直播间。')]));
     const known = [...new Set([...state.rooms.map(item => item.room), ...state.archiveRooms])];
-    if (!known.includes(state.historyRoom)) state.historyRoom = '';
+    if(state.historyRoom&&!known.includes(state.historyRoom)){state.historyRoom='';state.scene='';}
     $('history-room').replaceChildren(opt('', '全部房间'), ...known.map(room => opt(room, roomLabel(room))));
     $('history-room').value = state.historyRoom;
 }
@@ -318,7 +319,8 @@ async function loadScenes() {
     const menu = $('history-scene');
     const scenes = expectedRoom ? (await api(url('/api/scenes', { room: expectedRoom }))).scenes : [];
     if (expectedRoom !== state.historyRoom) return;
-    if (state.scene && state.scene !== 'unassigned' && !scenes.some(scene => scene.id === state.scene)) state.scene = '';
+    state.historyScenes = scenes;
+    if(!expectedRoom||state.scene&&state.scene!=='unassigned'&&!scenes.some(scene=>scene.id===state.scene))state.scene='';
     menu.replaceChildren(opt('', '跨场次'), ...scenes.map(scene => opt(scene.id,
         sceneLabel(scene))),
         ...(expectedRoom ? [opt('unassigned', '未归入场次')] : []));
@@ -436,7 +438,8 @@ async function download(type) {
     notice('CSV 已生成');
 }
 function updateDeleteAvailability(){
-    $('manage-scene').hidden=!(state.local&&state.historyRoom&&state.scene);
+    $('manage-scene').hidden=!(state.local&&state.historyRoom);
+    t('manage-scene',state.scene?'管理/删除本场数据':'删除该房间全部归档');
 }
 let deleteSpec=null,deletePreview=null,deleteEpoch=0,deleteBusy=false;
 const numberOfDeleted=counts=>Object.values(counts||{}).reduce((sum,value)=>sum+Number(value||0),0);
@@ -444,33 +447,39 @@ function deleteCounts(counts){return '弹幕 '+formatter.format(counts.chats||0)
 async function previewDeletion(){
     const epoch=++deleteEpoch;
     deletePreview=null;$('delete-confirm').disabled=true;
-    const spec={...deleteSpec};if(spec.scope==='scene')spec.kind=$('delete-kind').value;
+    const spec={...deleteSpec};if(['scene','room'].includes(spec.scope))spec.kind=$('delete-kind').value;
     t('delete-counts','正在核对待删除数据…');
     try{
         const p=await api('/api/history/delete/preview',{method:'POST',body:spec});
         if(epoch!==deleteEpoch||!$('delete-dialog').open)return;
         deletePreview=p;
         const target=[p.anchorName,p.room].filter(Boolean).join(' · ');
-        const scene=p.scene?when(p.scene.startedAt)+' — '+(p.scene.endedAt?when(p.scene.endedAt):'未记录结束')+' · '+(p.scene.title||'直播场次'):p.sceneId==='unassigned'?'未归入场次':'场次 '+p.sceneId;
+        const scene=p.scope==='room'?'全部历史场次与未归入数据':p.scene?when(p.scene.startedAt)+' — '+(p.scene.endedAt?when(p.scene.endedAt):'未记录结束')+' · '+(p.scene.title||'直播场次'):p.sceneId==='unassigned'?'未归入场次':'场次 '+p.sceneId;
         const item=p.row?(' · '+(p.row.user||'未知用户')+' · '+when(p.row.time)+' · '+String(p.row.text||'').slice(0,220)):'';
         t('delete-target',target+' · '+scene+item);
-        t('delete-counts','将永久删除 '+deleteCounts(p.counts)+'，并同步移除已配对的脚本猫归档。');
+        const roomNote=p.scope==='room'?' 不影响该房间未来新开播的正常采集。'+(p.kind!=='all'?' 整房分类清理会屏蔽已有场次该类别的后续数据，直播中请改用单场分类清空。':'')+(p.watched?' 该房间仍在左侧监测列表中，如需彻底移出下拉框请同时从监测列表移除。':''):'';
+        t('delete-counts','将永久删除 '+deleteCounts(p.counts)+'，并同步移除已配对的脚本猫归档。'+roomNote);
         $('delete-confirm').disabled=!numberOfDeleted(p.counts);
     }catch(error){if(epoch===deleteEpoch){t('delete-counts',error.message);$('delete-confirm').disabled=true;}}
 }
 async function openDeletion(spec){
     if(!state.local||deleteBusy)return;
     deleteSpec=spec;deletePreview=null;
-    const bulk=spec.scope==='scene';
+    const bulk=['scene','room'].includes(spec.scope),whole=spec.scope==='room';
     $('delete-scope-options').hidden=!bulk;
-    $('delete-kind').value='chat';$('delete-backup').checked=bulk;
+    $('delete-kind').replaceChildren(opt('chat',whole?'仅清空该房间全部弹幕':'仅清空本场弹幕'),opt('gifts',whole?'仅清空该房间全部礼物与大航海':'仅清空本场礼物与大航海'),opt('sc',whole?'仅清空该房间全部 SC':'仅清空本场 SC'),opt('all',whole?'删除全部归档（场次 + 弹幕 + 礼物/大航海 + SC）':'删除整场全部数据'));
+    $('delete-kind').value=whole?'all':'chat';$('delete-backup').checked=bulk;
     t('delete-target',roomLabel(spec.room));t('delete-counts','正在核对…');
     if(!$('delete-dialog').open)$('delete-dialog').showModal();
     $('delete-cancel').focus();
     await previewDeletion();
 }
 async function refreshDeletionViews(){
+    const priorRoom=state.historyRoom;
     await refreshRooms();
+    if(priorRoom&&!state.rooms.some(r=>r.room===priorRoom)&&!state.archiveRooms.includes(priorRoom)){
+        state.historyRoom='';state.scene='';$('history-room').value='';
+    }
     if(state.tab==='history'){resetRank();await loadScenes();}
     else if(state.tab==='live')await refreshLive(true);
     if($('timeline-dialog').open&&state.timeline)await loadTimeline();
@@ -560,7 +569,7 @@ function renderSettings() {
     const fields = Object.entries(state.settings).map(([key, value]) => {
         const input = key === 'themeMode' ? node('select', {}, opt('auto','跟随系统'), opt('light','亮色'), opt('dark','暗色'))
             : node('input', { type: typeof value === 'boolean' ? 'checkbox' : 'number',
-                ...(typeof value === 'number' ? { min: key === 'maxLikeNumber' ? 0 : 500, max: key === 'maxLikeNumber' ? 1000 : 600000, step: 1 } : {}) });
+                ...(typeof value === 'number' ? { autocomplete: 'off', min: key === 'maxLikeNumber' ? 0 : 500, max: key === 'maxLikeNumber' ? 1000 : 600000, step: 1 } : {}) });
         if (input.type === 'checkbox') input.checked = value;
         else input.value = value;
         input.addEventListener('change', async () => {
@@ -627,12 +636,21 @@ function chooseTab(tab) {
     else scheduleRefresh(0);
 }
 let timer;
+function historyViewingEnded() {
+    if (!state.scene || state.scene === 'unassigned') return false;
+    const sc = (state.historyScenes || []).find(s => s.id === state.scene);
+    return Boolean(sc && sc.endedAt > 0);
+}
 function scheduleRefresh(delay = 900) {
+    if (state.tab === 'history') {
+        if (historyViewingEnded()) return;
+        delay = Math.max(delay, 5000);
+    }
     if (timer) return;
     timer = setTimeout(() => {
         timer = null;
         if (state.tab === 'live') void refreshLive().catch(fail);
-        else if (state.tab === 'history') void refreshHistory(false).catch(fail);
+        else if (state.tab === 'history' && !historyViewingEnded()) void refreshHistory(false).catch(fail);
     }, delay);
 }
 let socket, retry = 800;
@@ -650,7 +668,7 @@ async function connectEvents() {
             if (message.type === 'rooms' || message.type === 'archive') void refreshRooms().catch(fail);
             if (message.type === 'archive') {
                 t('sync-state', '本地服务 · 归档已更新');
-                if (state.tab === 'history') void refreshHistory(false).catch(fail);
+                if (state.tab === 'history') scheduleRefresh(5000);
             }
             if(message.type==='deletions')void refreshDeletionViews().catch(fail);
             if(message.type==='autostart'&&state.local)void refreshAutostart().catch(fail);
@@ -781,7 +799,14 @@ action('lan-toggle', async () => {
 }, 'change');
 action('pair-copy', async () => {
     try { await navigator.clipboard.writeText(token); notice('配对 Token 已复制'); }
-    catch { window.prompt('复制配对 Token', token); }
+    catch {
+        const area = node('textarea', { readonly: 'readonly', class: 'sr-only' }, token);
+        document.body.append(area); area.select();
+        const copied = document.execCommand?.('copy');
+        area.remove();
+        if (copied) notice('配对 Token 已复制');
+        else notice('无法自动复制，请手动选择以下 Token：' + token, false, 15000);
+    }
 });
 action('pause', () => {
     state.paused = !state.paused;
@@ -860,7 +885,7 @@ function suggestions(form,input,mode){
     async function removeHistory(event,key,value){
         event.stopPropagation();event.preventDefault();
         if(!state.local||deleting)return;
-        if(key==='all'&&!confirm('清空全部房间号和主播 UID 输入历史？监测房间及直播归档不受影响。'))return;
+        if(key==='all'&&!(typeof confirmDialog==='function'?await confirmDialog('清空全部房间号和主播 UID 输入历史？监测房间及直播归档不受影响。','清空输入历史'):confirm('清空全部房间号和主播 UID 输入历史？监测房间及直播归档不受影响。')))return;
         deleting=true;
         const controls=menu.querySelectorAll('.history-remove,.history-clear');
         controls.forEach(button=>button.disabled=true);
@@ -896,7 +921,7 @@ function suggestions(form,input,mode){
 }
 suggestions($('room-form'),$('room-form').elements.room,()=> 'room');
 suggestions($('emote-search'),$('emote-search').elements.value,()=> $('emote-search').elements.by.value);
-action('manage-scene',()=>openDeletion({scope:'scene',room:state.historyRoom,sceneId:state.scene}));
+action('manage-scene',()=>openDeletion(state.scene?{scope:'scene',room:state.historyRoom,sceneId:state.scene}:{scope:'room',room:state.historyRoom}));
 action('delete-kind',previewDeletion,'change');
 action('delete-confirm',confirmDeletion);
 for(const id of ['delete-cancel','delete-dismiss'])action(id,()=>{if(!deleteBusy)$('delete-dialog').close();});
@@ -910,6 +935,92 @@ action('export-records', () => download('records'));
 for (const button of selectAll('.nav')) button.addEventListener('click', () => chooseTab(button.dataset.tab));
 for (const button of selectAll('[data-close]')) button.addEventListener('click', () => $(button.dataset.close).close());
 $('settings-form').addEventListener('submit', event => event.preventDefault());
+let confirmResolver=null;
+function confirmDialog(message,title='确认操作'){
+    const dialog=$('confirm-dialog');
+    if(!dialog?.showModal)return Promise.resolve(window.confirm(message));
+    if(confirmResolver){confirmResolver(false);confirmResolver=null;}
+    t('confirm-title',title);t('confirm-message',message);
+    return new Promise(resolve=>{
+        confirmResolver=resolve;
+        if(!dialog.open)dialog.showModal();
+        $('confirm-cancel')?.focus();
+    });
+}
+function closeConfirm(value){
+    const dialog=$('confirm-dialog'),resolve=confirmResolver;
+    confirmResolver=null;
+    if(dialog?.open)dialog.close();
+    if(resolve)resolve(value);
+}
+$('confirm-ok')?.addEventListener('click',()=>closeConfirm(true));
+for(const id of ['confirm-cancel','confirm-dismiss'])$(id)?.addEventListener('click',()=>closeConfirm(false));
+$('confirm-dialog')?.addEventListener('cancel',event=>{event.preventDefault();closeConfirm(false);});
+
+function initSidebar(){
+    const minW=180,defW=256;
+    const maxW=()=>Math.max(360,Math.min(640,Math.floor((window.innerWidth||1280)*0.45)));
+    const clampW=w=>Math.max(minW,Math.min(maxW(),Math.round(Number(w)||defW)));
+    const read=(k,d)=>{try{return localStorage.getItem(k)??d;}catch{return d;}};
+    const write=(k,v)=>{try{localStorage.setItem(k,String(v));}catch{}};
+    let width=clampW(read('toolbox.sidebarWidth',defW));
+    let collapsed=read('toolbox.sidebarCollapsed','0')==='1';
+    const apply=()=>{
+        width=clampW(width);
+        document.body.style.setProperty('--sidebar-w',width+'px');
+        document.body.classList.toggle('sidebar-collapsed',collapsed);
+        const expand=$('sidebar-expand');
+        if(expand)expand.hidden=!collapsed;
+        window.dispatchEvent(new Event('resize'));
+    };
+    const setCollapsed=next=>{collapsed=Boolean(next);write('toolbox.sidebarCollapsed',collapsed?'1':'0');apply();};
+    $('sidebar-collapse')?.addEventListener('click',()=>setCollapsed(true));
+    $('sidebar-expand')?.addEventListener('click',()=>setCollapsed(false));
+    const resizer=$('sidebar-resizer');
+    if(resizer){
+        resizer.addEventListener('dblclick',()=>{width=defW;write('toolbox.sidebarWidth',width);apply();});
+        resizer.addEventListener('pointerdown',event=>{
+            if(event.button!==0||collapsed)return;
+            event.preventDefault();
+            resizer.setPointerCapture?.(event.pointerId);
+            document.body.classList.add('sidebar-resizing');
+            const startX=event.clientX,startW=width;
+            const onMove=e=>{
+                width=clampW(startW+(e.clientX-startX));
+                document.body.style.setProperty('--sidebar-w',width+'px');
+            };
+            const onUp=()=>{
+                document.body.classList.remove('sidebar-resizing');
+                resizer.removeEventListener('pointermove',onMove);
+                resizer.removeEventListener('pointerup',onUp);
+                resizer.removeEventListener('pointercancel',onUp);
+                write('toolbox.sidebarWidth',width);
+                window.dispatchEvent(new Event('resize'));
+            };
+            resizer.addEventListener('pointermove',onMove);
+            resizer.addEventListener('pointerup',onUp);
+            resizer.addEventListener('pointercancel',onUp);
+        });
+    }
+    window.addEventListener('resize',()=>{
+        if(collapsed)return;
+        const clamped=clampW(width);
+        if(clamped!==width){
+            width=clamped;
+            document.body.style.setProperty('--sidebar-w',width+'px');
+        }
+    });
+    document.addEventListener('keydown',event=>{
+        if((event.ctrlKey||event.metaKey)&&!event.shiftKey&&!event.altKey&&event.key.toLowerCase()==='b'){
+            const tag=document.activeElement?.tagName;
+            if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
+            event.preventDefault();
+            setCollapsed(!collapsed);
+        }
+    });
+    apply();
+}
+initSidebar();
 fillAmounts('live-amount', state.kind);
 fillAmounts('history-amount', 'gifts');
 $('history-amount').hidden = true;

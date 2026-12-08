@@ -79,42 +79,82 @@ function createEventParser(readConfig) {
             price: unitCoin,
             coinType: coinType === 'gold' ? 'gold' : 'silver'
         };
-        if (cleanName) giftCatalogByName.set(cleanName, entry);
         if (entry.id) giftCatalogById.set(entry.id, entry);
+        if (cleanName) {
+            const existing = giftCatalogByName.get(cleanName);
+            if (!existing) {
+                giftCatalogByName.set(cleanName, entry);
+            } else if (existing.builtin) {
+                if (existing.price === entry.price && existing.coinType === entry.coinType && !existing.id && entry.id) {
+                    giftCatalogByName.set(cleanName, { ...existing, id: entry.id });
+                } else if (existing.price !== entry.price && entry.coinType === 'gold') {
+                    giftCatalogByName.set(cleanName, { ...existing, hasVariants: true });
+                }
+            } else if (existing.price !== entry.price || existing.coinType !== entry.coinType) {
+                const chosen = existing.coinType === 'gold' && entry.coinType === 'gold'
+                    ? (entry.price < existing.price ? entry : existing)
+                    : (entry.coinType === 'gold' ? entry : existing);
+                giftCatalogByName.set(cleanName, { ...chosen, ambiguous: true });
+            }
+        }
     }
 
     function ingestGiftConfigData(data) {
         if (!data || typeof data !== 'object') return;
-        const lists = [
-            data.list,
-            data.global_gift?.list,
-            data.room_gift_list?.gold_list,
-            data.room_gift_list?.silver_list,
-            data.activity_list,
-            data.discount_gift_list,
-            data.tab_list?.flatMap?.(t => t?.list || [])
+        const groups = [
+            { arr: data.room_gift_list?.gold_list, fromRoomPanel: true },
+            { arr: data.room_gift_list?.silver_list, fromRoomPanel: true },
+            { arr: data.list, fromRoomPanel: false },
+            { arr: data.global_gift?.list, fromRoomPanel: false },
+            { arr: data.activity_list, fromRoomPanel: false },
+            { arr: data.discount_gift_list, fromRoomPanel: false },
+            { arr: data.tab_list?.flatMap?.(t => t?.list || []), fromRoomPanel: false }
         ];
-        for (const arr of lists) {
+        for (const { arr, fromRoomPanel } of groups) {
             if (!Array.isArray(arr)) continue;
             for (const g of arr) {
                 const id = Number(g?.id ?? g?.gift_id);
                 const name = String(g?.name || '').trim();
                 const price = Number(g?.price) || 0;
                 const coinType = String(g?.coin_type || '').toLowerCase() === 'gold' ? 'gold' : 'silver';
-                if (name) giftCatalogByName.set(name, { id, name, price, coinType });
                 if (Number.isFinite(id) && id > 0) giftCatalogById.set(id, { id, name, price, coinType });
+                if (!name) continue;
+                const existing = giftCatalogByName.get(name);
+                if (!existing) {
+                    giftCatalogByName.set(name, { id, name, price, coinType, fromRoomPanel });
+                } else if (existing.builtin) {
+                    if (existing.price === price && existing.coinType === coinType && !existing.id && Number.isFinite(id) && id > 0) {
+                        giftCatalogByName.set(name, { ...existing, id });
+                    } else if (coinType === 'gold' && price > 0 && existing.price !== price) {
+                        giftCatalogByName.set(name, { ...existing, hasVariants: true });
+                    }
+                } else if (fromRoomPanel && !existing.fromRoomPanel) {
+                    const diffGold = existing.coinType === 'gold' && coinType === 'gold' && existing.price > 0 && price > 0 && existing.price !== price;
+                    giftCatalogByName.set(name, { id, name, price, coinType, fromRoomPanel: true, ambiguous: Boolean(existing.ambiguous || diffGold) });
+                } else if (existing.fromRoomPanel && !fromRoomPanel) {
+                    if (existing.coinType === 'gold' && coinType === 'gold' && existing.price > 0 && price > 0 && existing.price !== price) {
+                        giftCatalogByName.set(name, { ...existing, ambiguous: true });
+                    }
+                } else if (existing.coinType === 'gold' && coinType === 'gold' && existing.price > 0 && price > 0) {
+                    if (existing.price !== price) {
+                        const chosen = price < existing.price ? { id, name, price, coinType, fromRoomPanel } : existing;
+                        giftCatalogByName.set(name, { ...chosen, ambiguous: true });
+                    }
+                } else if (coinType === 'gold' && price > 0 && (existing.coinType !== 'gold' || existing.price <= 0)) {
+                    giftCatalogByName.set(name, { id, name, price, coinType, fromRoomPanel, ambiguous: Boolean(existing.ambiguous) });
+                }
             }
         }
     }
     function lookupGiftCatalog(id, name) {
         const numId = Number(id);
-        if (Number.isFinite(numId) && numId > 0 && giftCatalogById.has(numId)) return giftCatalogById.get(numId);
+        if (Number.isFinite(numId) && numId > 0 && giftCatalogById.has(numId)) return { ...giftCatalogById.get(numId), byId: true };
         const key = String(name || '').trim();
         if (!key) return null;
-        if (giftCatalogByName.has(key)) return giftCatalogByName.get(key);
+        if (giftCatalogByName.has(key)) return { ...giftCatalogByName.get(key), byId: false };
         // 兼容限时改名/活动副标题礼物，如「喜欢你（钟意你）」回退匹配「喜欢你」
         const stripped = key.replace(/[（(][^）)]*[）)]\s*$/, '').trim();
-        if (stripped && stripped !== key && giftCatalogByName.has(stripped)) return giftCatalogByName.get(stripped);
+        if (stripped && stripped !== key && giftCatalogByName.has(stripped)) return { ...giftCatalogByName.get(stripped), byId: false };
         return null;
     }
 
@@ -282,11 +322,13 @@ function createEventParser(readConfig) {
                 if (!giftName || /[\x00-\x1f]/.test(giftName)) continue;
 
                 let coinType = catalog?.coinType || (rawCoin > 0 ? 'gold' : 'silver');
+                const unitLooksTotal = num > 1 && pbUnitCoin > 0 && catalog && (catalog.byId || !catalog.ambiguous) && catalog.price > 0
+                    && pbUnitCoin === catalog.price * num;
                 let totalCoin = pbTotalCoin > 0 && pbUnitCoin > 0
-                    ? Math.max(pbTotalCoin, pbUnitCoin * num)
-                    : (pbTotalCoin > 0 ? pbTotalCoin : pbUnitCoin * num);
-                // 若协议只传了单价（如薯条×10传了100），按数量乘以单价修正总价
-                if (num > 1 && catalog?.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
+                    ? Math.max(pbTotalCoin, unitLooksTotal ? pbUnitCoin : pbUnitCoin * num)
+                    : (pbTotalCoin > 0 ? pbTotalCoin : (unitLooksTotal ? pbUnitCoin : pbUnitCoin * num));
+                // 若协议只传了单价（如薯条×10传了100），仅在无单价且目录非歧义时按数量乘以单价修正总价
+                if (num > 1 && pbUnitCoin <= 0 && catalog && (catalog.byId || !catalog.ambiguous) && catalog.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
                     totalCoin = catalog.price * num;
                 }
                 if (totalCoin <= 0 && catalog && catalog.coinType === 'gold' && catalog.price > 0) {
@@ -313,6 +355,7 @@ function createEventParser(readConfig) {
                     medalLevel: resolvedBadge.medalLevel || 0,
                     medalGuard: resolvedBadge.medalGuard || 0,
                     guardLevel: resolvedBadge.guardLevel || 0,
+                    giftId: Number(giftId) || 0,
                     text: giftName,
                     quantity: num,
                     coinType,
@@ -436,6 +479,7 @@ function createEventParser(readConfig) {
                 medalLevel: badge.medalLevel,
                 medalGuard: badge.medalGuard,
                 guardLevel: badge.guardLevel,
+                giftId: Number(data.gift_id ?? data.giftId) || 0,
                 text, quantity,
                 coinType, price, bagValued: isBagValued, comboId: batchComboId, isCombo: true
             };
@@ -459,7 +503,8 @@ function createEventParser(readConfig) {
                 ? rawPriceCoin
                 : (Number.isFinite(blindOrigCoin) && blindOrigCoin > 0 ? blindOrigCoin : 0));
         const rawTotalCoin = Number(data.total_coin);
-        const catalog = lookupGiftCatalog(data.giftId ?? data.gift_id, rawGiftName)
+        const giftIdNum = Number(data.giftId ?? data.gift_id) || 0;
+        const catalog = lookupGiftCatalog(giftIdNum, rawGiftName)
             || (blindOrigName ? lookupGiftCatalog(blind?.original_gift_id, blindOrigName) : null);
         let totalCoin = (Number.isFinite(rawTotalCoin) && rawTotalCoin > 0)
             ? rawTotalCoin
@@ -468,9 +513,11 @@ function createEventParser(readConfig) {
                 : (catalog && catalog.coinType === 'gold' && catalog.price > 0 ? catalog.price * quantity : 0));
         // 防止 B站部分批量/连击包 total_coin 只返回单件价格（如薯条×10 返回 100 金瓜子）导致少乘数量
         if (quantity > 1) {
-            if (unitCoin > 0 && totalCoin > 0 && totalCoin < unitCoin * quantity && totalCoin === unitCoin) {
-                totalCoin = unitCoin * quantity;
-            } else if (catalog && catalog.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
+            if (unitCoin > 0) {
+                if (totalCoin > 0 && totalCoin < unitCoin * quantity && totalCoin === unitCoin) {
+                    totalCoin = unitCoin * quantity;
+                }
+            } else if (catalog && (catalog.byId || !catalog.ambiguous) && catalog.coinType === 'gold' && catalog.price > 0 && totalCoin === catalog.price) {
                 totalCoin = catalog.price * quantity;
             }
         }
@@ -511,6 +558,7 @@ function createEventParser(readConfig) {
             medalLevel: badge.medalLevel,
             medalGuard: badge.medalGuard,
             guardLevel: badge.guardLevel,
+            giftId: giftIdNum,
             text, quantity,
             coinType, price, bagValued: isBagValued, isBlind: Boolean(blind || /盲盒/.test(text)), comboId: batchComboId
         };
