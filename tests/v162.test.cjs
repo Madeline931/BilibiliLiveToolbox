@@ -13,7 +13,7 @@ const {parseCustomList,sortWordsAlphaPinyin}=require('../server/words.cjs');
 const {version}=require('../package.json');
 const root=join(__dirname,'..'), room='10000001',uid='1000000001',now=Date.now();
 const web=readFileSync(join(root,'web/app.mjs'),'utf8'), script=readFileSync(join(root,'bilibili-live-toolbox.user.js'),'utf8');
-function temp(t){const directory=mkdtempSync(join(tmpdir(),'toolbox162-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));return directory}
+function temp(t){const directory=mkdtempSync(join(tmpdir(),'toolbox162-'));t.after(()=>rmSync(directory,{recursive:true,force:true,maxRetries:5,retryDelay:100}));return directory}
 function slice(source,start,end){const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert.ok(a>=0&&b>a,start);return source.slice(a,b)}
 function rowBuilder(){
     const rowCard=slice(web,'function rowCard(','const feedStates=');

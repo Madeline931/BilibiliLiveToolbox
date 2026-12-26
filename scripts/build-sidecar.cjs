@@ -35,12 +35,43 @@ async function main() {
     const blob = path.join(stage, 'sea.blob');
     if (!injectOnly) {
     const esbuild = require('esbuild');
-    await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
+    // Node 26 has a native SEA builder. Resolve modules from each importer
+    // so bundling works even when Windows restricts listing parent folders.
+    const nativeSea = process.platform==='win32' && Number(process.versions.node.split('.')[0])>=26;
+    if (nativeSea) {
+        const {createRequire,isBuiltin}=require('node:module');
+        const load=createRequire(path.join(project,'package.json'));
+        const result=await esbuild.build({
+            entryPoints:['./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
+            plugins:[{name:'node-resolver',setup(build){
+                build.onResolve({filter:/.*/},args=>{
+                    if(isBuiltin(args.path)||['bufferutil','utf-8-validate'].includes(args.path))
+                        return {path:args.path,external:true};
+                    const file=(args.importer?createRequire(args.importer):load).resolve(args.path);
+                    if(!file.startsWith(project+path.sep))throw Error('Dependency outside project: '+file);
+                    return {path:file,namespace:'project'};
+                });
+                build.onLoad({filter:/.*/,namespace:'project'},args=>({
+                    contents:fs.readFileSync(args.path,'utf8'),loader:args.path.endsWith('.json')?'json':'js'
+                }));
+            }}]
+        });
+        fs.writeFileSync(bundled,result.outputFiles[0].contents);
+    } else await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
         bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
     const files = ['index.html', 'app.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
     const config = path.join(stage, 'sea.json');
     const assets = Object.fromEntries(files.map(file => [file, path.join(project, 'web', file)]));
     assets['schema.sql'] = path.join(project, 'server', 'schema.sql');
+    if (nativeSea) {
+        const candidate=path.join(stage,'toolbox-server.exe');
+        fs.writeFileSync(config, JSON.stringify({main:bundled,output:candidate,assets,disableExperimentalSEAWarning:true}));
+        execFileSync(process.execPath, ['--build-sea='+config], {stdio:'inherit'});
+        fs.mkdirSync(path.dirname(executable),{recursive:true});
+        fs.copyFileSync(candidate,executable);
+        console.log('Built '+executable+' ('+fs.statSync(executable).size+' bytes)');
+        return;
+    }
     fs.writeFileSync(config, JSON.stringify({ main: bundled, output: blob, assets, disableExperimentalSEAWarning: true }));
     execFileSync(process.execPath, ['--experimental-sea-config', config], { stdio: 'inherit' });
     }

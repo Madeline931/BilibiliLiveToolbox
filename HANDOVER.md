@@ -1,3 +1,14 @@
+# v1.6.8 归档维护交接
+
+- 入口为 `Archive-Check.cmd` 和 `scripts/archive-check.cjs`。独立脚本无需启动新版服务。使用说明见 README。
+- `server/archive-tools.cjs` 管理快照、只读校验、迁移演练与核对。仅在临时副本上构造 Archive。场次比对覆盖主键、房间、起止时间、最后直播时间、修订号和覆盖区间，允许场次 payload 新增证据。另 7 张表逐行核对所有列。
+- `server/archive-jobs.cjs` 与 `server/main.cjs` 提供本机鉴权接口 GET / POST `/api/archive-maintenance`。POST 使用 backup、check 或 rehearse，后两者需要 file 文件名。服务同一时间接受一个任务，子进程基于 IPC 汇报进度，打包后使用同一程序的 --archive-task 入口。独立命令行不共享服务的任务锁，请勿同时发起多份大库演练。
+- 备份目录为数据目录下的 archive-backups。脚本默认读取 Windows 用户配置目录，使用自定义目录时显式传入源库路径。Web 界面仅显示本机服务目录中的备份。
+- 在 Windows Node 26.14 上运行 npm ci、npm test、npm run build:sidecar。此版本为 Node 26 加入原生 SEA 构建路径。测试服务时先设置 TOOLBOX_DATA_DIR 指向隔离目录并选用空闲端口。实际使用的 v1.6.6 保持不变。
+- db.cjs、schema.sql、scene-evidence.cjs 和 diagnostics.cjs 与工作区 v1.6.7 完全相同。旧版记录如下，当前交付范围和验证结论以本节及 VALIDATION.md 首节为准。
+
+---
+
 # Bilibili Live Toolbox v1.6.7 项目交接文档（HANDOVER）
 
 > **生成时间**：2026-12-27  

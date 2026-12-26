@@ -223,6 +223,8 @@ async function bootstrap() {
     if ($('token-dialog').open) $('token-dialog').close();
     $('account-open').hidden = $('account-settings').hidden = $('lan-toggle').disabled = !data.local;
     $('browser-open').hidden = !data.local;
+    $('archive-tools').hidden=!data.local;
+    if(state.tab==='settings'&&data.local)void archivePanel();
     t('pair-address', 'http://127.0.0.1:' + data.network.port);
     $('browser-open').href='http://127.0.0.1:'+data.network.port+'/';
     applyTheme();
@@ -640,8 +642,63 @@ function renderNetwork(network) {
         : '默认仅在本机开放面板。');
 }
 
+let archiveTimer, archiveEpoch=0;
+function archiveSummary(result){
+    const s=result.stats, lines=[];
+    if(result.file)lines.push(result.file);
+    if(s){
+        lines.push('场次 '+s.scenes+' · 弹幕 '+s.chats.toLocaleString('zh-CN')+' · 收费及礼物记录 '+s.records.toLocaleString('zh-CN')+' · 未归场 '+s.unassigned);
+        if(s.revenue.length)lines.push(s.revenue.map(r=>({gift:'礼物',guard:'大航海',sc:'SC'}[r.kind]||r.kind)+' '+money.format(r.yuan)).join(' · '));
+    }
+    if(result.diagnostics){
+        const d=result.diagnostics;
+        lines.push((result.alreadyMigrated?'备份已迁移，本次复核重复启动':'已在临时副本完成升级')+'，两次打开均通过 '+result.matchedTables.length+' 张表的比对。');
+        lines.push('待关注 · 未结束 '+d.unended+' 场，场次重叠 '+d.overlap+' 组，事件越界 '+d.eventsBeyondEnd+' 场，孤立场次引用 '+d.orphans+' 组。');
+    }
+    return lines.join('\n');
+}
+function archiveBusy(busy){
+    const disabled=busy||!$('archive-file').value;
+    $('archive-backup').disabled=busy;
+    for(const id of ['archive-file','archive-check','archive-rehearse']) $(id).disabled=disabled;
+}
+async function archivePanel(action){
+    if(!state.local)return;
+    const epoch=++archiveEpoch, select=$('archive-file');
+    clearTimeout(archiveTimer);
+    if(action){archiveBusy(true);t('archive-status','正在提交…');t('archive-result','')}
+    try{
+        const data=await api('/api/archive-maintenance',action?{method:'POST',body:{action,file:select.value}}:{});
+        if(epoch!==archiveEpoch)return;
+        const {task,dir,backups}=data, busy=task.state==='running';
+        const wanted=select.value;
+        select.replaceChildren(...backups.map(f=>opt(f.file,when(f.created)+' · '+(f.bytes/1048576).toFixed(1)+' MiB · '+f.file.slice(-19,-7))));
+        if(!backups.length)select.append(opt('','尚无备份'));
+        if(backups.some(f=>f.file===wanted)&&!(task.action==='backup'&&task.state==='done'))select.value=wanted;
+        t('archive-location','保存目录  '+dir);
+        const bar=$('archive-progress');bar.hidden=!busy;
+        if(typeof task.percent==='number'&&task.percent<100)bar.value=task.percent;else bar.removeAttribute('value');
+        const label={backup:'备份已保存，快速校验通过',check:'完整性检查通过',rehearse:'迁移演练通过'}[task.action];
+        t('archive-status',busy?task.stage+(typeof task.percent==='number'&&task.percent<100?' '+task.percent+'%':''):
+            task.state==='failed'?'任务失败 · '+task.error:task.state==='done'?label+' · '+(task.result.durationMs/1000).toFixed(1)+' 秒':
+            backups.length?'请选择要检查的备份':'可立即创建第一份备份');
+        t('archive-result',task.result?archiveSummary(task.result):'');
+        archiveBusy(busy);
+        if(busy&&state.tab==='settings')archiveTimer=setTimeout(()=>void archivePanel(),1000);
+    }catch(e){
+        if(epoch!==archiveEpoch)return;
+        archiveBusy(false);$('archive-progress').hidden=true;t('archive-status','暂时无法更新任务状态 · '+e.message);
+        if(state.tab==='settings')archiveTimer=setTimeout(()=>void archivePanel(),4000);
+    }
+}
+for(const action of ['backup','check','rehearse']){
+    $('archive-'+action).addEventListener('click',()=>void archivePanel(action));
+}
+
 function chooseTab(tab) {
     state.tab = tab;
+    clearTimeout(archiveTimer);
+    if(tab==='settings'&&state.local)void archivePanel();
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
     for (const button of selectAll('.nav')) {
         const active = button.dataset.tab === tab;

@@ -195,6 +195,26 @@
         </article>
       </div>
 
+      <article class="glass archive-tools" id="archive-tools" hidden>
+        <div class="card-head">
+          <div><h2>归档备份与检查</h2><p class="muted">可在采集时备份。检查和演练只读取选中的备份，迁移在临时副本上完成。</p></div>
+          <button type="button" class="primary" id="archive-backup">立即备份</button>
+        </div>
+        <div class="archive-controls">
+          <label for="archive-file">本机备份</label>
+          <select id="archive-file" disabled></select>
+          <button type="button" class="subtle" id="archive-check" disabled>完整性检查</button>
+          <button type="button" class="subtle" id="archive-rehearse" disabled>迁移演练</button>
+        </div>
+        <div class="archive-feedback" role="status" aria-live="polite">
+          <strong id="archive-status">正在读取备份列表…</strong>
+          <progress id="archive-progress" max="100" hidden></progress>
+          <div id="archive-result"></div>
+        </div>
+        <small class="muted" id="archive-location"></small>
+        <small class="muted">备份含弹幕和消费记录，不含登录凭据、配对令牌及尚未入库的消息。演练需额外预留约一份数据库的空间。</small>
+      </article>
+
       <form id="settings-form" class="glass" autocomplete="off">
         <div class="section-head"><h2>脚本同步设置</h2><span class="muted">修改后实时同步至已配对的脚本猫插件</span></div>
         <div id="settings-fields" class="settings-grid"></div>

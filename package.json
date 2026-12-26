@@ -1,6 +1,6 @@
 {
   "name": "bilibili-live-toolbox-desktop",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "private": true,
   "description": "Local Bilibili live archive and ScriptCat bridge",
   "license": "GPL-3.0-only",

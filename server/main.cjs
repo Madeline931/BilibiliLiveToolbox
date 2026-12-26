@@ -8,6 +8,7 @@ const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { isSea, getAsset } = require('node:sea');
 const { spawn } = require('node:child_process');
 const { WebSocketServer, WebSocket } = require('ws');
+const { maintenance, workerMain } = require('./archive-jobs.cjs');
 const { Archive, roomId, millis } = require('./db.cjs');
 const { inspectArchive } = require('./diagnostics.cjs');
 const SE = require('./scene-evidence.cjs');
@@ -62,6 +63,7 @@ function createApp(options = {}) {
     const token = readFileSync(tokenPath, 'utf8').trim();
     if (!/^[a-f0-9]{64}$/.test(token)) throw Error('本地配对密钥文件格式错误');
     const archive = new Archive(join(dataDir, 'archive.sqlite'));
+    const jobs = maintenance(dataDir);
     const bilibili = options.bilibili || new Bilibili(dataDir);
     const queries = new Queries(archive);
     const websocket = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
@@ -229,6 +231,14 @@ function createApp(options = {}) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
         }
 
+        if (path === '/api/archive-maintenance') {
+            if (!local) throw errorOf('归档维护仅限本机',403);
+            if (method === 'GET') return reply(res,jobs.status());
+            if (method === 'POST') {
+                const item = await body(req);
+                return reply(res,jobs.start(item.action,item.file),202);
+            }
+        }
         if (method === 'POST' && path === '/api/ws-ticket') {
             for (const [key, value] of tickets) if (value.expiry < Date.now()) tickets.delete(key);
             if (tickets.size > 100) throw errorOf('WebSocket 连接数过多', 429);
@@ -477,5 +487,8 @@ async function main() {
     }
 }
 
-if (require.main === module || isSea()) void main();
+if (require.main === module || isSea()) {
+    if (process.argv.includes('--archive-task')) workerMain();
+    else void main();
+}
 module.exports = { createApp };
