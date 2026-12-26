@@ -219,7 +219,7 @@ test('163 real generated bridge: desktop deletion, offline outbox, replay/migrat
         return ctx;
     }
     let first=harness();
-    db=await first.archive.open();assert.equal(db.version,4);
+    db=await first.archive.open();assert.equal(db.version,5);
     const items=table=>req(db.transaction(table).objectStore(table).getAll());
     await first.bridge.migrate();assert.equal(n(app.archive,'chats'),1);assert.equal(n(app.archive,'records'),3);
     app.archive.push({chats:[dmid]});assert.equal(n(app.archive,'chat_aliases'),1);

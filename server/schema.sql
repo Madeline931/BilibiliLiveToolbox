@@ -85,6 +85,30 @@ CREATE TABLE IF NOT EXISTS scene_cache (
   sceneId TEXT NOT NULL,
   dictHash TEXT NOT NULL,
   sceneRev INTEGER NOT NULL,
+  cacheVer INTEGER NOT NULL DEFAULT 2,
+  dataRev INTEGER NOT NULL DEFAULT 0,
   payload TEXT NOT NULL CHECK(json_valid(payload))
 );
 CREATE INDEX IF NOT EXISTS scene_cache_room ON scene_cache(room, sceneId);
+
+-- Per-scene event data version (includes 'unassigned' bucket per room).
+CREATE TABLE IF NOT EXISTS scene_data_versions (
+  room TEXT NOT NULL,
+  sceneId TEXT NOT NULL,
+  dataRev INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (room, sceneId)
+);
+
+-- Desktop-only append-only audit history of meaningful scene lifecycle transitions.
+CREATE TABLE IF NOT EXISTS scene_events (
+  eventId TEXT PRIMARY KEY,
+  sceneId TEXT NOT NULL,
+  room TEXT NOT NULL,
+  type TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  observedAt INTEGER NOT NULL,
+  occurredAt INTEGER,
+  details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS scene_events_room_scene ON scene_events(room, sceneId, observedAt);

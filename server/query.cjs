@@ -2,8 +2,11 @@
 
 const { once } = require('node:events');
 const words = require('./words.cjs');
-const { dataOf, dictKeys, roomId, millis, rangesUnion } = require('./db.cjs');
+const { STATS_CACHE_VERSION, dataOf, dictKeys, roomId, millis, rangesUnion } = require('./db.cjs');
+const SE = require('./scene-evidence.cjs');
 
+const RANK_SAMPLE_LIMIT = 300000;
+const PAGE_SCAN_BUDGET = 30000;
 const guardNames = ['', '总督', '提督', '舰长'];
 const chatColumns = ['房间', '本机观察时间', '昵称', 'UID', '大航海', '荣耀等级', '粉丝牌', '弹幕', '表情'];
 const recordColumns = ['房间', '时间', '类型', '用户', 'UID', '荣耀等级', '粉丝牌', '内容/礼物', '数量', '价值(元)', '记录备注'];
@@ -14,14 +17,14 @@ const pageSize = p => Math.min(1000, Math.max(1, Math.floor(Number(p.get('limit'
 
 function csvValues(row, chat) {
     if (chat) return [row.room, new Date(row.time).toISOString(), row.user, row.uid,
-        guardNames[row.guardLevel] || '普通', level(row), medal(row), row.text, (row.emojis || []).map(e => cleanName(e.name||e.rawName)).join(' ')];
+        guardNames[row.guardLevel] || '普通', level(row), medal(row), row.text, (row.emojis || []).map(e => cleanName(e.name || e.rawName)).join(' ')];
     const recordType = row.kind === 'guard' ? '大航海·' + (row.text || guardNames[row.guardLevel] || '舰长')
         : row.kind === 'sc' ? 'SC' : row.coinType === 'silver' ? '免费礼物' : '礼物';
     return [row.room, new Date(row.time).toISOString(), recordType, row.user, row.uid,
         level(row), medal(row), row.text, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
 }
 
-const {emojiKey,cleanName,cleanId,normalize,fullEmojiName} = require('./emojis.cjs');
+const { emojiKey, cleanName, cleanId, normalize, fullEmojiName } = require('./emojis.cjs');
 
 function scope(params, table, filters = true) {
     const clauses = [];
@@ -41,16 +44,16 @@ function scope(params, table, filters = true) {
             search.slice(0, 200), search.slice(0, 200), search.slice(0, 40));
         const guard = params.get('guard');
         if (guard === 'any') add('guardLevel>0');
-        else if (['0','1','2','3'].includes(guard)) add('guardLevel=?', Number(guard));
+        else if (['0', '1', '2', '3'].includes(guard)) add('guardLevel=?', Number(guard));
         if (table === 'records') {
             const kind = params.get('kind');
-            if (['gift','guard','sc'].includes(kind)) add('kind=?', kind);
+            if (['gift', 'guard', 'sc'].includes(kind)) add('kind=?', kind);
             if (kind === 'gifts') add("kind IN ('gift','guard')");
             const lower = params.get('min'), upper = params.get('max');
-            if (params.get('free')==='1') add("(kind='gift' AND (price=0 OR price IS NULL))");
+            if (params.get('free') === '1') add("(kind='gift' AND (price=0 OR price IS NULL))");
             else {
                 if (lower != null && lower.trim() !== '' && Number.isFinite(Number(lower))) add('price>=?', Number(lower));
-                if (upper != null && upper.trim() !== '' && Number.isFinite(Number(upper))) add(params.get('maxInclusive')==='1'?'price<=?':'price<?', Number(upper));
+                if (upper != null && upper.trim() !== '' && Number.isFinite(Number(upper))) add(params.get('maxInclusive') === '1' ? 'price<=?' : 'price<?', Number(upper));
             }
         }
     }
@@ -58,13 +61,16 @@ function scope(params, table, filters = true) {
 }
 
 class Queries {
-    constructor(archive) {
+    constructor(archive, options = {}) {
         this.archive = archive;
+        this.rankSampleLimit = Number(options.rankSampleLimit) || RANK_SAMPLE_LIMIT;
+        this.pageScanBudget = Number(options.pageScanBudget) || PAGE_SCAN_BUDGET;
         this.wordCache = new Map();
         this.rankCache = new Map();
         this.statsCache = new Map();
         this.dictRevision = '';
     }
+
     dictionary() {
         const dict = this.archive.dictionary();
         const revision = JSON.stringify(dict);
@@ -77,6 +83,7 @@ class Queries {
         }
         return dict;
     }
+
     tokens(row) {
         if (row.imageOnly || !row.text) return [];
         if (this.wordCache.has(row.text)) return this.wordCache.get(row.text);
@@ -85,149 +92,253 @@ class Queries {
         this.wordCache.set(row.text, result);
         return result;
     }
-    matchRank(row, rank, aliases=this.emojiAliases) {
+
+    matchRank(row, rank, aliases = this.emojiAliases) {
         if (!rank) return true;
-        const target=rank.slice(2);
-        if(rank.startsWith('w:')) return this.tokens(row).includes(target);
-        if(rank.startsWith('e:')) return (row.emojis||[]).some(e=>emojiKey(e)===target || (e.id && 'id:'+cleanId(e.id)===target) || 'name:'+fullEmojiName(e).toLowerCase()===target || aliases?.get(emojiKey(e))===target);
+        const target = rank.slice(2);
+        if (rank.startsWith('w:')) return this.tokens(row).includes(target);
+        if (rank.startsWith('e:')) return (row.emojis || []).some(e => emojiKey(e) === target || (e.id && 'id:' + cleanId(e.id) === target) || 'name:' + fullEmojiName(e).toLowerCase() === target || aliases?.get(emojiKey(e)) === target);
         return true;
     }
+
     page(table, params) {
         const { where, args } = scope(params, table);
-        const asc=params.get('order')==='asc';
-        const before = millis(params.get('before')), after=millis(params.get('after'));
-        const page = before || after ? (where ? ' AND ' : ' WHERE ') + (before?'(time,key)<(?,?)':'(time,key)>(?,?)') : '';
-        if (before || after) args.push(before||after, params.get(before?'beforeKey':'afterKey') || (before?'\uffff':''));
+        const asc = params.get('order') === 'asc';
+        const before = millis(params.get('before')), after = millis(params.get('after'));
+        const page = before || after ? (where ? ' AND ' : ' WHERE ') + (before ? '(time,key)<(?,?)' : '(time,key)>(?,?)') : '';
+        if (before || after) args.push(before || after, params.get(before ? 'beforeKey' : 'afterKey') || (before ? '\uffff' : ''));
         const rank = table === 'chats' ? params.get('rank') : null;
         const limit = pageSize(params);
+        const budget = this.pageScanBudget;
         const items = [];
         let visited = 0;
         let cursor = null;
-        if (rank) {this.dictionary(); if(rank.startsWith('e:')) this.ranks(params);}
-        const statement = this.archive.sql('SELECT payload FROM ' + table + where + page + ' ORDER BY time '+(asc?'ASC,key ASC':'DESC,key DESC')+' LIMIT ?');
-        for (const raw of statement.iterate(...args, rank ? 30001 : limit + 1)) {
+        if (rank) { this.dictionary(); if (rank.startsWith('e:')) this.ranks(params); }
+        const statement = this.archive.sql('SELECT payload FROM ' + table + where + page + ' ORDER BY time ' + (asc ? 'ASC,key ASC' : 'DESC,key DESC') + ' LIMIT ?');
+        for (const raw of statement.iterate(...args, rank ? budget + 1 : limit + 1)) {
             const row = dataOf(raw);
-            if (items.length === limit || ++visited > 30000) {
+            if (items.length === limit || ++visited > budget) {
                 cursor = items.length === limit ? items.at(-1) : cursor;
-                return { items, next: cursor ? [cursor.time, cursor.key] : null };
+                return { items, next: cursor ? [cursor.time, cursor.key] : null, scanned: visited - 1, exhausted: false };
             }
             cursor = row;
-            if(!this.matchRank(row,rank)) continue;
-            if(row.emojis) row.emojis=row.emojis.map(normalize);
+            if (!this.matchRank(row, rank)) continue;
+            if (row.emojis) row.emojis = row.emojis.map(normalize);
             items.push(row);
         }
-        return { items, next: null };
+        return { items, next: null, scanned: visited, exhausted: true };
     }
+
     timeline(params) {
+        const asc = params.get('order') === 'asc';
         const chat = this.page('chats', params);
         const rec = this.page('records', params);
         const rows = [...chat.items.map(row => ({ ...row, kind: 'chat' })), ...rec.items]
-            .sort((a,b)=>(params.get('order')==='asc'?1:-1)*(a.time-b.time||(a.key<b.key?-1:a.key>b.key?1:0)));
+            .sort((a, b) => (asc ? 1 : -1) * (a.time - b.time || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)));
         const items = rows.slice(0, pageSize(params));
         const last = items.at(-1);
-        return { items, next: last && (rows.length > items.length || chat.next || rec.next) ? [last.time, last.key] : null };
+        if (last) {
+            return { items, next: (rows.length > items.length || chat.next || rec.next) ? [last.time, last.key] : null };
+        }
+        const cursors = [chat.next, rec.next].filter(Boolean);
+        if (!cursors.length) return { items: [], next: null };
+        cursors.sort((a, b) => (asc ? 1 : -1) * (a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+        return { items: [], next: cursors[0] };
     }
+
     rankedParams(params, end) {
         const ranked = new URLSearchParams(params);
         ranked.delete('q');
         const window = params.get('window');
-        if (['5','10','30'].includes(window)) {ranked.set('from', Math.max(millis(params.get('from')), end - Number(window) * 60000));ranked.set('to',end);}
+        if (['5', '10', '30'].includes(window)) { ranked.set('from', Math.max(millis(params.get('from')), end - Number(window) * 60000)); ranked.set('to', end); }
         return ranked;
     }
-    stats(params, now = Date.now()) {
+
+    _sceneScopeVersion(room, sceneParam) {
+        if (room && sceneParam) {
+            const scRev = sceneParam === 'unassigned' ? 0 : (this.archive.one('SELECT revision FROM scenes WHERE id=?', sceneParam)?.revision || 0);
+            const dataRev = this.archive.sceneDataVersion(room, sceneParam);
+            return `s:${room}:${sceneParam}:${scRev}:${dataRev}:${this.archive.mutationVersion}`;
+        }
+        return JSON.stringify(this.archive.roomDataSnapshot(room));
+    }
+
+    stats(params, now = Date.now(), hooks = {}) {
         const summaryOnly = params.get('summary') === '1';
         const room = roomId(params.get('room'));
         const sceneParam = params.get('scene') ? params.get('scene').slice(0, 100) : '';
         const windowParam = params.get('window') || 'all';
         const hasCustomRange = Boolean(millis(params.get('from')) || millis(params.get('to')));
-        const sceneRow = sceneParam && !summaryOnly ? this.archive.one('SELECT revision,payload FROM scenes WHERE id=?', sceneParam) : null;
+        const sceneRow = sceneParam && sceneParam !== 'unassigned' && !summaryOnly
+            ? this.archive.one('SELECT revision,payload FROM scenes WHERE id=?', sceneParam)
+            : null;
         const scene = sceneRow ? dataOf(sceneRow) : null;
         const latestScene = summaryOnly ? null : (scene || (room ? this.archive.scenes(room)[0] : null));
         const active = summaryOnly ? false : this.archive.active(latestScene, now);
-        const cacheableFinished = Boolean(!summaryOnly && scene && scene.endedAt > 0 && !active && !hasCustomRange && ['all', '5', '10', '30'].includes(windowParam));
+        const sceneState = scene ? SE.deriveSceneState(scene) : '';
+        const cacheableFinished = Boolean(
+            !summaryOnly && scene && sceneState === 'ENDED' && scene.endedAt > 0 && !active
+            && !hasCustomRange && ['all', '5', '10', '30'].includes(windowParam)
+        );
         const dictHash = summaryOnly ? '' : (this.dictionary(), this.dictRevision);
+        const mutVer = this.archive.mutationVersion;
+        const dataRev = scene ? this.archive.sceneDataVersion(scene.room, scene.id) : 0;
+
         if (cacheableFinished) {
             const cacheKey = JSON.stringify([scene.room, scene.id, windowParam]);
-            const persisted = this.archive.one('SELECT payload FROM scene_cache WHERE cacheKey=? AND dictHash=? AND sceneRev=?', cacheKey, dictHash, sceneRow.revision);
+            const persisted = this.archive.one(
+                'SELECT payload FROM scene_cache WHERE cacheKey=? AND cacheVer=? AND dictHash=? AND sceneRev=? AND dataRev=?',
+                cacheKey, STATS_CACHE_VERSION, dictHash, sceneRow.revision, dataRev
+            );
             if (persisted) {
                 const cached = JSON.parse(persisted.payload);
                 this.emojiAliases = new Map(cached.aliases || []);
                 return cached.stats;
             }
         }
+
         const statsKey = !summaryOnly ? JSON.stringify([room, sceneParam, windowParam, params.get('from') || '', params.get('to') || '', active ? 1 : 0]) : '';
-        const roomVer = this.archive.roomVersion(room);
-        const mutVer = this.archive.mutationVersion;
+        const scopeVer = !summaryOnly ? this._sceneScopeVersion(room, sceneParam) : '';
         if (!summaryOnly) {
             const mem = this.statsCache.get(statsKey);
-            if (mem && mem.dict === dictHash && mem.mutVer === mutVer && (!active || mem.value.total >= 5000)) {
-                if (mem.ver === roomVer || (mem.value.total >= 5000 && Date.now() - mem.at < 10000)) {
+            if (mem && mem.dict === dictHash && mem.mutVer === mutVer) {
+                if (mem.ver === scopeVer) {
                     this.emojiAliases = mem.aliases;
                     return mem.value;
                 }
+                // Short-term 10s reuse is allowed ONLY for active live scenes (>=5000 chats) and reports updatedAt;
+                // historical/ended scenes never reuse stale versions (C03).
+                if (active && mem.value.total >= 5000 && Date.now() - mem.at < 10000) {
+                    this.emojiAliases = mem.aliases;
+                    return { ...mem.value, updatedAt: mem.at, cachedLive: true };
+                }
             }
         }
-        const { where, args } = scope(params, 'chats', false);
-        const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT CASE WHEN uid!='' THEN 'uid:'||uid WHEN user!='' THEN 'name:'||user END) AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
-        const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(CASE WHEN kind='gift' THEN price ELSE 0 END),0) AS giftYuan,COALESCE(SUM(CASE WHEN kind='guard' THEN price ELSE 0 END),0) AS guardYuan,COALESCE(SUM(CASE WHEN kind='sc' THEN price ELSE 0 END),0) AS scYuan,MAX(time) AS latest FROM records" + where, ...args);
-        rec.totalYuan=rec.giftYuan+rec.guardYuan+rec.scYuan;
-        const latest=Math.max(count.latest||0,rec.latest||0)||null;
-        if(summaryOnly)return {...count,latest,records:rec};
-        const end = millis(params.get('to')) || (active?now:scene?.endedAt || (scene?Math.max(scene.lastLiveAt||0,latest||0):latest) || latestScene?.lastLiveAt || now);
-        const bucket = Math.floor(end / 60000) * 60000;
-        const since = bucket - 9 * 60000;
-        const bins = Array.from({ length: 10 }, (_unused, index) => ({ at: since + index * 60000, count: 0 }));
-        const add = where ? ' AND ' : ' WHERE ';
-        const data = this.archive.rows('SELECT CAST((time-?)/60000 AS INTEGER) AS bin,COUNT(*) AS count FROM chats' + where + add + 'time BETWEEN ? AND ? GROUP BY bin',
-            since, ...args, since, end);
-        for (const { bin, count } of data) if (bins[bin]) bins[bin].count = count;
-        const ranked = this.rankedParams(params, end);
-        const rank = this.ranks(ranked);
-        const coverage = scene ? this.coverage(scene, end) : null;
-        const result = { ...count, latest, rate: bins.at(-1).count, bins, records: rec, ...rank, coverage,
-            rankFrom: millis(ranked.get('from')), rankTo: millis(ranked.get('to')) };
-        if (this.statsCache.size >= 24) this.statsCache.delete(this.statsCache.keys().next().value);
-        this.statsCache.set(statsKey, { value: result, aliases: this.emojiAliases, ver: roomVer, mutVer, dict: dictHash, at: Date.now() });
-        if (cacheableFinished) {
-            const cacheKey = JSON.stringify([scene.room, scene.id, windowParam]);
-            try {
-                this.archive.run(
-                    'INSERT INTO scene_cache(cacheKey,room,sceneId,dictHash,sceneRev,payload) VALUES (?,?,?,?,?,?) ON CONFLICT(cacheKey) DO UPDATE SET dictHash=excluded.dictHash,sceneRev=excluded.sceneRev,payload=excluded.payload',
-                    cacheKey, scene.room, scene.id, dictHash, sceneRow.revision,
-                    JSON.stringify({ stats: result, aliases: [...(this.emojiAliases || [])] })
-                );
-            } catch {}
+
+        // Cross-scene / multi-segment consistency check (C04): retry once if snapshot changes mid-read.
+        let attempts = 0;
+        for (;;) {
+            attempts++;
+            const snapBefore = !summaryOnly ? this._sceneScopeVersion(room, sceneParam) : '';
+            const { where, args } = scope(params, 'chats', false);
+            const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT CASE WHEN uid!='' THEN 'uid:'||uid WHEN user!='' THEN 'name:'||user END) AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
+            const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(CASE WHEN kind='gift' THEN price ELSE 0 END),0) AS giftYuan,COALESCE(SUM(CASE WHEN kind='guard' THEN price ELSE 0 END),0) AS guardYuan,COALESCE(SUM(CASE WHEN kind='sc' THEN price ELSE 0 END),0) AS scYuan,MAX(time) AS latest FROM records" + where, ...args);
+            rec.totalYuan = rec.giftYuan + rec.guardYuan + rec.scYuan;
+            const latest = Math.max(count.latest || 0, rec.latest || 0) || null;
+            if (summaryOnly) return { ...count, latest, records: rec };
+
+            const inferredEnd = scene && sceneState === 'INFERRED_ENDED' && scene.estimatedEndedAt ? scene.estimatedEndedAt : 0;
+            const end = millis(params.get('to')) || (active ? now : scene?.endedAt || inferredEnd || (scene ? Math.max(scene.lastLiveAt || 0, latest || 0) : latest) || latestScene?.lastLiveAt || now);
+            const bucket = Math.floor(end / 60000) * 60000;
+            const since = bucket - 9 * 60000;
+            const bins = Array.from({ length: 10 }, (_unused, index) => ({ at: since + index * 60000, count: 0 }));
+            const add = where ? ' AND ' : ' WHERE ';
+            const data = this.archive.rows('SELECT CAST((time-?)/60000 AS INTEGER) AS bin,COUNT(*) AS count FROM chats' + where + add + 'time BETWEEN ? AND ? GROUP BY bin',
+                since, ...args, since, end);
+            for (const { bin, count: c } of data) if (bins[bin]) bins[bin].count = c;
+
+            const ranked = this.rankedParams(params, end);
+            const rank = this.ranks(ranked, { active });
+            let nextStartedAt = 0;
+            if (scene) {
+                nextStartedAt = this.archive.one('SELECT startedAt FROM scenes WHERE room=? AND startedAt>? ORDER BY startedAt ASC LIMIT 1', scene.room, scene.startedAt)?.startedAt || 0;
+            }
+            const coverage = scene ? this.coverage(scene, end, nextStartedAt) : null;
+            const result = {
+                ...count, latest, rate: bins.at(-1).count, bins, records: rec, ...rank, coverage,
+                rankFrom: millis(ranked.get('from')), rankTo: millis(ranked.get('to')),
+                updatedAt: now
+            };
+
+            if (typeof hooks.beforeCacheWrite === 'function') hooks.beforeCacheWrite();
+
+            const snapAfter = this._sceneScopeVersion(room, sceneParam);
+            if (snapAfter !== snapBefore) {
+                if (attempts < 2 && typeof hooks.beforeCacheWrite !== 'function') continue;
+                // Data changed during computation: never write stale result into caches (C03 / C04).
+                return result;
+            }
+
+            if (this.statsCache.size >= 24) this.statsCache.delete(this.statsCache.keys().next().value);
+            this.statsCache.set(statsKey, { value: result, aliases: this.emojiAliases, ver: snapBefore, mutVer, dict: dictHash, at: Date.now() });
+
+            if (cacheableFinished) {
+                const cacheKey = JSON.stringify([scene.room, scene.id, windowParam]);
+                try {
+                    this.archive.writeSceneCacheIfCurrent({
+                        cacheKey,
+                        room: scene.room,
+                        sceneId: scene.id,
+                        dictHash,
+                        sceneRev: sceneRow.revision,
+                        dataRev,
+                        mutationVersion: mutVer,
+                        payload: JSON.stringify({ stats: result, aliases: [...(this.emojiAliases || [])] })
+                    });
+                } catch {}
+            }
+            return result;
         }
-        return result;
     }
-    coverage(scene, end) {
-        const stop=scene.endedAt||end;
-        const ranges=[];
-        for(const [a,b] of rangesUnion(scene.coverage||[])) {
-            const from=Math.max(a,scene.startedAt),to=Math.min(b,stop);
-            if(to<from) continue;
-            const last=ranges.at(-1);
-            if(last && from-last[1]<=60000) last[1]=Math.max(last[1],to);
-            else ranges.push([from,to]);
+
+    coverage(scene, end, nextSceneStartedAt = 0) {
+        const state = SE.deriveSceneState(scene);
+        const rawStop = scene.endedAt || (state === 'INFERRED_ENDED' && scene.estimatedEndedAt ? scene.estimatedEndedAt : end);
+        const stop = nextSceneStartedAt > 0 && rawStop > nextSceneStartedAt ? nextSceneStartedAt : rawStop;
+
+        // Exact coverage intervals (never merge short gaps into covered ratio - S06).
+        const exactRanges = [];
+        for (const [a, b] of rangesUnion(scene.coverage || [])) {
+            const from = Math.max(a, scene.startedAt), to = Math.min(b, stop);
+            if (to < from) continue;
+            exactRanges.push([from, to]);
         }
-        if(ranges.length && !scene.endedAt && stop-ranges.at(-1)[1]<=60000) ranges.at(-1)[1]=stop;
-        const initial=ranges.length && ranges[0][0]>scene.startedAt?[scene.startedAt,ranges[0][0]]:!ranges.length?[scene.startedAt,stop]:null;
-        const gaps=[];
-        for(let i=1;i<ranges.length;i++) if(ranges[i][0]-ranges[i-1][1]>60000) gaps.push([ranges[i-1][1],ranges[i][0]]);
-        if(ranges.length && stop-ranges.at(-1)[1]>60000) gaps.push([ranges.at(-1)[1],stop]);
-        const covered=ranges.reduce((sum,[a,b])=>sum+b-a,0);
-        return {...scene,coverage:ranges,initial,gaps,ratio:stop>scene.startedAt?covered/(stop-scene.startedAt):0};
+        const exactGaps = [];
+        for (let i = 1; i < exactRanges.length; i++) {
+            if (exactRanges[i][0] > exactRanges[i - 1][1]) exactGaps.push([exactRanges[i - 1][1], exactRanges[i][0]]);
+        }
+        if (exactRanges.length && stop > exactRanges.at(-1)[1]) exactGaps.push([exactRanges.at(-1)[1], stop]);
+        const exactCovered = exactRanges.reduce((sum, [a, b]) => sum + (b - a), 0);
+        const ratio = stop > scene.startedAt ? exactCovered / (stop - scene.startedAt) : 0;
+
+        // Display-folded intervals (<=60s folded for compact UI chips without altering exact ratio).
+        const ranges = [];
+        for (const [from, to] of exactRanges) {
+            const last = ranges.at(-1);
+            if (last && from - last[1] <= 60000) last[1] = Math.max(last[1], to);
+            else ranges.push([from, to]);
+        }
+        if (ranges.length && !scene.endedAt && state !== 'INFERRED_ENDED' && stop - ranges.at(-1)[1] <= 60000) ranges.at(-1)[1] = stop;
+        const initial = ranges.length && ranges[0][0] > scene.startedAt ? [scene.startedAt, ranges[0][0]] : !ranges.length ? [scene.startedAt, stop] : null;
+        const gaps = [];
+        for (let i = 1; i < ranges.length; i++) if (ranges[i][0] - ranges[i - 1][1] > 60000) gaps.push([ranges[i - 1][1], ranges[i][0]]);
+        if (ranges.length && stop - ranges.at(-1)[1] > 60000) gaps.push([ranges.at(-1)[1], stop]);
+
+        return {
+            ...scene,
+            sceneState: state,
+            coverage: ranges,
+            rawCoverage: exactRanges,
+            exactGaps,
+            initial,
+            gaps,
+            coveredMs: exactCovered,
+            durationMs: Math.max(0, stop - scene.startedAt),
+            ratio
+        };
     }
-    ranks(params) {
+
+    ranks(params, options = {}) {
         this.dictionary();
         const { where, args } = scope(params, 'chats', false);
         const room = roomId(params.get('room'));
-        const ver = this.archive.roomVersion(room);
+        const sceneParam = params.get('scene') ? params.get('scene').slice(0, 100) : '';
+        const ver = this._sceneScopeVersion(room, sceneParam);
         const mutVer = this.archive.mutationVersion;
         const scopeKey = JSON.stringify([where, args]);
         const cached = this.rankCache.get(scopeKey);
         if (cached && cached.dict === this.dictRevision && cached.mutVer === mutVer) {
-            if (cached.ver === ver || (cached.value.sample >= 5000 && Date.now() - cached.at < 10000)) {
+            if (cached.ver === ver || (options.active && cached.value.sample >= 5000 && Date.now() - cached.at < 10000)) {
                 this.emojiAliases = cached.aliases;
                 return cached.value;
             }
@@ -235,13 +346,19 @@ class Queries {
         const aliases = new Map();
         const emojiRows = [];
         const terms = new Map();
+        const limit = this.rankSampleLimit;
         let sample = 0;
-        // Single-pass scan: filter payload to NULL in SQLite for emoji-free rows (~80%) to avoid V8 string allocation & JSON.parse.
+        let truncated = false;
+        // Probe limit + 1 to detect exact truncation within the actual time window (P02).
         const statement = this.archive.sql(
             "SELECT text, CASE WHEN instr(payload,'\"emojis\":[{')>0 OR instr(payload,'\"emojis\": [')>0 OR instr(payload,'\"imageOnly\":true')>0 OR instr(payload,'\"imageOnly\": true')>0 THEN payload ELSE NULL END AS payload FROM chats" +
-            where + ' ORDER BY time DESC,key DESC LIMIT 300000'
+            where + ' ORDER BY time DESC,key DESC LIMIT ?'
         );
-        for (const raw of statement.iterate(...args)) {
+        for (const raw of statement.iterate(...args, limit + 1)) {
+            if (sample >= limit) {
+                truncated = true;
+                break;
+            }
             sample++;
             const payload = raw.payload;
             if (payload === null) {
@@ -285,16 +402,17 @@ class Queries {
         const wordRank = [...terms].map(([word, count]) => ({ word, count }))
             .sort((a, b) => b.count - a.count || a.word.localeCompare(b.word)).slice(0, 10);
         const emojiRank = [...entries.values()].sort((a, b) => b.count - a.count || String(a.name).localeCompare(String(b.name))).slice(0, 10);
-        const value = { sample, wordRank, emojiRank };
+        const value = { sample, sampleLimit: limit, truncated, wordRank, emojiRank };
         if (this.rankCache.size >= 24) this.rankCache.delete(this.rankCache.keys().next().value);
         this.rankCache.set(scopeKey, { value, aliases, ver, mutVer, dict: this.dictRevision, at: Date.now() });
         return value;
     }
+
     async export(table, params, response) {
         const chat = table === 'chats';
-        const rank=chat?params.get('rank'):null;
-        if(rank){this.dictionary();if(rank.startsWith('e:'))this.ranks(params);}
-        const aliases=this.emojiAliases;
+        const rank = chat ? params.get('rank') : null;
+        if (rank) { this.dictionary(); if (rank.startsWith('e:')) this.ranks(params); }
+        const aliases = this.emojiAliases;
         const { where, args } = scope(params, table);
         response.write('\uFEFF' + (chat ? chatColumns : recordColumns).map(cell).join(',') + '\r\n');
         let position = null;
@@ -305,9 +423,9 @@ class Queries {
             if (!rows.length) break;
             const last = rows.at(-1);
             position = [last.time, last.key];
-            const matched=rows.map(dataOf).filter(row=>this.matchRank(row,rank,aliases));
-            if(!matched.length) continue;
-            const block=matched.map(row=>csvValues(row,chat).map(cell).join(',')).join('\r\n')+'\r\n';
+            const matched = rows.map(dataOf).filter(row => this.matchRank(row, rank, aliases));
+            if (!matched.length) continue;
+            const block = matched.map(row => csvValues(row, chat).map(cell).join(',')).join('\r\n') + '\r\n';
             if (!response.write(block)) {
                 const abort = new AbortController();
                 try {
@@ -319,4 +437,4 @@ class Queries {
     }
 }
 
-module.exports = { Queries, emojiKey, csvValues, scope };
+module.exports = { Queries, emojiKey, csvValues, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };

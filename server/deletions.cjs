@@ -84,7 +84,8 @@ function plan(a,spec,{remote=false,allowActive=false}={}) {
         if(kind==='all'&&sceneId!=='unassigned'){
             cutoffTime=MAX_TIME;
             rangeFrom=scene?.startedAt||Number(sceneId.slice(room.length+1));
-            rangeTo=scene?.endedAt||Math.max(scene?.lastLiveAt||rangeFrom,rangeFrom)+60000;
+            // Inferred estimatedEndedAt must never expand deletion ranges; use confirmed endedAt only.
+            rangeTo=(scene?.sceneState==='ENDED'&&scene?.endedAt)||scene?.endedAt||Math.max(scene?.lastLiveAt||rangeFrom,rangeFrom)+60000;
             selected.scenes={where:'room=? AND id=?',args:[room,sceneId]};
         }
         const args=[room,sceneId,cutoffTime];
@@ -197,6 +198,11 @@ function apply(a,p,id,author) {
         flush();
     }
     for(const [table,{where,args}] of Object.entries(p.selected))a.run('DELETE FROM '+table+' WHERE '+where,...args);
+    // Clean up desktop scene_events only on full scene/room deletion; preserve on category deletion.
+    if(p.kind==='all'){
+        if(p.scope==='room')a.run('DELETE FROM scene_events WHERE room=?',p.room);
+        else if(p.scope==='scene'&&p.sceneId&&p.sceneId!=='unassigned')a.run('DELETE FROM scene_events WHERE room=? AND sceneId=?',p.room,p.sceneId);
+    }
     return {id,counts:p.counts,cutoffTime:effectiveCutoff};
 }
 function publicPlan(p) {

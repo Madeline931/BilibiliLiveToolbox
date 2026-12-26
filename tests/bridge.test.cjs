@@ -64,7 +64,7 @@ test('patched v2 IndexedDB upgrades without loss, offline queue survives reload,
     }
     let first=harness();
     db=await first.archive.open();
-    assert.equal(db.version,4);
+    assert.equal(db.version,5);
     assert.equal((await req(db.transaction('chats').objectStore('chats').getAll())).length,1);
     await first.bridge.migrate();
     assert.equal(app.archive.one('SELECT COUNT(*) AS count FROM chats').count,1);

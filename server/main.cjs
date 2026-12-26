@@ -9,6 +9,8 @@ const { isSea, getAsset } = require('node:sea');
 const { spawn } = require('node:child_process');
 const { WebSocketServer, WebSocket } = require('ws');
 const { Archive, roomId, millis } = require('./db.cjs');
+const { inspectArchive } = require('./diagnostics.cjs');
+const SE = require('./scene-evidence.cjs');
 const { Bilibili } = require('./bilibili.cjs');
 const { RoomManager } = require('./collector.cjs');
 const {Autostart}=require('./autostart.cjs');
@@ -74,11 +76,15 @@ function createApp(options = {}) {
     const bootRevision = randomBytes(12).toString('hex');
     let lastSync = 0;
     const dirty = new Map();
-    const change = (type, room = '') => {
-        if (!dirty.has(type)) dirty.set(type, new Set());
-        if (room) dirty.get(type).add(room);
+    const change = (type, room = '', scenes = []) => {
+        if (!dirty.has(type)) dirty.set(type, { rooms: new Set(), scenes: new Set() });
+        const entry = dirty.get(type);
+        if (room) entry.rooms.add(room);
+        for (const sid of (Array.isArray(scenes) ? scenes : (scenes ? [scenes] : []))) {
+            if (sid) entry.scenes.add(sid);
+        }
     };
-    const rooms = new RoomManager(archive, bilibili, change);
+    const rooms = new RoomManager(archive, bilibili, change, { spillDir: join(dataDir, 'spill') });
     const autostart=options.autostart||new Autostart();
     const autostartStatus=async()=>{
         try{return await autostart.status();}
@@ -94,7 +100,12 @@ function createApp(options = {}) {
     }
     const broadcasts = setInterval(() => {
         for (const [type, affected] of dirty) {
-            const payload = JSON.stringify({ type, rooms: [...affected], revision: archive.change });
+            const payload = JSON.stringify({
+                type,
+                rooms: [...affected.rooms],
+                scenes: [...affected.scenes],
+                revision: archive.change
+            });
             for (const client of websocket.clients) {
                 if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 65536) client.send(payload);
             }
@@ -268,19 +279,39 @@ function createApp(options = {}) {
             publishDeletion(result.room);
             return reply(res,result);
         }
-        if (method === 'GET' && path === '/api/sync/status') return reply(res, { online: true, lastSync, revision: archive.change, initialRevision: revision, boot: bootRevision, version: VERSION });
-        if (method === 'GET' && path === '/api/sync/pull') return reply(res, archive.pull(Math.max(0, Number(url.searchParams.get('since')) || 0)));
+        if (method === 'GET' && path === '/api/sync/status') return reply(res, {
+            online: true, lastSync, revision: archive.change, initialRevision: revision,
+            sceneRevision: archive.maxSceneRevision(),
+            boot: bootRevision, version: VERSION,
+            protocolVersion: SE.PROTOCOL_VERSION,
+            capabilities: { sceneCursor: true, evidenceModel: true, batchDiagnostics: true }
+        });
+        if (method === 'GET' && path === '/api/sync/pull') {
+            const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
+            const tables = url.searchParams.get('tables') || '';
+            const watermark = Number(url.searchParams.get('watermark')) || 0;
+            const limit = Number(url.searchParams.get('limit')) || 250;
+            return reply(res, archive.pull(since, { tables, watermark, limit }));
+        }
         if (method === 'POST' && path === '/api/sync/push') {
             const item = await body(req);
-            if(!local && Array.isArray(item.deletions)&&item.deletions.length)throw errorOf('同步删除仅限本机配对脚本',403);
+            if (!local && Array.isArray(item.deletions) && item.deletions.length) throw errorOf('同步删除仅限本机配对脚本', 403);
             const result = archive.push(item);
-            if(result.counts.deletions)publishDeletion();
+            if (result.changedCounts.deletions) {
+                for (const r of result.affectedRooms) publishDeletion(r);
+                if (!result.affectedRooms.length) publishDeletion();
+            }
             lastSync = sync && item.client === 'scriptcat' ? Date.now() : lastSync;
-            if (result.counts.settings) rooms.refreshConfig();
-            if (result.counts.settings || result.counts.custom_dict) change('config');
-            if (result.counts.scenes || result.counts.chats || result.counts.records) change('archive');
+            if (result.changedCounts.settings) rooms.refreshConfig();
+            if (result.changedCounts.settings || result.changedCounts.custom_dict) change('config');
+            if (result.changedCounts.scenes || result.changedCounts.chats || result.changedCounts.records) {
+                for (const r of result.affectedRooms) {
+                    change('archive', r, result.affectedScenes?.[r] || []);
+                }
+            }
             return reply(res, result);
         }
+        if (method === 'GET' && path === '/api/diagnostics/scenes') return reply(res, inspectArchive(archive));
         if(path==='/api/autostart'){
             if(method==='GET')return reply(res,await autostart.status({fresh:url.searchParams.get('fresh')==='1'}));
             if(method==='POST'){
@@ -385,7 +416,10 @@ function createApp(options = {}) {
         close() {
             if (stopped) return;
             stopped = true;
-            rooms.stop();
+            const stopReport = rooms.stop();
+            if (stopReport?.unsavedCount > 0) {
+                console.error(`[BilibiliLiveToolbox] 退出时仍有 ${stopReport.unsavedCount} 条待落盘记录（已备用落盘 ${stopReport.spilledCount || 0}，可能丢失 ${stopReport.droppedCount || 0}）`);
+            }
             clearInterval(broadcasts);
             clearInterval(ping);
             clearInterval(authRetry);
@@ -396,6 +430,7 @@ function createApp(options = {}) {
             server.close();
             server.closeAllConnections();
             archive.close();
+            return stopReport;
         }
     };
 }

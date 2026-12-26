@@ -71,6 +71,18 @@ function mergeGuard(a,b) {
     result.guardCommand=priced.guardCommand||row.guardCommand||old.guardCommand||commands[0];
     if(commands.some(cmd=>cmd!=='DOM')&&result.source==='dom')delete result.source;
     for(const k of ['medalName','medalLevel','medalGuard','wealthLevel','guardLevel','stamp'])if(!row[k]&&old[k])result[k]=old[k];
+    // Preserve earliest valid (receivedAt, receivedSource) pair independently of business source.
+    const aRec=Number.isSafeInteger(Number(old.receivedAt))&&Number(old.receivedAt)>0?Number(old.receivedAt):0;
+    const bRec=Number.isSafeInteger(Number(row.receivedAt))&&Number(row.receivedAt)>0?Number(row.receivedAt):0;
+    const aRecSrc=String(old.receivedSource||(aRec?(old.source==='dom'?'userscript-dom':old.source||'unknown'):''));
+    const bRecSrc=String(row.receivedSource||(bRec?(row.source==='dom'?'userscript-dom':row.source||'unknown'):''));
+    if(aRec||bRec){
+        const order=['desktop-ws','userscript-ws','userscript-dom','desktop-poll','userscript-poll','legacy','unknown',''];
+        const rank=s=>{const i=order.indexOf(s);return i>=0?i:order.length;};
+        const pickOld=aRec&&(!bRec||aRec<bRec||(aRec===bRec&&(rank(aRecSrc)<rank(bRecSrc)||(rank(aRecSrc)===rank(bRecSrc)&&String(old.key||'')<=String(row.key||'')))));
+        result.receivedAt=pickOld?aRec:bRec;
+        result.receivedSource=(pickOld?aRecSrc:bRecSrc)||'unknown';
+    }
     result.key=order?String(result.room)+'|guard|order|'+order:(old.key||row.key);
     return result;
 }

@@ -1,7 +1,9 @@
     const LocalSyncModule = (() => {
         const pairingKey = 'toolbox.desktopPairing';
         const outbox = 'desktopOutbox';
+        const syncMeta = 'desktopSyncMeta';
         const batchSize = 50;
+        const protocolVersion = 2;
         const stores = ['scenes', 'chats', 'records'];
         const entries = [
             ...Object.entries(CONFIG_SCHEMA).map(([key, meta]) => ({
@@ -59,7 +61,7 @@
                         url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
                         headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
                         anonymous: true, timeout: 5000,
-                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
+                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat', protocolVersion }),
                         onload: response => {
                             if (response.status === 401) { finish(Error('配对 Token 无效')); return; }
                             if (response.status === 403) { finish(Error('本地同步来源被拒绝（403），请升级桌面端与脚本')); return; }
@@ -222,33 +224,94 @@
 
         function enqueue(tx, table, row) {
             if (!pair()) return;
-            tx.objectStore(outbox).put({ table, key: table === 'scenes' ? row.id : row.key,
-                stamp: Date.now(), nonce: crypto.randomUUID(), row });
+            const store = tx.objectStore(outbox);
+            const item = { table, key: table === 'scenes' ? row.id : row.key, stamp: Date.now(), nonce: crypto.randomUUID(), row };
+            if (table !== 'scenes') { store.put(item); return; }
+            // A title or heartbeat update alone cannot repair a missing proof.
+            const req = store.get([table, item.key]);
+            req.onsuccess = () => {
+                const old = req.result;
+                if (old?.stamp === recoveryPending &&
+                    JSON.stringify(old.row.recoveryHistory || old.row.lastRecovery) === JSON.stringify(row.recoveryHistory || row.lastRecovery) &&
+                    old.row.endEvidenceAt === row.endEvidenceAt && old.row.inferredAt === row.inferredAt) {
+                    item.stamp = recoveryPending;
+                }
+                store.put(item);
+            };
         }
         function success() { if (pair()) schedule(1500); }
         async function queuedPage(table, index, lowerBound) {
             const db = await LiveArchive.open();
             return new Promise((resolve, reject) => {
                 const store = db.transaction(table).objectStore(table);
-                const range = lowerBound ? IDBKeyRange.lowerBound(lowerBound, true) : null;
+                const range = table === outbox && index === 'stamp' ? IDBKeyRange.upperBound(Number.MAX_SAFE_INTEGER) :
+                    (lowerBound ? IDBKeyRange.lowerBound(lowerBound, true) : null);
                 const req = (index ? store.index(index) : store).getAll(range, batchSize);
                 req.onsuccess = () => resolve(req.result);
                 req.onerror = () => reject(req.error);
             });
         }
-        async function acknowledge(rows) {
+        // String index keys follow numeric timestamps. Deferred conflicts stay
+        // durable but never occupy a normal upload page or trigger a busy loop.
+        const recoveryPending = 'recovery-pending';
+        function recoveryConflicts(result = {}) {
+            const conflicts = new Set();
+            for (const item of [...(result.rejected || []), ...(result.diagnostics || [])]) {
+                if (item.table !== 'scenes') continue;
+                const reasons = [item.reason, ...(item.diagnostics || [])];
+                if (reasons.some(reason => ['recovery_target_mismatch','recovery_history_incomplete','recovery_unverified'].includes(reason))) {
+                    conflicts.add(item.index);
+                }
+            }
+            return conflicts;
+        }
+        async function pendingRecoveryCount() {
             const db = await LiveArchive.open();
+            return new Promise((resolve,reject) => {
+                const req = db.transaction(outbox).objectStore(outbox).index('stamp').count(recoveryPending);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function acknowledge(rows, result = {}) {
+            const db = await LiveArchive.open();
+            const conflicts = recoveryConflicts(result);
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(outbox, 'readwrite');
                 const store = tx.objectStore(outbox);
-                tx.oncomplete = resolve;
+                let sceneIndex = 0, deferred = 0;
+                tx.oncomplete = () => resolve(deferred);
                 tx.onabort = () => reject(tx.error);
                 for (const item of rows) {
                     const key = [item.table, item.key];
+                    const hold = item.table === 'scenes' && conflicts.has(sceneIndex++);
                     const query = store.get(key);
-                    query.onsuccess = () => { if (query.result?.nonce === item.nonce) store.delete(key); };
+                    query.onsuccess = () => {
+                        if (!query.result || query.result.nonce !== item.nonce) return;
+                        if (!hold) { store.delete(key); return; }
+                        store.put({ ...query.result, stamp: recoveryPending, nonce: crypto.randomUUID() });
+                        deferred++;
+                    };
                 }
             });
+        }
+
+        // Re-enable only an existing conflicted upload when the remote evidence
+        // now accepts it. A pull alone must never create an outgoing change.
+        function reconcileRecovery(tx, remote, merged) {
+            if (typeof SceneEvidence === 'undefined') return;
+            const store = tx.objectStore(outbox);
+            const req = store.get(['scenes',remote.id]);
+            req.onsuccess = () => {
+                const pending = req.result;
+                if (pending?.stamp !== recoveryPending) return;
+                const local = SceneEvidence.validateAndMergeScene(pending.row, merged, {now:Date.now()});
+                if (local.rejected || local.revivalBlocked || !local.scene) return;
+                const check = SceneEvidence.validateAndMergeScene(remote, local.scene, {now:Date.now()});
+                if (check.rejected || check.revivalBlocked || !check.scene) return;
+                store.put({ ...pending, row:check.scene, stamp:Date.now(), nonce:crypto.randomUUID() });
+            };
         }
         function client() {
             let id = gmGet('toolbox.desktopClient', '');
@@ -292,6 +355,83 @@
                 revision = response.revision;
             } while (response.more);
         }
+        async function readSceneCursor(cursorKey) {
+            const db = await LiveArchive.open();
+            if (!db.objectStoreNames.contains(syncMeta)) return { cursor: 0, watermark: 0, boot: '' };
+            return new Promise((resolve, reject) => {
+                const req = db.transaction(syncMeta).objectStore(syncMeta).get(cursorKey);
+                req.onsuccess = () => resolve(req.result || { cursor: 0, watermark: 0, boot: '' });
+                req.onerror = () => reject(req.error);
+            });
+        }
+        async function applyRemoteScenePage(scenes, cursorKey, nextCursor, nextWatermark, bootId) {
+            const db = await LiveArchive.open();
+            const txStores = db.objectStoreNames.contains(syncMeta) ? ['scenes', tombstones, syncMeta, outbox] : ['scenes', tombstones, outbox];
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(txStores, 'readwrite');
+                const sceneStore = tx.objectStore('scenes');
+                const tombStore = tx.objectStore(tombstones);
+                const metaStore = db.objectStoreNames.contains(syncMeta) ? tx.objectStore(syncMeta) : null;
+                tx.onabort = () => reject(tx.error);
+                tx.oncomplete = () => resolve(true);
+                const tReq = tombStore.getAll();
+                tReq.onsuccess = () => {
+                    const tombs = tReq.result || [];
+                    rememberTombstones(tombs);
+                    const list = Array.isArray(scenes) ? scenes : [];
+                    let pending = list.length;
+                    const commitCursor = () => {
+                        if (metaStore && cursorKey) metaStore.put({ key: cursorKey, cursor: nextCursor, watermark: nextWatermark, boot: bootId, updatedAt: Date.now() });
+                    };
+                    if (!pending) { commitCursor(); return; }
+                    for (const remote of list) {
+                        const doneOne = () => { if (--pending === 0) commitCursor(); };
+                        if (!remote || !remote.id || tombs.some(t => matchesDeletion('scenes', remote, t))) {
+                            doneOne();
+                            continue;
+                        }
+                        const getReq = sceneStore.get(remote.id);
+                        getReq.onsuccess = () => {
+                            const local = getReq.result;
+                            let merged = remote;
+                            if (typeof SceneEvidence !== 'undefined') {
+                                const res = SceneEvidence.validateAndMergeScene(local, { ...remote, protocolVersion: Math.max(remote.protocolVersion || 1, 2) }, {
+                                    now: Date.now(), source: 'desktop-pull'
+                                });
+                                if (res.scene) merged = res.scene;
+                            } else if (local) {
+                                merged = { ...local, ...remote, lastLiveAt: Math.max(local.lastLiveAt || 0, remote.lastLiveAt || 0) };
+                            }
+                            // Remote application MUST NOT enqueue back into outbox.
+                            sceneStore.put(merged);
+                            reconcileRecovery(tx, remote, merged);
+                            doneOne();
+                        };
+                    }
+                };
+            });
+        }
+        async function pullScenes(connection, epoch, status, recheck = false) {
+            if (!IS_LIVE_HOST || !status?.capabilities?.sceneCursor) return;
+            const cursorKey = 'sceneCursor:' + connection.port + ':' + String(connection.token || '').slice(0, 12);
+            const saved = recheck ? {} : await readSceneCursor(cursorKey);
+            if (epoch !== syncEpoch || !same(connection)) return;
+            let cursor = saved.boot && saved.boot !== status.boot && saved.cursor > (status.revision || 0) ? 0 : (Number(saved.cursor) || 0);
+            let watermark = Number(saved.watermark) || 0;
+            for (;;) {
+                const query = 'pull?since=' + cursor + '&tables=scenes' + (watermark > 0 ? '&watermark=' + watermark : '');
+                const page = await request(connection, query, undefined, epoch);
+                if (epoch !== syncEpoch || !same(connection)) return;
+                if (typeof page.sceneCursor !== 'number') return;
+                const nextCursor = page.sceneCursor;
+                const nextWatermark = page.more ? (page.watermark || watermark || 0) : 0;
+                await applyRemoteScenePage(page.scenes || [], recheck ? null : cursorKey, nextCursor, nextWatermark, status.boot || '');
+                if (epoch !== syncEpoch || !same(connection)) return;
+                cursor = nextCursor;
+                watermark = nextWatermark;
+                if (!page.more) break;
+            }
+        }
         async function sendValues(connection, seed) {
             const batch = { settings: [], custom_dict: [] };
             const drafts = [];
@@ -329,6 +469,8 @@
             }
             await pull(connection);
             if (epoch !== syncEpoch || !same(connection)) return;
+            await pullScenes(connection, epoch, status);
+            if (epoch !== syncEpoch || !same(connection)) return;
             await sendPendingDeletions(connection);
             if (epoch !== syncEpoch || !same(connection)) return;
             await sendValues(connection, newPair);
@@ -344,12 +486,25 @@
                     for (const item of queued) (packet[item.table] ||= []).push(item.row);
                     const result = await request(connection, 'push', packet, epoch);
                     if (epoch !== syncEpoch || !same(connection)) return;
-                    await acknowledge(queued);
-                    show({ sent: state.sent + queued.length - result.rejected.length, errors: state.errors + result.rejected.length });
+                    const deferred = await acknowledge(queued, result);
+                    const conflicts = recoveryConflicts(result);
+                    const errors = result.rejected.filter(r => r.table !== 'scenes' || !conflicts.has(r.index)).length;
+                    show({ sent: state.sent + queued.length - errors - conflicts.size, errors: state.errors + errors });
+                    if (deferred) {
+                        if (epoch !== syncEpoch || !same(connection)) return;
+                        await pullScenes(connection, epoch, status, true);
+                        if (epoch !== syncEpoch || !same(connection)) return;
+                    }
                 }
             }
             await pull(connection);
-            if (epoch === syncEpoch && same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
+            if (epoch !== syncEpoch || !same(connection)) return;
+            await pullScenes(connection, epoch, status);
+            const pending = IS_LIVE_HOST ? await pendingRecoveryCount() : 0;
+            if (epoch === syncEpoch && same(connection)) {
+                show({ text: '已连接' + (pending ? ' · ' + pending + ' 个场次等待核对恢复凭据' : '') +
+                    (state.errors ? ' · 跳过 ' + state.errors + ' 条格式异常记录' : '') });
+            }
             delay = remaining ? 120 : 8000;
         }
         const host=()=>!IS_LIVE_HOST || isLiveRoomHostFrame();
@@ -449,6 +604,7 @@
                             const rows = await queuedPage(table, null, point.after);
                             if (!rows.length) break;
                             const result = await request(connection, 'push', { [table]: rows });
+                            if (table === 'scenes' && recoveryConflicts(result).size) throw Error('场次恢复凭据冲突，迁移已暂停，进度已保留');
                             point = { ...point, index: i, after: rows.at(-1)[key], progress: point.progress + rows.length,
                                 errors: point.errors + result.rejected.length };
                             gmSet(checkpoint, point);

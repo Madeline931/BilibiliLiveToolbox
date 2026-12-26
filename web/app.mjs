@@ -281,8 +281,16 @@ async function refreshRooms() {
 }
 function liveScope() {
     const room = state.rooms.find(item => item.room === state.room);
+    const notes = [];
+    if (room) {
+        notes.push(roomLabel(room.room), room.phase);
+        if (room.verifying?.pendingEvents > 0) notes.push('待归属 ' + room.verifying.pendingEvents + ' 条');
+        if (room.writeHealth?.persistenceFailed) notes.push('写入与备用落盘均失败，可能已丢失 ' + (room.writeHealth.dropped || 0) + ' 条');
+        else if (room.writeHealth?.failures > 0 && (room.writeHealth.pending + room.writeHealth.spilled) > 0) notes.push('待落盘 ' + (room.writeHealth.pending + room.writeHealth.spilled) + ' 条');
+        if (room.error) notes.push(room.error);
+    }
     $('live-scope').replaceChildren(node('h2', {}, room ? room.title || roomLabel(room.room) : '未选择监测房间'),
-        node('small', {}, room ? [roomLabel(room.room), room.phase, room.error].filter(Boolean).join(' · ') : '直播数据将在开始监测后显示'));
+        node('small', {}, room ? notes.filter(Boolean).join(' · ') : '直播数据将在开始监测后显示'));
     return room;
 }
 async function refreshLive(force = false) {
@@ -310,8 +318,13 @@ async function refreshLive(force = false) {
 
 function sceneLabel(scene){
     const fmt=(v,date=true)=>{const d=new Date(v);const pad=n=>String(n).padStart(2,'0');return (date?d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+' ':'')+timeOnly(v);};
-    const active=state.rooms.some(r=>r.sceneId===scene.id&&r.live)||(!scene.endedAt&&Date.now()-(scene.coverage?.at(-1)?.[1]||0)<=60000);
-    const end=scene.endedAt?fmt(scene.endedAt,new Date(scene.startedAt).toDateString()!==new Date(scene.endedAt).toDateString()):active?'直播中':'结束时间未记录';
+    const sameDay=v=>new Date(scene.startedAt).toDateString()===new Date(v).toDateString();
+    const st=scene.sceneState||(scene.endedAt>0?'ENDED':scene.inferredAt>0?'INFERRED_ENDED':scene.lastLiveAt>0?'LIVE':'UNKNOWN');
+    const active=st==='LIVE'&&(state.rooms.some(r=>r.sceneId===scene.id&&r.live)||(!scene.endedAt&&Date.now()-(scene.coverage?.at(-1)?.[1]||0)<=60000));
+    const end=st==='ENDED'&&scene.endedAt?fmt(scene.endedAt,!sameDay(scene.endedAt))
+        :st==='INFERRED_ENDED'?(scene.estimatedEndedAt?'推断结束 '+fmt(scene.estimatedEndedAt,!sameDay(scene.estimatedEndedAt)):'推断结束')
+        :st==='UNKNOWN'?'状态待核实'
+        :active?'直播中':'结束时间未记录（待核实）';
     return fmt(scene.startedAt)+' ~ '+end+' · '+(scene.title||'直播场次');
 }
 async function loadScenes() {
@@ -358,7 +371,9 @@ function renderRevenue(target,data,history=false){
 }
 function renderStats(data, scopeKey) {
     renderRevenue('kpis',data,true);
-    t('chart-meta','礼物 '+data.records.gifts+' · 大航海 '+data.records.guards+' · SC '+data.records.sc+' · 总营收 '+money.format(data.records.totalYuan));
+    const rankNote=data.truncated?' · 榜单仅统计最新 '+formatter.format(data.sampleLimit||300000)+' 条弹幕（已达样本上限，全场总数未截断）'
+        :(data.cachedLive&&data.updatedAt?' · 更新于 '+timeOnly(data.updatedAt):'');
+    t('chart-meta','礼物 '+data.records.gifts+' · 大航海 '+data.records.guards+' · SC '+data.records.sc+' · 总营收 '+money.format(data.records.totalYuan)+rankNote);
     const peak = Math.max(1, ...data.bins.map(bin => bin.count));
     $('trend').replaceChildren(...data.bins.map(bin => {
         const when = timeOnly(bin.at);
@@ -409,16 +424,19 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
     const ascending=state[prefix+'Order']==='asc';
     const sorted=old?.rows||[];
     const earlier=mode==='earlier', later=mode==='later';
+    if(!mode){state[prefix+'Earlier']=null;state[prefix+'Later']=null;}
     const edge=earlier?(ascending?sorted[0]:sorted.at(-1)):(ascending?sorted.at(-1):sorted[0]);
     const params={...args,limit:80,order:later?'asc':'desc'};
     if(earlier){const cursor=state[prefix+'Earlier']||(edge?[edge.time,edge.key]:null);if(cursor){params.before=cursor[0];params.beforeKey=cursor[1];}}
-    if(later&&edge){params.after=edge.time;params.afterKey=edge.key;}
+    if(later){const cursor=state[prefix+'Later']||(edge?[edge.time,edge.key]:null);if(cursor){params.after=cursor[0];params.afterKey=cursor[1];}}
     const data=await api(url(path,params));
     if(epoch!==state[prefix+'Epoch'])return;
     const scope=JSON.stringify([args,state[prefix+'Order']]);
-    feed(target,data.items,message,mode?'merge':'replace',scope);
+    const emptyMsg=!data.items.length&&data.next?(later?'当前扫描窗口内暂无匹配，点击「加载更晚」继续搜索。':'当前扫描窗口内暂无匹配，点击「加载更早」继续搜索。'):message;
+    feed(target,data.items,emptyMsg,mode?'merge':'replace',scope);
     if(!mode||earlier){state[prefix+'Earlier']=data.next;$(prefix+'-more').hidden=!data.next;}
-    $(prefix+'-newer').hidden=!(data.items.length && (earlier || (later && data.next)));
+    if(later){state[prefix+'Later']=data.next;}
+    $(prefix+'-newer').hidden=!((earlier&&data.items.length)||(later&&data.next));
     state[prefix+'Next']=data.next;
 }
 async function loadArchive(mode='') {
@@ -641,16 +659,23 @@ function historyViewingEnded() {
     const sc = (state.historyScenes || []).find(s => s.id === state.scene);
     return Boolean(sc && sc.endedAt > 0);
 }
-function scheduleRefresh(delay = 900) {
+function messageMatchesScope(message, targetRoom, targetScene = '') {
+    const rooms = Array.isArray(message?.rooms) ? message.rooms : [];
+    const scenes = Array.isArray(message?.scenes) ? message.scenes : [];
+    if (rooms.length && targetRoom && !rooms.includes(targetRoom)) return false;
+    if (scenes.length && targetScene && !scenes.includes('*') && !scenes.includes(targetScene)) return false;
+    return true;
+}
+function scheduleRefresh(delay = 900, forceEnded = false) {
     if (state.tab === 'history') {
-        if (historyViewingEnded()) return;
-        delay = Math.max(delay, 5000);
+        if (historyViewingEnded() && !forceEnded) return;
+        delay = Math.max(delay, forceEnded ? 1200 : 5000);
     }
     if (timer) return;
     timer = setTimeout(() => {
         timer = null;
         if (state.tab === 'live') void refreshLive().catch(fail);
-        else if (state.tab === 'history' && !historyViewingEnded()) void refreshHistory(false).catch(fail);
+        else if (state.tab === 'history' && (forceEnded || !historyViewingEnded())) void refreshHistory(false).catch(fail);
     }, delay);
 }
 let socket, retry = 800;
@@ -668,12 +693,21 @@ async function connectEvents() {
             if (message.type === 'rooms' || message.type === 'archive') void refreshRooms().catch(fail);
             if (message.type === 'archive') {
                 t('sync-state', '本地服务 · 归档已更新');
-                if (state.tab === 'history') scheduleRefresh(5000);
+                if (state.tab === 'history' && messageMatchesScope(message, state.historyRoom, state.scene)) {
+                    const directEndedHit = historyViewingEnded() && Array.isArray(message.scenes) && message.scenes.includes(state.scene);
+                    scheduleRefresh(directEndedHit ? 1200 : 5000, directEndedHit);
+                }
             }
             if(message.type==='deletions')void refreshDeletionViews().catch(fail);
             if(message.type==='autostart'&&state.local)void refreshAutostart().catch(fail);
             if(message.type==='account'&&state.local)void api('/api/account').then(value=>{state.account=value;showAccount();}).catch(fail);
-            if (message.type === 'events') scheduleRefresh();
+            if (message.type === 'events') {
+                if (state.tab === 'live' && messageMatchesScope(message, state.room)) scheduleRefresh();
+                else if (state.tab === 'history' && messageMatchesScope(message, state.historyRoom, state.scene)) {
+                    const directEndedHit = historyViewingEnded() && Array.isArray(message.scenes) && message.scenes.includes(state.scene);
+                    scheduleRefresh(directEndedHit ? 1200 : 5000, directEndedHit);
+                }
+            }
             if (message.type === 'config') {
                 void api('/api/bootstrap').then(({ settings, dictionary }) => {
                     const settingsChanged = JSON.stringify(state.settings) !== JSON.stringify(settings);

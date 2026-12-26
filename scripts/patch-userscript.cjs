@@ -8,6 +8,8 @@ let js = readFileSync(source, 'utf8').replace(/\r\n/g, '\n');
 const bridge = readFileSync(join(__dirname, 'local-sync-userscript.js'), 'utf8').trimEnd();
 const guardSource=readFileSync(join(__dirname,'../server/guards.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports=', 'return ');
 const guardBridge='    const GuardMerge = (() => {\n'+guardSource+'\n    })();';
+const evidenceSource=readFileSync(join(__dirname,'../server/scene-evidence.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports =', 'return ');
+const evidenceBridge='    const SceneEvidence = (() => {\n'+evidenceSource+'\n    })();';
 function replace(before, after) {
     const index = js.indexOf(before);
     if (index === -1 || js.indexOf(before, index + 1) !== -1) throw Error('Userscript anchor not unique: ' + before.slice(0, 100));
@@ -16,7 +18,7 @@ function replace(before, after) {
 replace('// @version      1.5.3', '// @version      ' + require('../package.json').version);
 replace('// @grant        GM_addStyle', '// @grant        GM_addStyle\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// @connect      localhost');
 
-replace('    const LiveArchive = (() => {', guardBridge + '\n\n' + bridge + '\n\n    const LiveArchive = (() => {');
+replace('    const LiveArchive = (() => {', guardBridge + '\n\n' + bridge + '\n\n' + evidenceBridge + '\n\n    const LiveArchive = (() => {');
 replace("indexedDB.open('bili-toolbox-live-records', 2)", "indexedDB.open('bili-toolbox-live-records', 3)");
 replace("                    records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);\n                    const chats = db.createObjectStore('chats', { keyPath: 'key' });\n                    chats.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);",
 "                    if (!records.indexNames.contains('sceneTime')) records.createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    if (!records.indexNames.contains('sceneKindTime')) records.createIndex('sceneKindTime', ['room', 'sceneId', 'kind', 'time', 'key']);\n                    if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'key' }).createIndex('sceneTime', ['room', 'sceneId', 'time', 'key']);\n                    if (!db.objectStoreNames.contains('scenes')) db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);\n                    db.createObjectStore(LocalSyncModule.outbox, { keyPath: ['table', 'key'] }).createIndex('stamp', 'stamp');");
@@ -538,7 +540,160 @@ replace(
                         }
                     }`
 );
-// v1.6.6: prevent stale live_time / >2h gap from reviving an already-ended or prior scene in browser LiveArchive
+// v1.6.6 / v1.6.7: per-socket WS auth+business frame tracking, strict op=8 code===0, sleep/jump reset, offlineIntervals preservation across polls & adoptPending.
+replace(
+`            roomState = { room, scene: null, live: null, promise: null, lastCheck: 0, epoch: 0,
+                dom: false, ws: null, listeningSince: 0 };`,
+`            roomState = { room, scene: null, live: null, promise: null, lastCheck: 0, epoch: 0,
+                dom: false, ws: null, listeningSince: 0, wsConns: new Map(), wsAuthenticated: false, wsAuthAt: 0, wsBusinessAt: 0,
+                verifying: null, verifyingCoverage: [], verifyingCoveredFrom: 0, liveConfirmedSceneId: '' };`
+);
+replace(
+`        function markListening(room, source, ready) {
+            const entry = state(room);
+            if (!entry || entry[source] === ready) return;
+            const wasListening = listening(entry);
+            entry[source] = ready;
+            if (wasListening === listening(entry)) return;
+            entry.listeningSince = listening(entry) ? Date.now() : 0;
+            if (!entry.live || !entry.scene) return;
+            if (!listening(entry)) {
+                finishCoverage();
+                presence = null;
+            } else {
+                const range = capture(entry.scene, Date.now());
+                void saveScene(entry.scene, range).catch(reportError);
+            }
+        }`,
+`        const WS_WAKE_GAP = 45000;
+        const WS_BUSINESS_FRESHNESS = 38000;
+        const DEFAULT_WS_CONN = '__default_ws__';
+
+        function syncWsSummary(entry) {
+            if (!entry) return;
+            let best = null;
+            for (const c of entry.wsConns.values()) {
+                if (c.authenticated && (!best || (c.businessAt || c.authAt) > (best.businessAt || best.authAt))) best = c;
+            }
+            entry.wsAuthenticated = Boolean(best);
+            entry.wsAuthAt = best ? best.authAt : 0;
+            entry.wsBusinessAt = best ? best.businessAt : 0;
+        }
+
+        function activeVerifiedConn(entry, verifying, now) {
+            if (!entry || !verifying) return null;
+            let chosen = null;
+            for (const c of entry.wsConns.values()) {
+                if (!c.authenticated || !c.authAt) continue;
+                if (c.businessAt < c.authAt || c.businessAt < verifying.firstAt) continue;
+                if (now - c.businessAt > WS_BUSINESS_FRESHNESS) continue;
+                if (!chosen || c.businessAt > chosen.businessAt) chosen = c;
+            }
+            return chosen;
+        }
+
+        function markWsAuth(room, ok = false, at = Date.now(), conn = DEFAULT_WS_CONN) {
+            const entry = state(room);
+            if (!entry) return;
+            const key = conn || DEFAULT_WS_CONN;
+            if (ok === true) {
+                const existing = entry.wsConns.get(key) || { authenticated: false, authAt: 0, businessAt: 0, coveredFrom: 0 };
+                existing.authenticated = true;
+                existing.authAt = at;
+                if (entry.verifying && !existing.coveredFrom) existing.coveredFrom = at;
+                entry.wsConns.set(key, existing);
+                entry.ws = true;
+            } else {
+                const existing = entry.wsConns.get(key);
+                if (existing) {
+                    if (entry.verifying && existing.authenticated && existing.coveredFrom > 0 && existing.businessAt >= existing.coveredFrom) {
+                        entry.verifyingCoverage.push([Math.max(entry.verifying.startedAt, existing.coveredFrom), existing.businessAt]);
+                    }
+                    existing.authenticated = false;
+                    existing.authAt = 0;
+                    existing.businessAt = 0;
+                    existing.coveredFrom = 0;
+                }
+            }
+            syncWsSummary(entry);
+        }
+
+        function markWsFrame(room, at = Date.now(), conn = DEFAULT_WS_CONN) {
+            const entry = state(room);
+            if (!entry) return;
+            const key = conn || DEFAULT_WS_CONN;
+            const existing = entry.wsConns.get(key);
+            if (!existing) return;
+            existing.businessAt = Math.max(existing.businessAt || 0, at);
+            if (entry.verifying && existing.authenticated && !existing.coveredFrom) {
+                existing.coveredFrom = Math.max(entry.verifying.firstAt, existing.authAt || at);
+            }
+            syncWsSummary(entry);
+        }
+
+        function markListening(room, source, ready, conn = DEFAULT_WS_CONN) {
+            const entry = state(room);
+            if (!entry) return;
+            if (source === 'ws') {
+                const key = conn || DEFAULT_WS_CONN;
+                if (ready) {
+                    if (!entry.wsConns.has(key)) entry.wsConns.set(key, { authenticated: false, authAt: 0, businessAt: 0, coveredFrom: 0 });
+                } else {
+                    const existing = entry.wsConns.get(key);
+                    if (existing) {
+                        if (entry.verifying && existing.authenticated && existing.coveredFrom > 0 && existing.businessAt >= existing.coveredFrom) {
+                            entry.verifyingCoverage.push([Math.max(entry.verifying.startedAt, existing.coveredFrom), existing.businessAt]);
+                        }
+                        entry.wsConns.delete(key);
+                    } else if (conn === DEFAULT_WS_CONN) {
+                        entry.wsConns.clear();
+                    }
+                }
+                syncWsSummary(entry);
+                const nextWs = entry.wsConns.size > 0;
+                if (entry.ws === nextWs) return;
+                const wasListening = listening(entry);
+                entry.ws = nextWs;
+                if (wasListening === listening(entry)) return;
+                entry.listeningSince = listening(entry) ? Date.now() : 0;
+                if (!entry.live || !entry.scene) return;
+                if (!listening(entry)) {
+                    finishCoverage();
+                    presence = null;
+                } else {
+                    const range = capture(entry.scene, Date.now());
+                    void saveScene(entry.scene, range).catch(reportError);
+                }
+                return;
+            }
+            if (entry[source] === ready) return;
+            const wasListening = listening(entry);
+            entry[source] = ready;
+            if (wasListening === listening(entry)) return;
+            entry.listeningSince = listening(entry) ? Date.now() : 0;
+            if (!entry.live || !entry.scene) return;
+            if (!listening(entry)) {
+                finishCoverage();
+                presence = null;
+            } else {
+                const range = capture(entry.scene, Date.now());
+                void saveScene(entry.scene, range).catch(reportError);
+            }
+        }`
+);
+replace(
+`                        LocalSyncModule.guard(tx,name,row,()=>{
+                            cursor.update(row);LocalSyncModule.enqueue(tx,name,row);adopted++;cursor.continue();
+                        },()=>{cursor.delete();tx.objectStore(LocalSyncModule.outbox).delete([name,row.key]);cursor.continue();});`,
+`                        if (SceneEvidence.isInOfflineInterval(scene, cursor.value.time)) { cursor.continue(); return; }
+                        LocalSyncModule.guard(tx,name,row,()=>{
+                            cursor.update(row);LocalSyncModule.enqueue(tx,name,row);adopted++;cursor.continue();
+                        },()=>{cursor.delete();tx.objectStore(LocalSyncModule.outbox).delete([name,row.key]);cursor.continue();});`
+);
+replace(
+`        return { applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,`,
+`        return { applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes, markWsAuth, markWsFrame,`
+);
 replace(
 `                    if (status === 1) {
                         const id = room + ':' + startedAt;
@@ -549,16 +704,432 @@ replace(
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
                         const matchedPrior = allScenes.find(s => s.id === id) || (prior?.id === id ? prior : null);
                         const newerScene = allScenes.some(s => s.startedAt > startedAt);
-                        const staleRevival = Boolean(newerScene || (matchedPrior && (
-                            (matchedPrior.endedAt > 0 && now - matchedPrior.endedAt > 600000) ||
-                            (matchedPrior.lastLiveAt > 0 && now - matchedPrior.lastLiveAt > 7200000)
-                        )));
+                        const matchedState = matchedPrior ? SceneEvidence.deriveSceneState(matchedPrior) : 'NONE';
+                        const matchedClosed = Boolean(matchedPrior && (matchedState === 'ENDED' || matchedState === 'INFERRED_ENDED'));
+                        const matchedStaleGap = Boolean(matchedPrior && matchedPrior.lastLiveAt > 0 && now - matchedPrior.lastLiveAt > SceneEvidence.SCENE_GAP_LIMIT && entry.liveConfirmedSceneId !== id);
+                        const staleRevival = Boolean(newerScene);
                         if (staleRevival) {
+                            entry.verifying = null;
+                            entry.verifyingCoverage = [];
+                            for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                            entry.liveConfirmedSceneId = '';
                             entry.live = true;
                             entry.scene = null;
                             presence = null;
                             return entry;
                         }
+                        let recoveryProof = null;
+                        let verifiedWindowFrom = 0;
+                        let verifiedCoverage = null;
+                        if (matchedClosed || matchedStaleGap) {
+                            const closed = SceneEvidence.sceneClosedEvidence(matchedPrior);
+                            const targetEndAt = closed.at;
+                            const targetEndId = closed.id;
+                            const resetVerify = () => {
+                                entry.verifying = { sceneId: id, startedAt, targetEndAt, targetEndId, firstAt: now, lastAt: now, samples: 1 };
+                                entry.verifyingCoverage = [];
+                                for (const c of entry.wsConns.values()) c.coveredFrom = c.authenticated ? now : 0;
+                            };
+                            if (!entry.verifying || entry.verifying.sceneId !== id || entry.verifying.targetEndAt !== targetEndAt || entry.verifying.targetEndId !== targetEndId) {
+                                resetVerify();
+                            } else if (now < entry.verifying.lastAt || now - entry.verifying.lastAt > WS_WAKE_GAP) {
+                                // Sleep / clock jump resets verification window completely.
+                                resetVerify();
+                            } else {
+                                if (now > entry.verifying.lastAt) entry.verifying.samples++;
+                                entry.verifying.lastAt = now;
+                            }
+                            const span = now - entry.verifying.firstAt;
+                            const verifiedConn = activeVerifiedConn(entry, entry.verifying, now);
+                            const ready = Boolean(
+                                verifiedConn &&
+                                span >= SceneEvidence.RECOVERY_MIN_SPAN_MS &&
+                                entry.verifying.samples >= 2 &&
+                                (!targetEndAt || entry.verifying.firstAt > targetEndAt)
+                            );
+                            if (!ready) {
+                                entry.live = true;
+                                entry.scene = null;
+                                presence = null;
+                                return entry;
+                            }
+                            const v = entry.verifying;
+                            const covRanges = [...(entry.verifyingCoverage || [])];
+                            const curCovFrom = Math.max(startedAt, v.firstAt, verifiedConn.coveredFrom || verifiedConn.authAt || v.firstAt);
+                            const curCovTo = Math.min(now, verifiedConn.businessAt || now);
+                            if (curCovTo >= curCovFrom) covRanges.push([curCovFrom, curCovTo]);
+                            verifiedCoverage = covRanges;
+                            verifiedWindowFrom = v.firstAt;
+                            entry.verifying = null;
+                            entry.verifyingCoverage = [];
+                            for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                            if (v.targetEndAt > 0) {
+                                recoveryProof = {
+                                    sceneId: id,
+                                    targetEndAt: v.targetEndAt,
+                                    targetEndId: v.targetEndId,
+                                    from: v.firstAt,
+                                    to: now,
+                                    source: 'userscript-ws',
+                                    wsAuthenticated: true,
+                                    samples: v.samples
+                                };
+                            }
+                        } else {
+                            entry.verifying = null;
+                            entry.verifyingCoverage = [];
+                        }
                         const previousScene = prior?.id === id ? null : prior;`
+);
+// v1.6.7: IndexedDB v5 adds desktopSyncMeta, evidence-based scene merge, distinct end/inferred evidence, and receivedAt/receivedSource pairing.
+replace("indexedDB.open('bili-toolbox-live-records', 4)", "indexedDB.open('bili-toolbox-live-records', 5)");
+replace(
+"                    if(!db.objectStoreNames.contains(LocalSyncModule.tombstones))db.createObjectStore(LocalSyncModule.tombstones,{keyPath:'id'});",
+"                    if(!db.objectStoreNames.contains(LocalSyncModule.tombstones))db.createObjectStore(LocalSyncModule.tombstones,{keyPath:'id'});\n                    if(!db.objectStoreNames.contains('desktopSyncMeta'))db.createObjectStore('desktopSyncMeta',{keyPath:'key'});"
+);
+replace(
+`                    const previous = request.result;
+                    const endedAt = scene.endedAt || previous?.endedAt || 0;
+                    const anchorName = String(scene.anchorName || previous?.anchorName || '').trim();
+                    const prevHistory = Array.isArray(previous?.titleHistory) && previous.titleHistory.length
+                        ? previous.titleHistory
+                        : (previous?.title ? [{ title: previous.title, at: previous.startedAt || 0 }] : []);
+                    const nextTitle = String(scene.title || '').trim();
+                    const titleHistory = mergeTitleHistory(prevHistory, nextTitle, scene.titleAt || scene.lastLiveAt || Date.now());
+                    const title = titleHistory.length ? titleHistory[titleHistory.length - 1].title : (nextTitle || previous?.title || '');
+                    const { titleAt: _ignoreTitleAt, ...cleanScene } = scene;
+                    merged = { ...previous, ...cleanScene,
+                        anchorName,
+                        title,
+                        titleHistory,
+                        endedAt: endedAt ? Math.max(scene.startedAt, endedAt) : 0,
+                        lastLiveAt: Math.max(scene.lastLiveAt || 0, previous?.lastLiveAt || 0),
+                        coverage: mergeCoverage(previous?.coverage || [], range)
+                    };`,
+`                    const previous = request.result;
+                    const anchorName = String(scene.anchorName || previous?.anchorName || '').trim();
+                    const prevHistory = Array.isArray(previous?.titleHistory) && previous.titleHistory.length
+                        ? previous.titleHistory
+                        : (previous?.title ? [{ title: previous.title, at: previous.startedAt || 0 }] : []);
+                    const nextTitle = String(scene.title || '').trim();
+                    const titleHistory = mergeTitleHistory(prevHistory, nextTitle, scene.titleAt || scene.lastLiveAt || Date.now());
+                    const title = titleHistory.length ? titleHistory[titleHistory.length - 1].title : (nextTitle || previous?.title || '');
+                    const { titleAt: _ignoreTitleAt, ...cleanScene } = scene;
+                    const combinedCov = SceneEvidence.evRangesUnion([
+                        ...(previous?.coverage || []),
+                        ...(Array.isArray(cleanScene.coverage) ? cleanScene.coverage : []),
+                        ...(range ? [range] : [])
+                    ]);
+                    const candidate = {
+                        ...cleanScene,
+                        anchorName,
+                        title,
+                        titleHistory,
+                        protocolVersion: SceneEvidence.PROTOCOL_VERSION,
+                        coverage: combinedCov
+                    };
+                    const res = SceneEvidence.validateAndMergeScene(previous, candidate, {
+                        now: Date.now(),
+                        nextSceneStartedAt: Number(scene.nextSceneStartedAt) || 0,
+                        source: 'userscript'
+                    });
+                    merged = res.scene || { ...previous, ...candidate };
+                    delete merged.nextSceneStartedAt;`
+);
+replace(
+`                        if (previousScene && !previousScene.endedAt) {
+                            await saveScene({ ...previousScene, endedAt: previousScene.lastLiveAt || now });
+                            if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        }`,
+`                        if (previousScene && SceneEvidence.deriveSceneState(previousScene) === 'LIVE') {
+                            const prevCovEnd = (previousScene.coverage || []).reduce((m, r) => Math.max(m, Number(r?.[1]) || 0), 0);
+                            const estEnd = Math.min(now, startedAt, Math.max(previousScene.lastLiveAt || previousScene.startedAt, prevCovEnd));
+                            await saveScene({
+                                ...previousScene,
+                                endedAt: 0,
+                                inferredAt: now,
+                                inferredSource: 'userscript-next-scene',
+                                inferredId: 'us-next:' + previousScene.id + ':' + startedAt,
+                                estimatedEndedAt: estEnd,
+                                nextSceneStartedAt: startedAt,
+                                protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                            });
+                            if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        }`
+);
+replace(
+`                        const scene = {
+                            id, room, startedAt, lastLiveAt: now, endedAt: 0,
+                            anchorName: meta.anchorName || '',
+                            title: meta.title || '',
+                            titleAt: now
+                        };
+                        const range = listening(entry) ? capture(scene, now, entry.listeningSince || now) : null;`,
+`                        const scene = {
+                            id, room, startedAt, lastLiveAt: now, endedAt: 0,
+                            anchorName: meta.anchorName || '',
+                            title: meta.title || '',
+                            titleAt: now,
+                            protocolVersion: SceneEvidence.PROTOCOL_VERSION,
+                            ...(recoveryProof ? { recovery: recoveryProof } : {}),
+                            ...(verifiedCoverage ? { coverage: verifiedCoverage } : {})
+                        };
+                        let range = null;
+                        if (verifiedWindowFrom > 0) {
+                            const lastRecRange = verifiedCoverage?.at(-1) || null;
+                            presence = lastRecRange ? { id: scene.id, start: lastRecRange[0], end: lastRecRange[1] } : null;
+                        } else if (listening(entry)) {
+                            const covFirst = Math.max(startedAt, entry.listeningSince || now);
+                            range = capture(scene, now, covFirst);
+                        }`
+);
+replace(
+`                        if(!saved){entry.scene=null;entry.live=false;presence=null;return entry;}
+                        entry.scene = saved;
+                        entry.sceneFrom = from;
+                        entry.live = true;
+                        // 新到消息直接进入本场，归并前先等此前排队的弹幕写入。
+                        await flushChats();
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        const adopted = await adoptPending(saved, from, Math.max(startedAt, Date.now()));`,
+`                        if(!saved){entry.scene=null;entry.live=false;entry.liveConfirmedSceneId='';presence=null;return entry;}
+                        const savedState = SceneEvidence.deriveSceneState(saved);
+                        if (savedState !== 'LIVE') {
+                            entry.scene = null;
+                            entry.live = true;
+                            entry.liveConfirmedSceneId = '';
+                            presence = null;
+                            return entry;
+                        }
+                        const adoptFrom = verifiedWindowFrom > 0 ? verifiedWindowFrom : from;
+                        entry.scene = saved;
+                        entry.sceneFrom = adoptFrom;
+                        entry.live = true;
+                        entry.liveConfirmedSceneId = id;
+                        // 新到消息直接进入本场，归并前先等此前排队的弹幕写入。
+                        await flushChats();
+                        if (entry !== roomState || epoch !== entry.epoch) return entry;
+                        const adopted = await adoptPending(saved, adoptFrom, Math.max(startedAt, Date.now()));`
+);
+replace(
+`                    } else {
+                        const endedAt = entry.live ? now : prior?.lastLiveAt;
+                        const saved = prior && !prior.endedAt ? await saveScene({ ...prior, endedAt }) : prior;`,
+`                    } else {
+                        entry.verifying = null;
+                        entry.verifyingCoverage = [];
+                        for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                        entry.liveConfirmedSceneId = '';
+                        let saved = prior;
+                        const priorState = prior ? SceneEvidence.deriveSceneState(prior) : 'NONE';
+                        if (prior && priorState === 'LIVE') {
+                            if (entry.live === true) {
+                                saved = await saveScene({
+                                    ...prior,
+                                    endedAt: Math.max(prior.startedAt, now),
+                                    endEvidenceAt: Math.max(prior.startedAt, now),
+                                    endEvidenceSource: 'userscript-poll',
+                                    endEvidenceId: 'us-end:' + prior.id + ':' + now,
+                                    protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                                });
+                            } else {
+                                const prevCovEnd = (prior.coverage || []).reduce((m, r) => Math.max(m, Number(r?.[1]) || 0), 0);
+                                const estEnd = Math.min(now, Math.max(prior.lastLiveAt || prior.startedAt, prevCovEnd));
+                                saved = await saveScene({
+                                    ...prior,
+                                    endedAt: 0,
+                                    inferredAt: now,
+                                    inferredSource: 'userscript-init-poll',
+                                    inferredId: 'us-inf:' + prior.id + ':' + now,
+                                    estimatedEndedAt: estEnd,
+                                    protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                                });
+                            }
+                        }`
+);
+replace(
+`                    entry.scene = { ...prior, endedAt: Math.max(prior.startedAt, now) };
+                    void saveScene(entry.scene, range).catch(reportError);
+                }
+                entry.live = false;
+                presence = null;`,
+`                    entry.scene = {
+                        ...prior,
+                        endedAt: Math.max(prior.startedAt, now),
+                        endEvidenceAt: Math.max(prior.startedAt, now),
+                        endEvidenceSource: 'userscript-ws-preparing',
+                        endEvidenceId: 'us-prep:' + prior.id + ':' + now,
+                        protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                    };
+                    void saveScene(entry.scene, range).catch(reportError);
+                }
+                entry.verifying = null;
+                entry.verifyingCoverage = [];
+                for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                entry.liveConfirmedSceneId = '';
+                entry.live = false;
+                presence = null;`
+);
+replace(
+`                        const from = entry.scene?.id === id ? Math.min(entry.sceneFrom ?? startedAt, localStart) : localStart;`,
+`                        const from = entry.scene?.id === id && entry.sceneFrom > 0 ? entry.sceneFrom : localStart;`
+);
+replace(
+`        async function parsePackets(room, bytes, records, depth = 0) {
+            if (bytes.byteLength > 8 * 1024 * 1024 || depth > 2) return;
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            for (let offset = 0; offset + 16 <= view.byteLength;) {
+                const size = view.getUint32(offset);
+                const header = view.getUint16(offset + 4);
+                const version = view.getUint16(offset + 6);
+                const operation = view.getUint32(offset + 8);
+                if (header < 16 || size < header || offset + size > view.byteLength) return;
+                const body = bytes.subarray(offset + header, offset + size);
+                offset += size;
+                if (operation !== 5) continue;
+                if (version === 2 || version === 3) {
+                    await parsePackets(room, await decompress(body, version), records, depth + 1);
+                } else if (version === 0 || version === 1) {
+                    parseBody(room, decoder.decode(body), records);
+                }
+            }
+        }
+
+        async function receive(room, data) {
+            const records = [];
+            try {
+                if (typeof data === 'string') parseBody(room, data, records);
+                else if (data) {
+                    const buffer = typeof data.arrayBuffer === 'function' ? await data.arrayBuffer() : data;
+                    await parsePackets(room, new Uint8Array(buffer), records);
+                }
+            } catch (error) {`,
+`        async function parsePackets(room, bytes, records, depth = 0, socket = null) {
+            if (bytes.byteLength > 8 * 1024 * 1024 || depth > 2) return;
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            for (let offset = 0; offset + 16 <= view.byteLength;) {
+                const size = view.getUint32(offset);
+                const header = view.getUint16(offset + 4);
+                const version = view.getUint16(offset + 6);
+                const operation = view.getUint32(offset + 8);
+                if (header < 16 || size < header || offset + size > view.byteLength) return;
+                const body = bytes.subarray(offset + header, offset + size);
+                offset += size;
+                if (operation === 8) {
+                    let ok = false;
+                    try {
+                        const parsed = JSON.parse(decoder.decode(body));
+                        ok = Boolean(parsed && parsed.code === 0);
+                    } catch { ok = false; }
+                    LiveArchive.markWsAuth(room, ok, Date.now(), socket);
+                    continue;
+                }
+                if (operation === 3) {
+                    LiveArchive.markWsFrame(room, Date.now(), socket);
+                    continue;
+                }
+                if (operation !== 5) continue;
+                if (version === 2 || version === 3) {
+                    await parsePackets(room, await decompress(body, version), records, depth + 1, socket);
+                } else if (version === 0 || version === 1) {
+                    LiveArchive.markWsFrame(room, Date.now(), socket);
+                    parseBody(room, decoder.decode(body), records);
+                }
+            }
+        }
+
+        async function receive(room, data, socket = null) {
+            const records = [];
+            try {
+                if (typeof data === 'string') { LiveArchive.markWsFrame(room, Date.now(), socket); parseBody(room, data, records); }
+                else if (data) {
+                    const buffer = typeof data.arrayBuffer === 'function' ? await data.arrayBuffer() : data;
+                    await parsePackets(room, new Uint8Array(buffer), records, 0, socket);
+                }
+            } catch (error) {`
+);
+replace(
+`                    socket.addEventListener('open', () => {
+                        connected.set(room, (connected.get(room) || 0) + 1);
+                        if (room === getLiveRoomId() && !LiveArchive.state(room)) LiveArchive.activate(room);
+                        LiveArchive.markListening(room, 'ws', true);
+                        ensureGiftCatalog(room);
+                        refresh();
+                    });
+                    socket.addEventListener('close', () => {
+                        connected.set(room, Math.max(0, (connected.get(room) || 0) - 1));
+                        LiveArchive.markListening(room, 'ws', Boolean(connected.get(room)));
+                        refresh();
+                    });
+                    socket.addEventListener('message', event => void receive(room, event.data));`,
+`                    socket.addEventListener('open', () => {
+                        connected.set(room, (connected.get(room) || 0) + 1);
+                        if (room === getLiveRoomId() && !LiveArchive.state(room)) LiveArchive.activate(room);
+                        LiveArchive.markListening(room, 'ws', true, socket);
+                        ensureGiftCatalog(room);
+                        refresh();
+                    });
+                    socket.addEventListener('close', () => {
+                        connected.set(room, Math.max(0, (connected.get(room) || 0) - 1));
+                        LiveArchive.markListening(room, 'ws', false, socket);
+                        refresh();
+                    });
+                    socket.addEventListener('message', event => void receive(room, event.data, socket));`
+);
+replace(
+`        function sceneFor(room, time) {
+            const entry = state(room);
+            if (!entry) return untimed;
+            if (entry.live && entry.scene && time >= (entry.sceneFrom ?? entry.scene.startedAt)) return entry.scene.id;
+            if (entry.scene?.endedAt && time >= entry.scene.startedAt && time <= entry.scene.endedAt) return entry.scene.id;
+            return untimed;
+        }`,
+`        function sceneFor(room, time) {
+            const entry = state(room);
+            if (!entry || !entry.scene) return untimed;
+            const sc = entry.scene;
+            const scState = SceneEvidence.deriveSceneState(sc);
+            if (entry.live && scState === 'LIVE' && time >= (entry.sceneFrom ?? sc.startedAt)) return sc.id;
+            if (scState === 'ENDED' && sc.endedAt && time >= sc.startedAt && time <= sc.endedAt) return sc.id;
+            return untimed;
+        }`
+);
+replace(
+`            const record = { ...m, time: now, sceneId, archiveKey, retained: Boolean(sceneId) };`,
+`            const record = { ...m, time: now, receivedAt: now, receivedSource: 'userscript-dom', sceneId, archiveKey, retained: Boolean(sceneId) };`
+);
+replace(
+`                                const row = { ...old, ...item, sceneId, time: old?.time || item.time };`,
+`                                const recPair = SceneEvidence.mergeReceivedPair(old, item);
+                                const row = { ...old, ...item, sceneId, time: old?.time || item.time, ...(recPair || {}) };`
+);
+replace(
+`                        const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
+                        const record = identity?.uidInferred ? { ...item, ...identity } : item;`,
+`                        const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
+                        const withIdentity = identity?.uidInferred ? { ...item, ...identity } : item;
+                        const recAt = Number(withIdentity.receivedAt) > 0 ? withIdentity.receivedAt : Date.now();
+                        const recSrc = withIdentity.receivedSource || (withIdentity.source === 'dom' ? 'userscript-dom' : 'userscript-ws');
+                        const record = { ...withIdentity, receivedAt: recAt, receivedSource: recSrc };`
+);
+replace(
+`                                    if (incomingDom && !isDomGiftRow(other)) {
+                                        skip = true;
+                                    } else if (!incomingDom && isDomGiftRow(other)) {
+                                        cursor.delete();
+                                        outboxStore.delete(['records', other.key]);
+                                    }`,
+`                                    if (incomingDom && !isDomGiftRow(other)) {
+                                        const pair = SceneEvidence.mergeReceivedPair(other, record);
+                                        if (pair && (pair.receivedAt !== other.receivedAt || pair.receivedSource !== other.receivedSource)) {
+                                            commit({ ...other, ...pair });
+                                        }
+                                        skip = true;
+                                    } else if (!incomingDom && isDomGiftRow(other)) {
+                                        const pair = SceneEvidence.mergeReceivedPair(other, record);
+                                        if (pair) Object.assign(record, pair);
+                                        cursor.delete();
+                                        outboxStore.delete(['records', other.key]);
+                                    }`
 );
 writeFileSync(process.argv[3] || join(__dirname, '..', 'bilibili-live-toolbox.user.js'), js);

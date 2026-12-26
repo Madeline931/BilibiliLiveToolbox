@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.6.6
+// @version      1.6.7
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*
@@ -2119,6 +2119,18 @@ function mergeGuard(a,b) {
     result.guardCommand=priced.guardCommand||row.guardCommand||old.guardCommand||commands[0];
     if(commands.some(cmd=>cmd!=='DOM')&&result.source==='dom')delete result.source;
     for(const k of ['medalName','medalLevel','medalGuard','wealthLevel','guardLevel','stamp'])if(!row[k]&&old[k])result[k]=old[k];
+    // Preserve earliest valid (receivedAt, receivedSource) pair independently of business source.
+    const aRec=Number.isSafeInteger(Number(old.receivedAt))&&Number(old.receivedAt)>0?Number(old.receivedAt):0;
+    const bRec=Number.isSafeInteger(Number(row.receivedAt))&&Number(row.receivedAt)>0?Number(row.receivedAt):0;
+    const aRecSrc=String(old.receivedSource||(aRec?(old.source==='dom'?'userscript-dom':old.source||'unknown'):''));
+    const bRecSrc=String(row.receivedSource||(bRec?(row.source==='dom'?'userscript-dom':row.source||'unknown'):''));
+    if(aRec||bRec){
+        const order=['desktop-ws','userscript-ws','userscript-dom','desktop-poll','userscript-poll','legacy','unknown',''];
+        const rank=s=>{const i=order.indexOf(s);return i>=0?i:order.length;};
+        const pickOld=aRec&&(!bRec||aRec<bRec||(aRec===bRec&&(rank(aRecSrc)<rank(bRecSrc)||(rank(aRecSrc)===rank(bRecSrc)&&String(old.key||'')<=String(row.key||'')))));
+        result.receivedAt=pickOld?aRec:bRec;
+        result.receivedSource=(pickOld?aRecSrc:bRecSrc)||'unknown';
+    }
     result.key=order?String(result.room)+'|guard|order|'+order:(old.key||row.key);
     return result;
 }
@@ -2129,7 +2141,9 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
     const LocalSyncModule = (() => {
         const pairingKey = 'toolbox.desktopPairing';
         const outbox = 'desktopOutbox';
+        const syncMeta = 'desktopSyncMeta';
         const batchSize = 50;
+        const protocolVersion = 2;
         const stores = ['scenes', 'chats', 'records'];
         const entries = [
             ...Object.entries(CONFIG_SCHEMA).map(([key, meta]) => ({
@@ -2187,7 +2201,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
                         headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
                         anonymous: true, timeout: 5000,
-                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat' }),
+                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat', protocolVersion }),
                         onload: response => {
                             if (response.status === 401) { finish(Error('配对 Token 无效')); return; }
                             if (response.status === 403) { finish(Error('本地同步来源被拒绝（403），请升级桌面端与脚本')); return; }
@@ -2350,33 +2364,94 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
 
         function enqueue(tx, table, row) {
             if (!pair()) return;
-            tx.objectStore(outbox).put({ table, key: table === 'scenes' ? row.id : row.key,
-                stamp: Date.now(), nonce: crypto.randomUUID(), row });
+            const store = tx.objectStore(outbox);
+            const item = { table, key: table === 'scenes' ? row.id : row.key, stamp: Date.now(), nonce: crypto.randomUUID(), row };
+            if (table !== 'scenes') { store.put(item); return; }
+            // A title or heartbeat update alone cannot repair a missing proof.
+            const req = store.get([table, item.key]);
+            req.onsuccess = () => {
+                const old = req.result;
+                if (old?.stamp === recoveryPending &&
+                    JSON.stringify(old.row.recoveryHistory || old.row.lastRecovery) === JSON.stringify(row.recoveryHistory || row.lastRecovery) &&
+                    old.row.endEvidenceAt === row.endEvidenceAt && old.row.inferredAt === row.inferredAt) {
+                    item.stamp = recoveryPending;
+                }
+                store.put(item);
+            };
         }
         function success() { if (pair()) schedule(1500); }
         async function queuedPage(table, index, lowerBound) {
             const db = await LiveArchive.open();
             return new Promise((resolve, reject) => {
                 const store = db.transaction(table).objectStore(table);
-                const range = lowerBound ? IDBKeyRange.lowerBound(lowerBound, true) : null;
+                const range = table === outbox && index === 'stamp' ? IDBKeyRange.upperBound(Number.MAX_SAFE_INTEGER) :
+                    (lowerBound ? IDBKeyRange.lowerBound(lowerBound, true) : null);
                 const req = (index ? store.index(index) : store).getAll(range, batchSize);
                 req.onsuccess = () => resolve(req.result);
                 req.onerror = () => reject(req.error);
             });
         }
-        async function acknowledge(rows) {
+        // String index keys follow numeric timestamps. Deferred conflicts stay
+        // durable but never occupy a normal upload page or trigger a busy loop.
+        const recoveryPending = 'recovery-pending';
+        function recoveryConflicts(result = {}) {
+            const conflicts = new Set();
+            for (const item of [...(result.rejected || []), ...(result.diagnostics || [])]) {
+                if (item.table !== 'scenes') continue;
+                const reasons = [item.reason, ...(item.diagnostics || [])];
+                if (reasons.some(reason => ['recovery_target_mismatch','recovery_history_incomplete','recovery_unverified'].includes(reason))) {
+                    conflicts.add(item.index);
+                }
+            }
+            return conflicts;
+        }
+        async function pendingRecoveryCount() {
             const db = await LiveArchive.open();
+            return new Promise((resolve,reject) => {
+                const req = db.transaction(outbox).objectStore(outbox).index('stamp').count(recoveryPending);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function acknowledge(rows, result = {}) {
+            const db = await LiveArchive.open();
+            const conflicts = recoveryConflicts(result);
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(outbox, 'readwrite');
                 const store = tx.objectStore(outbox);
-                tx.oncomplete = resolve;
+                let sceneIndex = 0, deferred = 0;
+                tx.oncomplete = () => resolve(deferred);
                 tx.onabort = () => reject(tx.error);
                 for (const item of rows) {
                     const key = [item.table, item.key];
+                    const hold = item.table === 'scenes' && conflicts.has(sceneIndex++);
                     const query = store.get(key);
-                    query.onsuccess = () => { if (query.result?.nonce === item.nonce) store.delete(key); };
+                    query.onsuccess = () => {
+                        if (!query.result || query.result.nonce !== item.nonce) return;
+                        if (!hold) { store.delete(key); return; }
+                        store.put({ ...query.result, stamp: recoveryPending, nonce: crypto.randomUUID() });
+                        deferred++;
+                    };
                 }
             });
+        }
+
+        // Re-enable only an existing conflicted upload when the remote evidence
+        // now accepts it. A pull alone must never create an outgoing change.
+        function reconcileRecovery(tx, remote, merged) {
+            if (typeof SceneEvidence === 'undefined') return;
+            const store = tx.objectStore(outbox);
+            const req = store.get(['scenes',remote.id]);
+            req.onsuccess = () => {
+                const pending = req.result;
+                if (pending?.stamp !== recoveryPending) return;
+                const local = SceneEvidence.validateAndMergeScene(pending.row, merged, {now:Date.now()});
+                if (local.rejected || local.revivalBlocked || !local.scene) return;
+                const check = SceneEvidence.validateAndMergeScene(remote, local.scene, {now:Date.now()});
+                if (check.rejected || check.revivalBlocked || !check.scene) return;
+                store.put({ ...pending, row:check.scene, stamp:Date.now(), nonce:crypto.randomUUID() });
+            };
         }
         function client() {
             let id = gmGet('toolbox.desktopClient', '');
@@ -2420,6 +2495,83 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 revision = response.revision;
             } while (response.more);
         }
+        async function readSceneCursor(cursorKey) {
+            const db = await LiveArchive.open();
+            if (!db.objectStoreNames.contains(syncMeta)) return { cursor: 0, watermark: 0, boot: '' };
+            return new Promise((resolve, reject) => {
+                const req = db.transaction(syncMeta).objectStore(syncMeta).get(cursorKey);
+                req.onsuccess = () => resolve(req.result || { cursor: 0, watermark: 0, boot: '' });
+                req.onerror = () => reject(req.error);
+            });
+        }
+        async function applyRemoteScenePage(scenes, cursorKey, nextCursor, nextWatermark, bootId) {
+            const db = await LiveArchive.open();
+            const txStores = db.objectStoreNames.contains(syncMeta) ? ['scenes', tombstones, syncMeta, outbox] : ['scenes', tombstones, outbox];
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(txStores, 'readwrite');
+                const sceneStore = tx.objectStore('scenes');
+                const tombStore = tx.objectStore(tombstones);
+                const metaStore = db.objectStoreNames.contains(syncMeta) ? tx.objectStore(syncMeta) : null;
+                tx.onabort = () => reject(tx.error);
+                tx.oncomplete = () => resolve(true);
+                const tReq = tombStore.getAll();
+                tReq.onsuccess = () => {
+                    const tombs = tReq.result || [];
+                    rememberTombstones(tombs);
+                    const list = Array.isArray(scenes) ? scenes : [];
+                    let pending = list.length;
+                    const commitCursor = () => {
+                        if (metaStore && cursorKey) metaStore.put({ key: cursorKey, cursor: nextCursor, watermark: nextWatermark, boot: bootId, updatedAt: Date.now() });
+                    };
+                    if (!pending) { commitCursor(); return; }
+                    for (const remote of list) {
+                        const doneOne = () => { if (--pending === 0) commitCursor(); };
+                        if (!remote || !remote.id || tombs.some(t => matchesDeletion('scenes', remote, t))) {
+                            doneOne();
+                            continue;
+                        }
+                        const getReq = sceneStore.get(remote.id);
+                        getReq.onsuccess = () => {
+                            const local = getReq.result;
+                            let merged = remote;
+                            if (typeof SceneEvidence !== 'undefined') {
+                                const res = SceneEvidence.validateAndMergeScene(local, { ...remote, protocolVersion: Math.max(remote.protocolVersion || 1, 2) }, {
+                                    now: Date.now(), source: 'desktop-pull'
+                                });
+                                if (res.scene) merged = res.scene;
+                            } else if (local) {
+                                merged = { ...local, ...remote, lastLiveAt: Math.max(local.lastLiveAt || 0, remote.lastLiveAt || 0) };
+                            }
+                            // Remote application MUST NOT enqueue back into outbox.
+                            sceneStore.put(merged);
+                            reconcileRecovery(tx, remote, merged);
+                            doneOne();
+                        };
+                    }
+                };
+            });
+        }
+        async function pullScenes(connection, epoch, status, recheck = false) {
+            if (!IS_LIVE_HOST || !status?.capabilities?.sceneCursor) return;
+            const cursorKey = 'sceneCursor:' + connection.port + ':' + String(connection.token || '').slice(0, 12);
+            const saved = recheck ? {} : await readSceneCursor(cursorKey);
+            if (epoch !== syncEpoch || !same(connection)) return;
+            let cursor = saved.boot && saved.boot !== status.boot && saved.cursor > (status.revision || 0) ? 0 : (Number(saved.cursor) || 0);
+            let watermark = Number(saved.watermark) || 0;
+            for (;;) {
+                const query = 'pull?since=' + cursor + '&tables=scenes' + (watermark > 0 ? '&watermark=' + watermark : '');
+                const page = await request(connection, query, undefined, epoch);
+                if (epoch !== syncEpoch || !same(connection)) return;
+                if (typeof page.sceneCursor !== 'number') return;
+                const nextCursor = page.sceneCursor;
+                const nextWatermark = page.more ? (page.watermark || watermark || 0) : 0;
+                await applyRemoteScenePage(page.scenes || [], recheck ? null : cursorKey, nextCursor, nextWatermark, status.boot || '');
+                if (epoch !== syncEpoch || !same(connection)) return;
+                cursor = nextCursor;
+                watermark = nextWatermark;
+                if (!page.more) break;
+            }
+        }
         async function sendValues(connection, seed) {
             const batch = { settings: [], custom_dict: [] };
             const drafts = [];
@@ -2457,6 +2609,8 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             }
             await pull(connection);
             if (epoch !== syncEpoch || !same(connection)) return;
+            await pullScenes(connection, epoch, status);
+            if (epoch !== syncEpoch || !same(connection)) return;
             await sendPendingDeletions(connection);
             if (epoch !== syncEpoch || !same(connection)) return;
             await sendValues(connection, newPair);
@@ -2472,12 +2626,25 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     for (const item of queued) (packet[item.table] ||= []).push(item.row);
                     const result = await request(connection, 'push', packet, epoch);
                     if (epoch !== syncEpoch || !same(connection)) return;
-                    await acknowledge(queued);
-                    show({ sent: state.sent + queued.length - result.rejected.length, errors: state.errors + result.rejected.length });
+                    const deferred = await acknowledge(queued, result);
+                    const conflicts = recoveryConflicts(result);
+                    const errors = result.rejected.filter(r => r.table !== 'scenes' || !conflicts.has(r.index)).length;
+                    show({ sent: state.sent + queued.length - errors - conflicts.size, errors: state.errors + errors });
+                    if (deferred) {
+                        if (epoch !== syncEpoch || !same(connection)) return;
+                        await pullScenes(connection, epoch, status, true);
+                        if (epoch !== syncEpoch || !same(connection)) return;
+                    }
                 }
             }
             await pull(connection);
-            if (epoch === syncEpoch && same(connection)) show({ text: state.errors ? '已连接 · 跳过 ' + state.errors + ' 条格式异常记录' : '已连接' });
+            if (epoch !== syncEpoch || !same(connection)) return;
+            await pullScenes(connection, epoch, status);
+            const pending = IS_LIVE_HOST ? await pendingRecoveryCount() : 0;
+            if (epoch === syncEpoch && same(connection)) {
+                show({ text: '已连接' + (pending ? ' · ' + pending + ' 个场次等待核对恢复凭据' : '') +
+                    (state.errors ? ' · 跳过 ' + state.errors + ' 条格式异常记录' : '') });
+            }
             delay = remaining ? 120 : 8000;
         }
         const host=()=>!IS_LIVE_HOST || isLiveRoomHostFrame();
@@ -2577,6 +2744,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                             const rows = await queuedPage(table, null, point.after);
                             if (!rows.length) break;
                             const result = await request(connection, 'push', { [table]: rows });
+                            if (table === 'scenes' && recoveryConflicts(result).size) throw Error('场次恢复凭据冲突，迁移已暂停，进度已保留');
                             point = { ...point, index: i, after: rows.at(-1)[key], progress: point.progress + rows.length,
                                 errors: point.errors + result.rejected.length };
                             gmSet(checkpoint, point);
@@ -2674,6 +2842,626 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
         return { enqueue, success, attach, card, outbox, tombstones, rememberDanmu, matchDanmu, guard, isBlocked, rememberTombstones, matchesDeletion, queueDeletion, notifyDeleted };
     })();
 
+    const SceneEvidence = (() => {
+// Shared scene evidence model and event receipt pairing.
+// Embedded into the generated userscript alongside server/guards.cjs.
+const PROTOCOL_VERSION = 2;
+const SCENE_GAP_LIMIT = 2 * 3600 * 1000;
+const ENDED_REOPEN_GRACE = 10 * 60 * 1000;
+const FUTURE_SKEW_LIMIT = 120 * 1000;
+const RECOVERY_MIN_SPAN_MS = 60 * 1000;
+const MAX_TIME_MS = 8640000000000000;
+const RECEIVED_SOURCE_ORDER = ['desktop-ws', 'userscript-ws', 'userscript-dom', 'desktop-poll', 'userscript-poll', 'legacy', 'unknown', ''];
+
+const evMillis = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 && Number(value) <= MAX_TIME_MS ? Number(value) : 0;
+const evStr = (value, max = 400) => String(value ?? '').slice(0, max);
+
+function evRangesUnion(ranges) {
+    const grouped = [];
+    const valid = (Array.isArray(ranges) ? ranges : [])
+        .filter(range => Array.isArray(range) && evMillis(range[0]) && evMillis(range[1]) >= evMillis(range[0]));
+    for (const [from, to] of valid.map(values => [Number(values[0]), Number(values[1])]).sort((a, b) => a[0] - b[0])) {
+        const last = grouped.at(-1);
+        if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+        else grouped.push([from, to]);
+    }
+    return grouped;
+}
+
+function receivedSourceRank(src) {
+    const idx = RECEIVED_SOURCE_ORDER.indexOf(String(src || ''));
+    return idx >= 0 ? idx : RECEIVED_SOURCE_ORDER.length;
+}
+
+function mergeReceivedPair(old, row) {
+    const aTime = evMillis(old?.receivedAt);
+    const bTime = evMillis(row?.receivedAt);
+    const aSrc = evStr(old?.receivedSource || (aTime ? (old?.source === 'dom' ? 'userscript-dom' : old?.source || 'unknown') : ''), 60);
+    const bSrc = evStr(row?.receivedSource || (bTime ? (row?.source === 'dom' ? 'userscript-dom' : row?.source || 'unknown') : ''), 60);
+    if (!aTime && !bTime) return null;
+    if (aTime && !bTime) return { receivedAt: aTime, receivedSource: aSrc || 'unknown' };
+    if (!aTime && bTime) return { receivedAt: bTime, receivedSource: bSrc || 'unknown' };
+    if (aTime < bTime) return { receivedAt: aTime, receivedSource: aSrc || 'unknown' };
+    if (bTime < aTime) return { receivedAt: bTime, receivedSource: bSrc || 'unknown' };
+    const ra = receivedSourceRank(aSrc), rb = receivedSourceRank(bSrc);
+    if (ra < rb) return { receivedAt: aTime, receivedSource: aSrc || 'unknown' };
+    if (rb < ra) return { receivedAt: bTime, receivedSource: bSrc || 'unknown' };
+    const ka = String(old?.key || ''), kb = String(row?.key || '');
+    return ka <= kb
+        ? { receivedAt: aTime, receivedSource: aSrc || 'unknown' }
+        : { receivedAt: bTime, receivedSource: bSrc || 'unknown' };
+}
+
+function deriveSceneState(scene) {
+    if (!scene) return 'UNKNOWN';
+    const live = evMillis(scene.lastLiveAt);
+    const ended = evMillis(scene.endEvidenceAt);
+    const inferredAt = evMillis(scene.inferredAt);
+    if (ended > 0 && ended >= live) return 'ENDED';
+    if (inferredAt > 0 && inferredAt >= live) return 'INFERRED_ENDED';
+    if (live > 0) return 'LIVE';
+    return 'UNKNOWN';
+}
+
+function sceneClosedEvidence(scene) {
+    const state = deriveSceneState(scene);
+    if (state === 'ENDED') {
+        const at = evMillis(scene.endEvidenceAt);
+        return { state, at, id: evStr(scene.endEvidenceId || (at ? 'end:' + scene.id + ':' + at : ''), 180) };
+    }
+    if (state === 'INFERRED_ENDED') {
+        const at = evMillis(scene.inferredAt);
+        return { state, at, id: evStr(scene.inferredId || (at ? 'inf:' + scene.id + ':' + at : ''), 180) };
+    }
+    return { state, at: 0, id: '' };
+}
+
+function normalizeLegacyScene(scene) {
+    if (!scene || typeof scene !== 'object') return null;
+    const startedAt = evMillis(scene.startedAt);
+    const lastLiveAt = evMillis(scene.lastLiveAt);
+    const legacyEnded = evMillis(scene.endedAt);
+    const protocolVersion = Number(scene.protocolVersion) || 1;
+    let endEvidenceAt = evMillis(scene.endEvidenceAt);
+    let endEvidenceSource = evStr(scene.endEvidenceSource || '', 60);
+    let endEvidenceId = evStr(scene.endEvidenceId || '', 180);
+    let endOccurredAt = evMillis(scene.endOccurredAt) || null;
+    let inferredAt = evMillis(scene.inferredAt);
+    let inferredSource = evStr(scene.inferredSource || '', 60);
+    let inferredId = evStr(scene.inferredId || '', 180);
+    let estimatedEndedAt = evMillis(scene.estimatedEndedAt);
+
+    if (!endEvidenceAt && legacyEnded > 0 && !(protocolVersion >= 2 && inferredAt > 0 && !endEvidenceAt)) {
+        endEvidenceAt = legacyEnded;
+        endEvidenceSource = endEvidenceSource || 'legacy-unknown';
+        endEvidenceId = endEvidenceId || ('legacy:' + (scene.id || '') + ':' + legacyEnded);
+    }
+    return {
+        ...scene,
+        startedAt,
+        lastLiveAt,
+        endEvidenceAt,
+        endEvidenceSource,
+        endEvidenceId,
+        endOccurredAt,
+        inferredAt,
+        inferredSource,
+        inferredId,
+        estimatedEndedAt,
+        protocolVersion
+    };
+}
+
+function mergeTitleHistories(items) {
+    const ordered = new Map();
+    for (const item of items) {
+        if (!item) continue;
+        const entries = Array.isArray(item.titleHistory) && item.titleHistory.length
+            ? item.titleHistory
+            : (item.title ? [{ title: item.title, at: evMillis(item.titleAt) || evMillis(item.lastLiveAt) || evMillis(item.startedAt) }] : []);
+        for (const entry of entries) {
+            const title = evStr(entry?.title, 400).trim();
+            const at = evMillis(entry?.at);
+            if (title && at) ordered.set(JSON.stringify([at, title]), { title, at });
+        }
+    }
+    return [...ordered.values()]
+        .sort((a, b) => a.at - b.at || a.title.localeCompare(b.title))
+        .filter((entry, index, history) => index === 0 || history[index - 1].title !== entry.title);
+}
+
+function validateRecoveryProof(recovery, sceneId, closed, incomingLive, now) {
+    if (!recovery || typeof recovery !== 'object') {
+        return { ok: false, reason: 'recovery_unverified' };
+    }
+    if (recovery.sceneId && recovery.sceneId !== sceneId) {
+        return { ok: false, reason: 'recovery_scene_mismatch' };
+    }
+    const from = evMillis(recovery.from);
+    const to = evMillis(recovery.to);
+    const targetEndAt = evMillis(recovery.targetEndAt);
+    const targetEndId = evStr(recovery.targetEndId || '', 180);
+    const samples = Number(recovery.samples) || 0;
+    const wsOk = recovery.wsAuthenticated === true;
+    const span = to >= from ? to - from : 0;
+
+    if (!from || !to || span < RECOVERY_MIN_SPAN_MS || samples < 2 || !wsOk) {
+        return { ok: false, reason: 'recovery_insufficient_proof' };
+    }
+    if (to > now + FUTURE_SKEW_LIMIT || from > now + FUTURE_SKEW_LIMIT) {
+        return { ok: false, reason: 'future_clock_skew' };
+    }
+    // Must explicitly identify and strictly match the current closed evidence,
+    // and the verification window must occur strictly after the closed evidence.
+    if (closed.at > 0) {
+        if (!targetEndId || (closed.id && targetEndId !== closed.id)) {
+            return { ok: false, reason: 'recovery_target_mismatch' };
+        }
+        if (targetEndAt !== closed.at) {
+            return { ok: false, reason: 'recovery_target_mismatch' };
+        }
+        if (from <= closed.at || to <= closed.at) {
+            return { ok: false, reason: 'recovery_stale_window' };
+        }
+    }
+    if (incomingLive > 0 && to < closed.at) {
+        return { ok: false, reason: 'recovery_stale_window' };
+    }
+    return { ok: true, reason: '' };
+}
+
+
+// A snapshot can cross several offline breaks. Link each verified recovery to
+// its predecessor so a receiver can walk back to its own exact closing event.
+// The ID is deterministic across the browser and the desktop, including replay.
+function canonicalRecovery(raw, scene, now, previousId = '') {
+    if (!raw || raw.sceneId !== scene.id || typeof raw.targetEndId !== 'string' ||
+        !raw.targetEndId || raw.targetEndId.length > 180) return null;
+    const at = evMillis(raw.targetEndAt), from = evMillis(raw.from), to = evMillis(raw.to);
+    if (at < scene.startedAt || to > scene.lastLiveAt || !Number.isSafeInteger(raw.samples)) return null;
+    if (!validateRecoveryProof(raw, scene.id, {at, id:raw.targetEndId}, scene.lastLiveAt, now).ok) return null;
+    const recoveryId = JSON.stringify([scene.id, at, raw.targetEndId, from, to]);
+    if (raw.recoveryId != null && raw.recoveryId !== recoveryId) return null;
+    const parent = raw.previousRecoveryId ?? previousId;
+    if (typeof parent !== 'string' || parent.length > 1500 || parent === recoveryId) return null;
+    return {
+        sceneId: scene.id, targetEndAt: at, targetEndId: raw.targetEndId,
+        from, to, source: evStr(raw.source || 'v2-sync', 60),
+        wsAuthenticated: true, samples: raw.samples, recoveryId, previousRecoveryId: parent
+    };
+}
+
+function recoveryList(scene, now) {
+    if (!scene) return [];
+    const list = Array.isArray(scene.recoveryHistory) ? scene.recoveryHistory : [];
+    return [...list, scene.lastRecovery].map(p => canonicalRecovery(p, scene, now)).filter(Boolean);
+}
+
+function unionRecoveries(records) {
+    const byId = new Map();
+    for (const p of records) {
+        const prior = byId.get(p.recoveryId);
+        // Prefer a linked copy to the same proof sent by an earlier v2 client.
+        if (!prior || Number(!!p.previousRecoveryId) > Number(!!prior.previousRecoveryId) ||
+            (!!p.previousRecoveryId === !!prior.previousRecoveryId && JSON.stringify(p) < JSON.stringify(prior))) {
+            byId.set(p.recoveryId, p);
+        }
+    }
+    return [...byId.values()].sort((a,b) => a.targetEndAt - b.targetEndAt ||
+        a.to - b.to || (a.recoveryId < b.recoveryId ? -1 : 1));
+}
+
+function recoveryPath(scene, closed, history, head, now) {
+    const raw = scene.recovery || scene.lastRecovery;
+    // Preserve the detailed legacy rejection reasons, even for malformed rows.
+    const fallback = validateRecoveryProof(raw, scene.id, closed, scene.lastLiveAt, now);
+    if (!head) return { reason: fallback.reason || 'recovery_invalid_proof' };
+    // A proof for an earlier interruption must not skip a later known ending.
+    for (const [at,id] of [[scene.endEvidenceAt,scene.endEvidenceId],[scene.inferredAt,scene.inferredId]]) {
+        if (at && at < scene.lastLiveAt && (at > head.targetEndAt ||
+            (at === head.targetEndAt && id && id !== head.targetEndId))) {
+            return { reason: 'recovery_target_mismatch' };
+        }
+    }
+    const byId = new Map(history.map(p => [p.recoveryId,p]));
+    const path = [];
+    for (let p = head; p; ) {
+        path.push(p);
+        if (p.targetEndAt === closed.at && p.targetEndId === closed.id) return { path: path.reverse() };
+        if (p.targetEndAt <= closed.at || !p.previousRecoveryId) break;
+        const prev = byId.get(p.previousRecoveryId);
+        // Strict time ordering also makes cycles impossible.
+        if (!prev || prev.to > p.targetEndAt) return { reason: 'recovery_history_incomplete' };
+        p = prev;
+    }
+    return { reason: 'recovery_target_mismatch' };
+}
+
+function isInOfflineInterval(scene, time) {
+    const t = evMillis(time);
+    if (!t || !scene || !Array.isArray(scene.offlineIntervals) || !scene.offlineIntervals.length) return false;
+    return scene.offlineIntervals.some(range => Array.isArray(range) && t > evMillis(range[0]) && t < evMillis(range[1]));
+}
+
+function maxCoverageEnd(ranges) {
+    let maxEnd = 0;
+    for (const r of (Array.isArray(ranges) ? ranges : [])) {
+        if (Array.isArray(r) && evMillis(r[1]) > maxEnd) maxEnd = evMillis(r[1]);
+    }
+    return maxEnd;
+}
+
+/**
+ * Validates incoming scene evidence and merges it with existing scene state.
+ * Returns { scene, events, rejected, reason, diagnostics, revivalBlocked }.
+ */
+function validateAndMergeScene(rawOld, rawIncoming, ctx = {}) {
+    const now = evMillis(ctx.now) || Date.now();
+    const nextSceneStartedAt = evMillis(ctx.nextSceneStartedAt);
+    const old = rawOld ? normalizeLegacyScene(rawOld) : null;
+    const incoming = normalizeLegacyScene(rawIncoming);
+    const events = [];
+    const diagnostics = [];
+
+    if (!incoming || !incoming.id || !incoming.room || !incoming.startedAt) {
+        return { scene: old, events, rejected: true, reason: 'invalid_scene', diagnostics, revivalBlocked: false };
+    }
+    if (incoming.startedAt > now + FUTURE_SKEW_LIMIT) {
+        return { scene: old, events, rejected: true, reason: 'future_clock_skew', diagnostics, revivalBlocked: false };
+    }
+
+    const isV2 = incoming.protocolVersion >= PROTOCOL_VERSION;
+    const src = evStr(ctx.source || incoming.evidenceSource || (isV2 ? 'v2-sync' : 'legacy'), 60);
+    const futureLimit = now + FUTURE_SKEW_LIMIT;
+
+    // 1. Check future clock skew on incoming timestamps.
+    let incomingLive = incoming.lastLiveAt;
+    let incomingEnd = incoming.endEvidenceAt;
+    let incomingInferred = incoming.inferredAt;
+    let incomingEstEnd = incoming.estimatedEndedAt;
+    let skewBlocked = false;
+
+    if (incomingLive > futureLimit) {
+        skewBlocked = true;
+        incomingLive = 0;
+        diagnostics.push('future_clock_skew:lastLiveAt');
+        events.push({
+            eventId: 'skew:live:' + incoming.id + ':' + incoming.lastLiveAt,
+            sceneId: incoming.id, room: incoming.room, type: 'EVIDENCE_QUARANTINED',
+            reason: 'future_clock_skew', source: src, observedAt: now, occurredAt: null,
+            details: { field: 'lastLiveAt', value: incoming.lastLiveAt }
+        });
+    }
+    if (incomingEnd > futureLimit) {
+        skewBlocked = true;
+        incomingEnd = 0;
+        diagnostics.push('future_clock_skew:endEvidenceAt');
+        events.push({
+            eventId: 'skew:end:' + incoming.id + ':' + incoming.endEvidenceAt,
+            sceneId: incoming.id, room: incoming.room, type: 'EVIDENCE_QUARANTINED',
+            reason: 'future_clock_skew', source: src, observedAt: now, occurredAt: null,
+            details: { field: 'endEvidenceAt', value: incoming.endEvidenceAt }
+        });
+    }
+    if (incomingInferred > futureLimit) {
+        skewBlocked = true;
+        incomingInferred = 0;
+        diagnostics.push('future_clock_skew:inferredAt');
+        events.push({
+            eventId: 'skew:inf:' + incoming.id + ':' + incoming.inferredAt,
+            sceneId: incoming.id, room: incoming.room, type: 'EVIDENCE_QUARANTINED',
+            reason: 'future_clock_skew', source: src, observedAt: now, occurredAt: null,
+            details: { field: 'inferredAt', value: incoming.inferredAt }
+        });
+    }
+
+    const oldClosed = sceneClosedEvidence(old);
+    const oldState = oldClosed.state;
+    const oldLive = evMillis(old?.lastLiveAt);
+    const oldEnd = evMillis(old?.endEvidenceAt);
+    const oldInferred = evMillis(old?.inferredAt);
+    const oldEstEnd = evMillis(old?.estimatedEndedAt);
+    const oldRefEnd = old ? (oldEnd || oldInferred || oldLive || old.startedAt) : 0;
+
+    // 2. Check whether incoming attempts to revive a closed or superseded scene.
+    let revivalBlocked = false;
+    let blockReason = '';
+    const existing = unionRecoveries(recoveryList(old, now));
+    const received = isV2 ? recoveryList(incoming, now) : [];
+    // A freshly verified local observation has no link yet. Never invent links
+    // for a forwarded lastRecovery or use a time interval as proof.
+    const parent = existing.at(-1);
+    const fresh = isV2 && incoming.recovery ? canonicalRecovery(incoming.recovery, incoming, now,
+        parent && parent.to <= evMillis(incoming.recovery.targetEndAt) ? parent.recoveryId : '') : null;
+    if (fresh) received.push(fresh);
+    const combined = unionRecoveries([...existing, ...received]);
+    const head = incoming.recovery ? fresh : canonicalRecovery(incoming.lastRecovery, incoming, now);
+    const incomingIsSelfClosed = (incomingEnd > 0 && incomingEnd >= incomingLive) || (incomingInferred > 0 && incomingInferred >= incomingLive);
+
+    if (nextSceneStartedAt > 0 && incomingLive > 0 && (!old || oldClosed.at === 0 || incomingLive > oldClosed.at)) {
+        // A newer scene already exists for this room: never allow reopening into LIVE,
+        // and never advance lastLiveAt beyond nextSceneStartedAt.
+        if (!incomingIsSelfClosed || incomingLive > nextSceneStartedAt) {
+            revivalBlocked = true;
+            blockReason = 'newer_scene_exists';
+            diagnostics.push('newer_scene_exists');
+            if (oldClosed.at > 0) incomingLive = 0;
+            else incomingLive = Math.min(incomingLive, nextSceneStartedAt);
+            events.push({
+                eventId: 'block:newer:' + incoming.id + ':' + incoming.lastLiveAt,
+                sceneId: incoming.id, room: incoming.room, type: 'REVIVAL_BLOCKED',
+                reason: 'newer_scene_exists', source: src, observedAt: now, occurredAt: null,
+                details: { attemptedLiveAt: incoming.lastLiveAt, nextSceneStartedAt }
+            });
+        }
+    } else if (old && oldClosed.at > 0 && incomingLive > oldClosed.at) {
+        if (isV2) {
+            const check = recoveryPath(incoming, oldClosed, combined, head, now);
+            if (!check.path || skewBlocked) {
+                revivalBlocked = true;
+                blockReason = check.reason || 'future_clock_skew';
+                incomingLive = 0;
+                if (incomingEnd > oldEnd) {
+                    // Do not let an unverified revival fabricate a newer endEvidenceAt either.
+                    incomingEnd = 0;
+                }
+                if (incomingInferred > oldInferred) { incomingInferred = 0; incomingEstEnd = 0; }
+                diagnostics.push(blockReason);
+                events.push({
+                    eventId: 'block:' + blockReason + ':' + incoming.id + ':' + incoming.lastLiveAt + ':' + oldClosed.at,
+                    sceneId: incoming.id, room: incoming.room, type: 'REVIVAL_BLOCKED',
+                    reason: blockReason, source: src, observedAt: now, occurredAt: null,
+                    details: { attemptedLiveAt: incoming.lastLiveAt, closedAt: oldClosed.at, closedId: oldClosed.id }
+                });
+            }
+        } else {
+            // Legacy v1 compatibility screen: 10m reopen grace / 2h gap limit.
+            const staleLegacy = Boolean(
+                (oldEnd > 0 && incomingLive - oldEnd > ENDED_REOPEN_GRACE) ||
+                (oldRefEnd > 0 && incomingLive - oldRefEnd > SCENE_GAP_LIMIT)
+            );
+            if (staleLegacy) {
+                revivalBlocked = true;
+                blockReason = 'legacy_stale_revival';
+                incomingLive = 0;
+                if (incomingEnd > oldEnd && incomingEnd - oldEnd > SCENE_GAP_LIMIT) incomingEnd = 0;
+                diagnostics.push('legacy_stale_revival');
+                events.push({
+                    eventId: 'block:legacy:' + incoming.id + ':' + incoming.lastLiveAt + ':' + oldClosed.at,
+                    sceneId: incoming.id, room: incoming.room, type: 'REVIVAL_BLOCKED',
+                    reason: 'legacy_stale_revival', source: src, observedAt: now, occurredAt: null,
+                    details: { attemptedLiveAt: incoming.lastLiveAt, closedAt: oldClosed.at }
+                });
+            }
+        }
+    } else if (!isV2 && old && oldRefEnd > 0 && incomingLive > oldRefEnd + SCENE_GAP_LIMIT) {
+        // Legacy >2h gap protection on an unclosed scene.
+        revivalBlocked = true;
+        blockReason = 'legacy_gap_limit';
+        incomingLive = 0;
+        diagnostics.push('legacy_gap_limit');
+    }
+
+    // 3. Merge trustworthy historical coverage, offlineIntervals, and titleHistory even when revival was blocked.
+    const oldOffline = Array.isArray(old?.offlineIntervals) ? old.offlineIntervals : [];
+    const incomingOffline = Array.isArray(incoming.offlineIntervals) ? incoming.offlineIntervals : [];
+    const history = revivalBlocked || skewBlocked ? existing : combined;
+    const priorIds = new Set(existing.map(p => p.recoveryId));
+    const derivedOffline = [];
+    for (const p of history) {
+        derivedOffline.push([p.targetEndAt, p.from]);
+        if (priorIds.has(p.recoveryId)) continue;
+        events.push({
+            eventId: 'reopen:' + incoming.id + ':' + p.targetEndAt + ':' + p.to,
+            sceneId: incoming.id, room: incoming.room, type: 'REOPENED',
+            reason: 'verified_recovery', source: p.source, observedAt: p.to, occurredAt: null,
+            details: { from: p.from, to: p.to, targetEndAt: p.targetEndAt, targetEndId: p.targetEndId, recoveryId: p.recoveryId }
+        });
+    }
+    const mergedOfflineIntervals = evRangesUnion([
+        ...oldOffline,
+        ...((!revivalBlocked && !skewBlocked) ? incomingOffline : []),
+        ...derivedOffline
+    ].filter(r => Array.isArray(r) && evMillis(r[0]) >= incoming.startedAt && evMillis(r[1]) > evMillis(r[0]) && evMillis(r[1]) <= futureLimit));
+
+    const oldCov = Array.isArray(old?.coverage) ? old.coverage : [];
+    const maxOldCovEnd = maxCoverageEnd(oldCov) || oldRefEnd;
+    const rawIncomingCov = Array.isArray(incoming.coverage) ? incoming.coverage : [];
+    const filteredCov = rawIncomingCov.filter(range => {
+        if (!Array.isArray(range)) return false;
+        const a = evMillis(range[0]), b = evMillis(range[1]);
+        if (!a || !b || b < a) return false;
+        if (b > futureLimit || a > futureLimit) return false;
+        if (revivalBlocked && !isV2 && old && maxOldCovEnd && a > maxOldCovEnd + SCENE_GAP_LIMIT) return false;
+        if (revivalBlocked && oldClosed.at > 0 && a > oldClosed.at) return false;
+        if (nextSceneStartedAt > 0 && a > nextSceneStartedAt) return false;
+        return true;
+    });
+    const mergedCoverage = evRangesUnion([...oldCov, ...filteredCov]);
+
+    const mergedTitleHistory = mergeTitleHistories([
+        old,
+        (!revivalBlocked && !skewBlocked) ? incoming : (
+            // Still accept valid historical explicit titleHistory entries within bounds,
+            // without synthesizing a fallback entry that mutates an existing title's timestamp.
+            {
+                titleHistory: (Array.isArray(incoming.titleHistory) ? incoming.titleHistory : [])
+                    .filter(e => {
+                        const at = evMillis(e?.at);
+                        if (!at || at > futureLimit) return false;
+                        if (revivalBlocked && oldClosed.at > 0 && at > oldClosed.at) return false;
+                        if (nextSceneStartedAt > 0 && at > nextSceneStartedAt) return false;
+                        return true;
+                    })
+            }
+        )
+    ]);
+
+    // 4. Merge evidence timestamps monotonically (commutative/associative/idempotent on validated evidence).
+    const mergedLive = Math.max(oldLive, incomingLive);
+
+    let mergedEnd = oldEnd;
+    let mergedEndSource = old?.endEvidenceSource || '';
+    let mergedEndId = old?.endEvidenceId || '';
+    let mergedEndOccurredAt = old?.endOccurredAt || null;
+    if (incomingEnd > mergedEnd) {
+        mergedEnd = incomingEnd;
+        mergedEndSource = incoming.endEvidenceSource || src;
+        mergedEndId = incoming.endEvidenceId || ('end:' + incoming.id + ':' + incomingEnd);
+        mergedEndOccurredAt = incoming.endOccurredAt || null;
+    } else if (incomingEnd > 0 && incomingEnd === mergedEnd && !mergedEndId && incoming.endEvidenceId) {
+        mergedEndId = incoming.endEvidenceId;
+        mergedEndSource = mergedEndSource || incoming.endEvidenceSource || src;
+    }
+
+    let mergedInferred = oldInferred;
+    let mergedInferredSource = old?.inferredSource || '';
+    let mergedInferredId = old?.inferredId || '';
+    if (incomingInferred > mergedInferred) {
+        mergedInferred = incomingInferred;
+        mergedInferredSource = incoming.inferredSource || src;
+        mergedInferredId = incoming.inferredId || ('inf:' + incoming.id + ':' + incomingInferred);
+    }
+
+    let mergedEstEnd = Math.max(oldEstEnd, incomingEstEnd);
+
+    // If a newer scene already exists and this scene is neither ENDED nor INFERRED_ENDED,
+    // infer it ended at observation time so it cannot stay LIVE.
+    if (nextSceneStartedAt > 0 && !(mergedEnd > 0 && mergedEnd >= mergedLive) && !(mergedInferred > 0 && mergedInferred >= mergedLive)) {
+        const inferAt = Math.max(now, mergedLive, nextSceneStartedAt);
+        mergedInferred = Math.max(mergedInferred, inferAt);
+        mergedInferredSource = mergedInferredSource || 'next-scene-constraint';
+        mergedInferredId = mergedInferredId || ('inf-next:' + incoming.id + ':' + nextSceneStartedAt);
+    }
+
+    let needsReview = Boolean(old?.needsReview || skewBlocked);
+    let reviewReason = evStr(old?.reviewReason || (skewBlocked ? 'future_clock_skew' : ''), 100);
+
+    // Bound estimatedEndedAt when inferred.
+    if (mergedInferred > 0) {
+        const upperBound = nextSceneStartedAt > 0 ? Math.min(mergedInferred, nextSceneStartedAt) : mergedInferred;
+        const lowerEvidence = Math.max(mergedEstEnd, mergedLive, maxCoverageEnd(mergedCoverage));
+        if (lowerEvidence > upperBound && nextSceneStartedAt > 0) {
+            needsReview = true;
+            reviewReason = reviewReason || 'overlaps_next_scene';
+            // Keep raw coverage untouched; estimatedEndedAt stays within upperBound if not previously conflicting.
+            if (!mergedEstEnd) mergedEstEnd = upperBound;
+        } else if (lowerEvidence > 0) {
+            mergedEstEnd = Math.min(upperBound, Math.max(mergedEstEnd, lowerEvidence));
+        }
+    }
+
+    // 5. Derive final scene state & backward-compatible endedAt.
+    const candidate = {
+        lastLiveAt: mergedLive,
+        endEvidenceAt: mergedEnd,
+        inferredAt: mergedInferred
+    };
+    const nextState = deriveSceneState(candidate);
+    // Compatibility rule: endedAt is non-zero ONLY when state === 'ENDED'; cleared to 0 on reopen or INFERRED_ENDED!
+    const compatEndedAt = nextState === 'ENDED' ? Math.max(incoming.startedAt, mergedEnd) : 0;
+
+    // Emit audit events for meaningful state transitions.
+    if (!old) {
+        events.push({
+            eventId: 'start:' + incoming.id,
+            sceneId: incoming.id, room: incoming.room, type: 'SCENE_CREATED',
+            reason: nextState, source: src, observedAt: mergedLive || mergedEnd || mergedInferred || now,
+            occurredAt: incoming.startedAt, details: { state: nextState }
+        });
+    }
+    if (mergedEnd > oldEnd) {
+        events.push({
+            eventId: 'end:' + incoming.id + ':' + mergedEnd,
+            sceneId: incoming.id, room: incoming.room, type: 'END_OBSERVED',
+            reason: mergedEndSource || 'observed', source: mergedEndSource || src,
+            observedAt: mergedEnd, occurredAt: mergedEndOccurredAt,
+            details: { endEvidenceId: mergedEndId, prevState: oldState }
+        });
+    }
+    if (mergedInferred > oldInferred) {
+        events.push({
+            eventId: 'inferred:' + incoming.id + ':' + mergedInferred,
+            sceneId: incoming.id, room: incoming.room, type: 'INFERRED_END',
+            reason: mergedInferredSource || 'inferred', source: mergedInferredSource || src,
+            observedAt: mergedInferred, occurredAt: null,
+            details: { estimatedEndedAt: mergedEstEnd, inferredId: mergedInferredId, prevState: oldState }
+        });
+    }
+
+    const base = { ...(old || {}) };
+    delete base.recovery;
+    delete base.recoveryHistory;
+    delete base.lastRecovery;
+    delete base.titleAt;
+    delete base.evidenceSource;
+    delete base.endOccurredAt;
+
+    const merged = {
+        ...base,
+        id: incoming.id,
+        room: incoming.room,
+        startedAt: incoming.startedAt,
+        anchorName: incoming.anchorName || old?.anchorName || '',
+        titleHistory: mergedTitleHistory,
+        title: mergedTitleHistory.at(-1)?.title || incoming.title || old?.title || '',
+        lastLiveAt: mergedLive,
+        endedAt: compatEndedAt,
+        endEvidenceAt: mergedEnd,
+        endEvidenceSource: mergedEndSource,
+        endEvidenceId: mergedEndId,
+        ...(mergedEndOccurredAt ? { endOccurredAt: mergedEndOccurredAt } : {}),
+        inferredAt: mergedInferred,
+        inferredSource: mergedInferredSource,
+        inferredId: mergedInferredId,
+        estimatedEndedAt: mergedEstEnd,
+        sceneState: nextState,
+        coverage: mergedCoverage,
+        ...(mergedOfflineIntervals.length ? { offlineIntervals: mergedOfflineIntervals } : {}),
+        protocolVersion: Math.max(old?.protocolVersion || 1, incoming.protocolVersion || 1),
+        ...(history.length ? { recoveryHistory: history, lastRecovery: history.at(-1) } : {}),
+        ...(needsReview ? { needsReview: true, reviewReason } : {})
+    };
+
+    const oldTitles = mergeTitleHistories([old]);
+    const unchanged = Boolean(rawOld && JSON.stringify(rawOld) === JSON.stringify(merged));
+    const rejected = Boolean((revivalBlocked || skewBlocked) && old && (unchanged || (
+        evMillis(merged.lastLiveAt) === oldLive &&
+        evMillis(merged.endEvidenceAt) === oldEnd &&
+        evMillis(merged.inferredAt) === oldInferred &&
+        JSON.stringify(merged.coverage) === JSON.stringify(oldCov) &&
+        JSON.stringify(merged.titleHistory) === JSON.stringify(oldTitles)
+    )));
+    return {
+        scene: merged,
+        events,
+        rejected,
+        reason: rejected ? (blockReason || 'future_clock_skew') : '',
+        diagnostics,
+        revivalBlocked
+    };
+}
+
+return  {
+    PROTOCOL_VERSION,
+    SCENE_GAP_LIMIT,
+    ENDED_REOPEN_GRACE,
+    FUTURE_SKEW_LIMIT,
+    RECOVERY_MIN_SPAN_MS,
+    RECEIVED_SOURCE_ORDER,
+    evMillis,
+    evRangesUnion,
+    mergeReceivedPair,
+    deriveSceneState,
+    sceneClosedEvidence,
+    normalizeLegacyScene,
+    validateRecoveryProof,
+    validateAndMergeScene,
+    isInOfflineInterval
+};
+
+    })();
+
     const LiveArchive = (() => {
         const POLL_MS = 20000;
         const reconnectWindow = POLL_MS * 2;
@@ -2696,7 +3484,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 let openSettled = false;
                 const doneOpen = (fn, arg) => { if (openSettled) return; openSettled = true; clearTimeout(openGuard); fn(arg); };
                 const openGuard = setTimeout(() => doneOpen(reject, Error('浏览器本地归档打开超时，请关闭或刷新其他 B 站直播标签页')), 5000);
-                const request = indexedDB.open('bili-toolbox-live-records', 4);
+                const request = indexedDB.open('bili-toolbox-live-records', 5);
                 request.onupgradeneeded = () => {
                     const db = request.result;
                     const records = db.objectStoreNames.contains('records')
@@ -2711,6 +3499,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     if (!db.objectStoreNames.contains('scenes')) db.createObjectStore('scenes', { keyPath: 'id' }).createIndex('roomStart', ['room', 'startedAt']);
                     if(!db.objectStoreNames.contains(LocalSyncModule.outbox))db.createObjectStore(LocalSyncModule.outbox, { keyPath: ['table', 'key'] }).createIndex('stamp', 'stamp');
                     if(!db.objectStoreNames.contains(LocalSyncModule.tombstones))db.createObjectStore(LocalSyncModule.tombstones,{keyPath:'id'});
+                    if(!db.objectStoreNames.contains('desktopSyncMeta'))db.createObjectStore('desktopSyncMeta',{keyPath:'key'});
                     const chats=request.transaction.objectStore('chats');
                     if(!chats.indexNames.contains('roomTime'))chats.createIndex('roomTime',['room','time','key']);
                 };
@@ -2832,7 +3621,6 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 let merged;
                 request.onsuccess = () => {
                     const previous = request.result;
-                    const endedAt = scene.endedAt || previous?.endedAt || 0;
                     const anchorName = String(scene.anchorName || previous?.anchorName || '').trim();
                     const prevHistory = Array.isArray(previous?.titleHistory) && previous.titleHistory.length
                         ? previous.titleHistory
@@ -2841,14 +3629,26 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     const titleHistory = mergeTitleHistory(prevHistory, nextTitle, scene.titleAt || scene.lastLiveAt || Date.now());
                     const title = titleHistory.length ? titleHistory[titleHistory.length - 1].title : (nextTitle || previous?.title || '');
                     const { titleAt: _ignoreTitleAt, ...cleanScene } = scene;
-                    merged = { ...previous, ...cleanScene,
+                    const combinedCov = SceneEvidence.evRangesUnion([
+                        ...(previous?.coverage || []),
+                        ...(Array.isArray(cleanScene.coverage) ? cleanScene.coverage : []),
+                        ...(range ? [range] : [])
+                    ]);
+                    const candidate = {
+                        ...cleanScene,
                         anchorName,
                         title,
                         titleHistory,
-                        endedAt: endedAt ? Math.max(scene.startedAt, endedAt) : 0,
-                        lastLiveAt: Math.max(scene.lastLiveAt || 0, previous?.lastLiveAt || 0),
-                        coverage: mergeCoverage(previous?.coverage || [], range)
+                        protocolVersion: SceneEvidence.PROTOCOL_VERSION,
+                        coverage: combinedCov
                     };
+                    const res = SceneEvidence.validateAndMergeScene(previous, candidate, {
+                        now: Date.now(),
+                        nextSceneStartedAt: Number(scene.nextSceneStartedAt) || 0,
+                        source: 'userscript'
+                    });
+                    merged = res.scene || { ...previous, ...candidate };
+                    delete merged.nextSceneStartedAt;
                     LocalSyncModule.guard(tx,'scenes',merged,()=>{
                         store.put(merged);LocalSyncModule.enqueue(tx,'scenes',merged);
                     },()=>{merged=null;});
@@ -2874,7 +3674,8 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             if (roomState?.room === room) return;
             if (roomState) finishCoverage();
             roomState = { room, scene: null, live: null, promise: null, lastCheck: 0, epoch: 0,
-                dom: false, ws: null, listeningSince: 0 };
+                dom: false, ws: null, listeningSince: 0, wsConns: new Map(), wsAuthenticated: false, wsAuthAt: 0, wsBusinessAt: 0,
+                verifying: null, verifyingCoverage: [], verifyingCoveredFrom: 0, liveConfirmedSceneId: '' };
             presence = null;
             if (room) void check(room);
         }
@@ -2897,9 +3698,108 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             return entry.ws ?? entry.dom;
         }
 
-        function markListening(room, source, ready) {
+        const WS_WAKE_GAP = 45000;
+        const WS_BUSINESS_FRESHNESS = 38000;
+        const DEFAULT_WS_CONN = '__default_ws__';
+
+        function syncWsSummary(entry) {
+            if (!entry) return;
+            let best = null;
+            for (const c of entry.wsConns.values()) {
+                if (c.authenticated && (!best || (c.businessAt || c.authAt) > (best.businessAt || best.authAt))) best = c;
+            }
+            entry.wsAuthenticated = Boolean(best);
+            entry.wsAuthAt = best ? best.authAt : 0;
+            entry.wsBusinessAt = best ? best.businessAt : 0;
+        }
+
+        function activeVerifiedConn(entry, verifying, now) {
+            if (!entry || !verifying) return null;
+            let chosen = null;
+            for (const c of entry.wsConns.values()) {
+                if (!c.authenticated || !c.authAt) continue;
+                if (c.businessAt < c.authAt || c.businessAt < verifying.firstAt) continue;
+                if (now - c.businessAt > WS_BUSINESS_FRESHNESS) continue;
+                if (!chosen || c.businessAt > chosen.businessAt) chosen = c;
+            }
+            return chosen;
+        }
+
+        function markWsAuth(room, ok = false, at = Date.now(), conn = DEFAULT_WS_CONN) {
             const entry = state(room);
-            if (!entry || entry[source] === ready) return;
+            if (!entry) return;
+            const key = conn || DEFAULT_WS_CONN;
+            if (ok === true) {
+                const existing = entry.wsConns.get(key) || { authenticated: false, authAt: 0, businessAt: 0, coveredFrom: 0 };
+                existing.authenticated = true;
+                existing.authAt = at;
+                if (entry.verifying && !existing.coveredFrom) existing.coveredFrom = at;
+                entry.wsConns.set(key, existing);
+                entry.ws = true;
+            } else {
+                const existing = entry.wsConns.get(key);
+                if (existing) {
+                    if (entry.verifying && existing.authenticated && existing.coveredFrom > 0 && existing.businessAt >= existing.coveredFrom) {
+                        entry.verifyingCoverage.push([Math.max(entry.verifying.startedAt, existing.coveredFrom), existing.businessAt]);
+                    }
+                    existing.authenticated = false;
+                    existing.authAt = 0;
+                    existing.businessAt = 0;
+                    existing.coveredFrom = 0;
+                }
+            }
+            syncWsSummary(entry);
+        }
+
+        function markWsFrame(room, at = Date.now(), conn = DEFAULT_WS_CONN) {
+            const entry = state(room);
+            if (!entry) return;
+            const key = conn || DEFAULT_WS_CONN;
+            const existing = entry.wsConns.get(key);
+            if (!existing) return;
+            existing.businessAt = Math.max(existing.businessAt || 0, at);
+            if (entry.verifying && existing.authenticated && !existing.coveredFrom) {
+                existing.coveredFrom = Math.max(entry.verifying.firstAt, existing.authAt || at);
+            }
+            syncWsSummary(entry);
+        }
+
+        function markListening(room, source, ready, conn = DEFAULT_WS_CONN) {
+            const entry = state(room);
+            if (!entry) return;
+            if (source === 'ws') {
+                const key = conn || DEFAULT_WS_CONN;
+                if (ready) {
+                    if (!entry.wsConns.has(key)) entry.wsConns.set(key, { authenticated: false, authAt: 0, businessAt: 0, coveredFrom: 0 });
+                } else {
+                    const existing = entry.wsConns.get(key);
+                    if (existing) {
+                        if (entry.verifying && existing.authenticated && existing.coveredFrom > 0 && existing.businessAt >= existing.coveredFrom) {
+                            entry.verifyingCoverage.push([Math.max(entry.verifying.startedAt, existing.coveredFrom), existing.businessAt]);
+                        }
+                        entry.wsConns.delete(key);
+                    } else if (conn === DEFAULT_WS_CONN) {
+                        entry.wsConns.clear();
+                    }
+                }
+                syncWsSummary(entry);
+                const nextWs = entry.wsConns.size > 0;
+                if (entry.ws === nextWs) return;
+                const wasListening = listening(entry);
+                entry.ws = nextWs;
+                if (wasListening === listening(entry)) return;
+                entry.listeningSince = listening(entry) ? Date.now() : 0;
+                if (!entry.live || !entry.scene) return;
+                if (!listening(entry)) {
+                    finishCoverage();
+                    presence = null;
+                } else {
+                    const range = capture(entry.scene, Date.now());
+                    void saveScene(entry.scene, range).catch(reportError);
+                }
+                return;
+            }
+            if (entry[source] === ready) return;
             const wasListening = listening(entry);
             entry[source] = ready;
             if (wasListening === listening(entry)) return;
@@ -2926,6 +3826,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         const cursor = request.result;
                         if (!cursor) return;
                         const row = { ...cursor.value, sceneId: scene.id };
+                        if (SceneEvidence.isInOfflineInterval(scene, cursor.value.time)) { cursor.continue(); return; }
                         LocalSyncModule.guard(tx,name,row,()=>{
                             cursor.update(row);LocalSyncModule.enqueue(tx,name,row);adopted++;cursor.continue();
                         },()=>{cursor.delete();tx.objectStore(LocalSyncModule.outbox).delete([name,row.key]);cursor.continue();});
@@ -2966,19 +3867,95 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
                         const matchedPrior = allScenes.find(s => s.id === id) || (prior?.id === id ? prior : null);
                         const newerScene = allScenes.some(s => s.startedAt > startedAt);
-                        const staleRevival = Boolean(newerScene || (matchedPrior && (
-                            (matchedPrior.endedAt > 0 && now - matchedPrior.endedAt > 600000) ||
-                            (matchedPrior.lastLiveAt > 0 && now - matchedPrior.lastLiveAt > 7200000)
-                        )));
+                        const matchedState = matchedPrior ? SceneEvidence.deriveSceneState(matchedPrior) : 'NONE';
+                        const matchedClosed = Boolean(matchedPrior && (matchedState === 'ENDED' || matchedState === 'INFERRED_ENDED'));
+                        const matchedStaleGap = Boolean(matchedPrior && matchedPrior.lastLiveAt > 0 && now - matchedPrior.lastLiveAt > SceneEvidence.SCENE_GAP_LIMIT && entry.liveConfirmedSceneId !== id);
+                        const staleRevival = Boolean(newerScene);
                         if (staleRevival) {
+                            entry.verifying = null;
+                            entry.verifyingCoverage = [];
+                            for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                            entry.liveConfirmedSceneId = '';
                             entry.live = true;
                             entry.scene = null;
                             presence = null;
                             return entry;
                         }
+                        let recoveryProof = null;
+                        let verifiedWindowFrom = 0;
+                        let verifiedCoverage = null;
+                        if (matchedClosed || matchedStaleGap) {
+                            const closed = SceneEvidence.sceneClosedEvidence(matchedPrior);
+                            const targetEndAt = closed.at;
+                            const targetEndId = closed.id;
+                            const resetVerify = () => {
+                                entry.verifying = { sceneId: id, startedAt, targetEndAt, targetEndId, firstAt: now, lastAt: now, samples: 1 };
+                                entry.verifyingCoverage = [];
+                                for (const c of entry.wsConns.values()) c.coveredFrom = c.authenticated ? now : 0;
+                            };
+                            if (!entry.verifying || entry.verifying.sceneId !== id || entry.verifying.targetEndAt !== targetEndAt || entry.verifying.targetEndId !== targetEndId) {
+                                resetVerify();
+                            } else if (now < entry.verifying.lastAt || now - entry.verifying.lastAt > WS_WAKE_GAP) {
+                                // Sleep / clock jump resets verification window completely.
+                                resetVerify();
+                            } else {
+                                if (now > entry.verifying.lastAt) entry.verifying.samples++;
+                                entry.verifying.lastAt = now;
+                            }
+                            const span = now - entry.verifying.firstAt;
+                            const verifiedConn = activeVerifiedConn(entry, entry.verifying, now);
+                            const ready = Boolean(
+                                verifiedConn &&
+                                span >= SceneEvidence.RECOVERY_MIN_SPAN_MS &&
+                                entry.verifying.samples >= 2 &&
+                                (!targetEndAt || entry.verifying.firstAt > targetEndAt)
+                            );
+                            if (!ready) {
+                                entry.live = true;
+                                entry.scene = null;
+                                presence = null;
+                                return entry;
+                            }
+                            const v = entry.verifying;
+                            const covRanges = [...(entry.verifyingCoverage || [])];
+                            const curCovFrom = Math.max(startedAt, v.firstAt, verifiedConn.coveredFrom || verifiedConn.authAt || v.firstAt);
+                            const curCovTo = Math.min(now, verifiedConn.businessAt || now);
+                            if (curCovTo >= curCovFrom) covRanges.push([curCovFrom, curCovTo]);
+                            verifiedCoverage = covRanges;
+                            verifiedWindowFrom = v.firstAt;
+                            entry.verifying = null;
+                            entry.verifyingCoverage = [];
+                            for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                            if (v.targetEndAt > 0) {
+                                recoveryProof = {
+                                    sceneId: id,
+                                    targetEndAt: v.targetEndAt,
+                                    targetEndId: v.targetEndId,
+                                    from: v.firstAt,
+                                    to: now,
+                                    source: 'userscript-ws',
+                                    wsAuthenticated: true,
+                                    samples: v.samples
+                                };
+                            }
+                        } else {
+                            entry.verifying = null;
+                            entry.verifyingCoverage = [];
+                        }
                         const previousScene = prior?.id === id ? null : prior;
-                        if (previousScene && !previousScene.endedAt) {
-                            await saveScene({ ...previousScene, endedAt: previousScene.lastLiveAt || now });
+                        if (previousScene && SceneEvidence.deriveSceneState(previousScene) === 'LIVE') {
+                            const prevCovEnd = (previousScene.coverage || []).reduce((m, r) => Math.max(m, Number(r?.[1]) || 0), 0);
+                            const estEnd = Math.min(now, startedAt, Math.max(previousScene.lastLiveAt || previousScene.startedAt, prevCovEnd));
+                            await saveScene({
+                                ...previousScene,
+                                endedAt: 0,
+                                inferredAt: now,
+                                inferredSource: 'userscript-next-scene',
+                                inferredId: 'us-next:' + previousScene.id + ':' + startedAt,
+                                estimatedEndedAt: estEnd,
+                                nextSceneStartedAt: startedAt,
+                                protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                            });
                             if (entry !== roomState || epoch !== entry.epoch) return entry;
                         }
                         // 仅在本机早于服务器开播时间时放宽起点，且不越过上一场。
@@ -2987,32 +3964,80 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         const localStart = now < startedAt
                             ? Math.min(startedAt, Math.max(startedAt - maxClockSkew, firstLocalTime, previousEnd + 1))
                             : startedAt;
-                        const from = entry.scene?.id === id ? Math.min(entry.sceneFrom ?? startedAt, localStart) : localStart;
+                        const from = entry.scene?.id === id && entry.sceneFrom > 0 ? entry.sceneFrom : localStart;
                         const meta = await fetchRoomMeta(room, controller.signal);
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
                         const scene = {
                             id, room, startedAt, lastLiveAt: now, endedAt: 0,
                             anchorName: meta.anchorName || '',
                             title: meta.title || '',
-                            titleAt: now
+                            titleAt: now,
+                            protocolVersion: SceneEvidence.PROTOCOL_VERSION,
+                            ...(recoveryProof ? { recovery: recoveryProof } : {}),
+                            ...(verifiedCoverage ? { coverage: verifiedCoverage } : {})
                         };
-                        const range = listening(entry) ? capture(scene, now, entry.listeningSince || now) : null;
+                        let range = null;
+                        if (verifiedWindowFrom > 0) {
+                            const lastRecRange = verifiedCoverage?.at(-1) || null;
+                            presence = lastRecRange ? { id: scene.id, start: lastRecRange[0], end: lastRecRange[1] } : null;
+                        } else if (listening(entry)) {
+                            const covFirst = Math.max(startedAt, entry.listeningSince || now);
+                            range = capture(scene, now, covFirst);
+                        }
                         const saved = await saveScene(scene, range);
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
-                        if(!saved){entry.scene=null;entry.live=false;presence=null;return entry;}
+                        if(!saved){entry.scene=null;entry.live=false;entry.liveConfirmedSceneId='';presence=null;return entry;}
+                        const savedState = SceneEvidence.deriveSceneState(saved);
+                        if (savedState !== 'LIVE') {
+                            entry.scene = null;
+                            entry.live = true;
+                            entry.liveConfirmedSceneId = '';
+                            presence = null;
+                            return entry;
+                        }
+                        const adoptFrom = verifiedWindowFrom > 0 ? verifiedWindowFrom : from;
                         entry.scene = saved;
-                        entry.sceneFrom = from;
+                        entry.sceneFrom = adoptFrom;
                         entry.live = true;
+                        entry.liveConfirmedSceneId = id;
                         // 新到消息直接进入本场，归并前先等此前排队的弹幕写入。
                         await flushChats();
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
-                        const adopted = await adoptPending(saved, from, Math.max(startedAt, Date.now()));
+                        const adopted = await adoptPending(saved, adoptFrom, Math.max(startedAt, Date.now()));
                         if (adopted && entry === roomState && entry.scene?.id === id) {
                             entry.adoption = (entry.adoption || 0) + 1;
                         }
                     } else {
-                        const endedAt = entry.live ? now : prior?.lastLiveAt;
-                        const saved = prior && !prior.endedAt ? await saveScene({ ...prior, endedAt }) : prior;
+                        entry.verifying = null;
+                        entry.verifyingCoverage = [];
+                        for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                        entry.liveConfirmedSceneId = '';
+                        let saved = prior;
+                        const priorState = prior ? SceneEvidence.deriveSceneState(prior) : 'NONE';
+                        if (prior && priorState === 'LIVE') {
+                            if (entry.live === true) {
+                                saved = await saveScene({
+                                    ...prior,
+                                    endedAt: Math.max(prior.startedAt, now),
+                                    endEvidenceAt: Math.max(prior.startedAt, now),
+                                    endEvidenceSource: 'userscript-poll',
+                                    endEvidenceId: 'us-end:' + prior.id + ':' + now,
+                                    protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                                });
+                            } else {
+                                const prevCovEnd = (prior.coverage || []).reduce((m, r) => Math.max(m, Number(r?.[1]) || 0), 0);
+                                const estEnd = Math.min(now, Math.max(prior.lastLiveAt || prior.startedAt, prevCovEnd));
+                                saved = await saveScene({
+                                    ...prior,
+                                    endedAt: 0,
+                                    inferredAt: now,
+                                    inferredSource: 'userscript-init-poll',
+                                    inferredId: 'us-inf:' + prior.id + ':' + now,
+                                    estimatedEndedAt: estEnd,
+                                    protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                                });
+                            }
+                        }
                         if (entry !== roomState || epoch !== entry.epoch) return entry;
                         entry.scene = saved || null;
                         entry.live = false;
@@ -3067,9 +4092,20 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 const prior = entry.scene;
                 if (entry.live && prior) {
                     const range = presence?.id === prior.id && now - presence.end <= reconnectWindow ? capture(prior, now) : null;
-                    entry.scene = { ...prior, endedAt: Math.max(prior.startedAt, now) };
+                    entry.scene = {
+                        ...prior,
+                        endedAt: Math.max(prior.startedAt, now),
+                        endEvidenceAt: Math.max(prior.startedAt, now),
+                        endEvidenceSource: 'userscript-ws-preparing',
+                        endEvidenceId: 'us-prep:' + prior.id + ':' + now,
+                        protocolVersion: SceneEvidence.PROTOCOL_VERSION
+                    };
                     void saveScene(entry.scene, range).catch(reportError);
                 }
+                entry.verifying = null;
+                entry.verifyingCoverage = [];
+                for (const c of entry.wsConns.values()) c.coveredFrom = 0;
+                entry.liveConfirmedSceneId = '';
                 entry.live = false;
                 presence = null;
                 entry.epoch++;
@@ -3084,9 +4120,11 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
 
         function sceneFor(room, time) {
             const entry = state(room);
-            if (!entry) return untimed;
-            if (entry.live && entry.scene && time >= (entry.sceneFrom ?? entry.scene.startedAt)) return entry.scene.id;
-            if (entry.scene?.endedAt && time >= entry.scene.startedAt && time <= entry.scene.endedAt) return entry.scene.id;
+            if (!entry || !entry.scene) return untimed;
+            const sc = entry.scene;
+            const scState = SceneEvidence.deriveSceneState(sc);
+            if (entry.live && scState === 'LIVE' && time >= (entry.sceneFrom ?? sc.startedAt)) return sc.id;
+            if (scState === 'ENDED' && sc.endedAt && time >= sc.startedAt && time <= sc.endedAt) return sc.id;
             return untimed;
         }
 
@@ -3106,7 +4144,8 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                                 const old = request.result;
                                 const tagged = item.sceneId && item.sceneId !== untimed ? item.sceneId : sceneFor(item.room, item.time);
                                 const sceneId = old?.sceneId && old.sceneId !== untimed ? old.sceneId : tagged;
-                                const row = { ...old, ...item, sceneId, time: old?.time || item.time };
+                                const recPair = SceneEvidence.mergeReceivedPair(old, item);
+                                const row = { ...old, ...item, sceneId, time: old?.time || item.time, ...(recPair || {}) };
                                 LocalSyncModule.guard(tx,'chats',row,()=>{store.put(row);LocalSyncModule.enqueue(tx,'chats',row);});
                             };
                         }
@@ -3265,7 +4304,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 roomState.scene=null;roomState.live=false;roomState.epoch++;roomState.promise=null;presence=null;
             }
         }
-        return { applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes,
+        return { applyDeletions, open, read, prefixRange, state, activate, check, signal, updateMeta, sceneFor, listScenes, markWsAuth, markWsFrame,
             markListening,
             archiveChat, flushChats, readChats, hasData, getSceneSummary, exportChats, untimed, coverageText, error: () => chatError };
     })();
@@ -3751,7 +4790,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             const archiveScene = state?.live ? LiveArchive.sceneFor(room, now) : LiveArchive.untimed;
             const sceneId = archiveScene === LiveArchive.untimed ? '' : archiveScene;
             const archiveKey = room + ':' + (m.id ? 'dmid:' + m.id : 'local:' + crypto.randomUUID());
-            const record = { ...m, time: now, sceneId, archiveKey, retained: Boolean(sceneId) };
+            const record = { ...m, time: now, receivedAt: now, receivedSource: 'userscript-dom', sceneId, archiveKey, retained: Boolean(sceneId) };
             LiveArchive.archiveChat(room, record, sceneId);
             seenNodes.set(row, { key, record });
             if (sceneId && store.sceneId === sceneId) appendChat(record);
@@ -4768,7 +5807,10 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     function commit(row) { LocalSyncModule.guard(tx,'records',row,()=>{store.put(row);LocalSyncModule.enqueue(tx,'records',row);}); }
                     for (const item of tagged) {
                         const identity = item.kind === 'guard' ? null : UserBadgeCache.recordIdentity(item);
-                        const record = identity?.uidInferred ? { ...item, ...identity } : item;
+                        const withIdentity = identity?.uidInferred ? { ...item, ...identity } : item;
+                        const recAt = Number(withIdentity.receivedAt) > 0 ? withIdentity.receivedAt : Date.now();
+                        const recSrc = withIdentity.receivedSource || (withIdentity.source === 'dom' ? 'userscript-dom' : 'userscript-ws');
+                        const record = { ...withIdentity, receivedAt: recAt, receivedSource: recSrc };
                         if (record.kind === 'guard') {
                             const req = store.get(record.key);
                             req.onsuccess = () => {
@@ -4795,8 +5837,14 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                                 const other = cursor.value;
                                 if (other.key !== record.key && sameGiftRow(record, other)) {
                                     if (incomingDom && !isDomGiftRow(other)) {
+                                        const pair = SceneEvidence.mergeReceivedPair(other, record);
+                                        if (pair && (pair.receivedAt !== other.receivedAt || pair.receivedSource !== other.receivedSource)) {
+                                            commit({ ...other, ...pair });
+                                        }
                                         skip = true;
                                     } else if (!incomingDom && isDomGiftRow(other)) {
+                                        const pair = SceneEvidence.mergeReceivedPair(other, record);
+                                        if (pair) Object.assign(record, pair);
                                         cursor.delete();
                                         outboxStore.delete(['records', other.key]);
                                     }
@@ -4994,7 +6042,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
             }
         }
 
-        async function parsePackets(room, bytes, records, depth = 0) {
+        async function parsePackets(room, bytes, records, depth = 0, socket = null) {
             if (bytes.byteLength > 8 * 1024 * 1024 || depth > 2) return;
             const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
             for (let offset = 0; offset + 16 <= view.byteLength;) {
@@ -5005,22 +6053,36 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 if (header < 16 || size < header || offset + size > view.byteLength) return;
                 const body = bytes.subarray(offset + header, offset + size);
                 offset += size;
+                if (operation === 8) {
+                    let ok = false;
+                    try {
+                        const parsed = JSON.parse(decoder.decode(body));
+                        ok = Boolean(parsed && parsed.code === 0);
+                    } catch { ok = false; }
+                    LiveArchive.markWsAuth(room, ok, Date.now(), socket);
+                    continue;
+                }
+                if (operation === 3) {
+                    LiveArchive.markWsFrame(room, Date.now(), socket);
+                    continue;
+                }
                 if (operation !== 5) continue;
                 if (version === 2 || version === 3) {
-                    await parsePackets(room, await decompress(body, version), records, depth + 1);
+                    await parsePackets(room, await decompress(body, version), records, depth + 1, socket);
                 } else if (version === 0 || version === 1) {
+                    LiveArchive.markWsFrame(room, Date.now(), socket);
                     parseBody(room, decoder.decode(body), records);
                 }
             }
         }
 
-        async function receive(room, data) {
+        async function receive(room, data, socket = null) {
             const records = [];
             try {
-                if (typeof data === 'string') parseBody(room, data, records);
+                if (typeof data === 'string') { LiveArchive.markWsFrame(room, Date.now(), socket); parseBody(room, data, records); }
                 else if (data) {
                     const buffer = typeof data.arrayBuffer === 'function' ? await data.arrayBuffer() : data;
-                    await parsePackets(room, new Uint8Array(buffer), records);
+                    await parsePackets(room, new Uint8Array(buffer), records, 0, socket);
                 }
             } catch (error) {
                 if (!receiveError) {
@@ -5253,16 +6315,16 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                     socket.addEventListener('open', () => {
                         connected.set(room, (connected.get(room) || 0) + 1);
                         if (room === getLiveRoomId() && !LiveArchive.state(room)) LiveArchive.activate(room);
-                        LiveArchive.markListening(room, 'ws', true);
+                        LiveArchive.markListening(room, 'ws', true, socket);
                         ensureGiftCatalog(room);
                         refresh();
                     });
                     socket.addEventListener('close', () => {
                         connected.set(room, Math.max(0, (connected.get(room) || 0) - 1));
-                        LiveArchive.markListening(room, 'ws', Boolean(connected.get(room)));
+                        LiveArchive.markListening(room, 'ws', false, socket);
                         refresh();
                     });
-                    socket.addEventListener('message', event => void receive(room, event.data));
+                    socket.addEventListener('message', event => void receive(room, event.data, socket));
                     return socket;
                 }
             });
