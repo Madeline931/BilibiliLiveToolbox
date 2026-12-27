@@ -11,23 +11,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  const migrated=path.join(data,'migrated');
  require('../server/storage.cjs').storage(data).plan({action:'move',target:migrated,confirm:true});
  const port=await new Promise(resolve=>{const server=net.createServer();server.listen(0,'127.0.0.1',()=>{const p=server.address().port;server.close(()=>resolve(p))})});
- const launch=(extra=[])=>spawn(path.resolve('src-tauri/binaries/toolbox-server-x86_64-pc-windows-msvc.exe'),['--parent-stdin','--parent-pid',String(process.pid),...extra],{windowsHide:true,env:{...process.env,TOOLBOX_APP_EXE:'',TOOLBOX_PORT:String(port),TOOLBOX_DATA_DIR:data},stdio:['pipe','pipe','pipe']});
- const old=launch();
- try{
-   let text='';old.stdout.on('data',chunk=>text+=chunk);
-   for(let i=0;i<100&&!text.includes('TOOLBOX_READY')&&old.exitCode===null;i++)await wait(100);
-   assert.ok(text.includes('TOOLBOX_READY'));assert.ok(!text.includes('TOOLBOX_STORAGE'));
-   assert.equal(fs.existsSync(migrated),false);
-   const token=fs.readFileSync(path.join(data,'sync-token'),'utf8').trim();
-   const status=await (await fetch('http://127.0.0.1:'+port+'/api/storage',{headers:{'X-Toolbox-Token':token}})).json();
-   assert.equal(status.allowSwitch,false);assert.equal(status.pending.target,migrated);
-   console.log('legacy launch defers pending switch OK');
- }finally{
-   old.stdin.end();
-   for(let i=0;i<50&&old.exitCode===null;i++)await wait(100);
-   if(old.exitCode===null)old.kill();
- }
- const cp=launch(['--storage-progress']);
+ const cp=spawn(path.resolve('src-tauri/binaries/toolbox-server-x86_64-pc-windows-msvc.exe'),['--parent-stdin'],{windowsHide:true,env:{...process.env,TOOLBOX_APP_EXE:'',TOOLBOX_PORT:String(port),TOOLBOX_DATA_DIR:data},stdio:['pipe','pipe','pipe']});
  try{
  let ready=false,output='';cp.stdout.on('data',d=>{output+=d;ready=output.includes('TOOLBOX_READY')});cp.stderr.on('data',d=>console.error(d.toString().slice(0,350)));
  for(let i=0;i<300&&!ready&&cp.exitCode===null;i++)await wait(100);

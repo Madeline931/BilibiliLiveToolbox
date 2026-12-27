@@ -266,6 +266,7 @@ function renderRooms() {
             renderRooms();
             if (state.tab === 'live') void refreshLive().catch(fail);
             else if (state.tab === 'history') {
+                resetRollup();
                 state.historyRoom = item.room;
                 $('history-room').value = item.room;
                 void loadScenes().catch(fail);
@@ -281,7 +282,7 @@ function renderRooms() {
     });
     list.replaceChildren(...(cards.length ? cards : [blank('添加要监测的直播间。')]));
     const known = [...new Set([...state.rooms.map(item => item.room), ...state.archiveRooms])];
-    if(state.historyRoom&&!known.includes(state.historyRoom)){state.historyRoom='';state.scene='';}
+    if(state.historyRoom&&!known.includes(state.historyRoom)){resetRollup();state.historyRoom='';state.scene='';}
     $('history-room').replaceChildren(opt('', '全部房间'), ...known.map(room => opt(room, roomLabel(room))));
     $('history-room').value = state.historyRoom;
 }
@@ -590,7 +591,7 @@ async function refreshDeletionViews(){
     const priorRoom=state.historyRoom;
     await refreshRooms();
     if(priorRoom&&!state.rooms.some(r=>r.room===priorRoom)&&!state.archiveRooms.includes(priorRoom)){
-        state.historyRoom='';state.scene='';$('history-room').value='';
+        resetRollup();state.historyRoom='';state.scene='';$('history-room').value='';
     }
     if(state.tab==='history'){resetRank();await loadScenes();}
     else if(state.tab==='live')await refreshLive(true);
@@ -961,7 +962,7 @@ function action(id, handler, type = 'click') {
 async function storagePanel(body){
     const data=await api('/api/storage',body?{body,method:'POST'}:{});
     $('period').value=String(data.hours);
-    for(const id of ['move-db','restore-db'])if($(id))$(id).disabled=data.allowSwitch===false;
+    for(const id of ['move-db','restore-db'])$(id).disabled=data.allowSwitch===false;
     t('db-state',['当前归档目录  '+data.dir,data.previous&&'上次目录  '+data.previous,data.error,data.lastAutoError,
       data.pending&&(data.pending.file?'待恢复 '+data.pending.file:'待迁移')+' → '+data.pending.target].filter(Boolean).join('\n'));
 }
@@ -980,11 +981,25 @@ action('audit',async()=>{
     t('audit-output',['总计 '+size(d.bytes)+' · 空闲 '+size(d.free)+' · '+d.method,
       ...d.objects.map(x=>x.name+'   '+size(x.bytes)),...d.plans.map(x=>x.ms+' ms  '+x.plan.join(' / '))].join('\n'));
 });
+let rollupEpoch=0;
+function resetRollup(){
+    rollupEpoch++;
+    t('rollup-result','');
+    $('calculate-rollup').disabled=false;
+}
 action('calculate-rollup',async()=>{
     const room=state.historyRoom;
     if(!room)throw Error('请先选择房间');
     t('rollup-result','正在合并全部场次…');
-    const r=await api(url('/api/aggregate',{room}));
+    const epoch=++rollupEpoch;
+    $('calculate-rollup').disabled=true;
+    let r;
+    try{r=await api(url('/api/aggregate',{room}))}
+    catch(e){
+        if(epoch===rollupEpoch&&room===state.historyRoom)t('rollup-result',e.message);
+        return;
+    }finally{if(epoch===rollupEpoch)$('calculate-rollup').disabled=false}
+    if(epoch!==rollupEpoch||room!==state.historyRoom)return;
     t('rollup-result',['房间 '+room+' · '+r.scenes+' 场 · '+r.total+' 条弹幕 · 发言身份 '+r.uniqueUsers+'（其中昵称估计 '+r.estimated+'）',
       '全量词频前 20  '+r.wordRank.map(x=>x.word+' ×'+x.count).join('  '),
       '全量表情前 20  '+r.emojiRank.map(x=>x.name+' ×'+x.count).join('  ')].join('\n'));
@@ -1102,7 +1117,7 @@ for (const button of selectAll('#live-kind button')) button.addEventListener('cl
 });
 action('history-room', () => {
     state.historyRoom = $('history-room').value;
-    t('rollup-result','');
+    resetRollup();
     state.scene = '';
     resetRank();
     return loadScenes();

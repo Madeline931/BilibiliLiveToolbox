@@ -28,17 +28,27 @@ function seed(a){
 }
 async function preview(createApp){
  const dir=fs.mkdtempSync(path.join(require('os').tmpdir(),'BiliPreview-'));
- const app=createApp({directory:dir,preview:true,autostart:{status:async()=>({supported:false}),reconcile:async()=>{}},bilibili:{initialize:async()=>{},status:()=>({})}});
+ const native=process.argv.includes('--parent-stdin')&&process.argv.includes('--storage-progress');
+ if(native){
+   // Simulate the real startup switch only on this process's freshly seeded archive.
+   const a=new (require('./db.cjs').Archive)(path.join(dir,'archive.sqlite'));
+   try{seed(a)}finally{a.close()}
+   require('./storage.cjs').storage(dir).plan({action:'move',target:path.join(dir,'migrated'),confirm:true});
+ }
+ const app=createApp({directory:dir,preview:true,onStorage:phase=>console.log('TOOLBOX_STORAGE '+phase),autostart:{status:async()=>({supported:false}),reconcile:async()=>{}},bilibili:{initialize:async()=>{},status:()=>({})}});
  let closed=false;
  const stop=()=>{if(closed)return;closed=true;app.close();try{fs.rmSync(dir,{recursive:true,force:true,maxRetries:5})}catch{}};
  try{
-   seed(app.archive);
-   const url=await app.start(0);
+   if(!native)seed(app.archive);
+   const url=await app.start(native?Number(process.env.TOOLBOX_PORT):0);
+   if(native)console.log('TOOLBOX_READY');
+   else {
    console.log('本地模拟预览 · 查看历史复盘和长期分析 · UID 701');
    console.log('PREVIEW '+url);
    console.log('按 Ctrl+C 结束预览。');
+   }
    for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{stop();process.exit(0)});
-   if(process.argv.includes('--check-preview')){process.stdin.once('end',stop);process.stdin.resume()}
+   if(native||process.argv.includes('--check-preview')){process.stdin.once('end',stop);process.stdin.resume()}
    else if(process.platform==='win32')require('child_process').spawn('explorer.exe',[url],{detached:true,stdio:'ignore'}).unref();
  }catch(e){stop();throw e}
 }

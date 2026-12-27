@@ -137,8 +137,12 @@ function createApp(options = {}) {
 
     const matchToken = input => typeof input === 'string' && /^[a-f0-9]{64}$/.test(input)
         && timingSafeEqual(Buffer.from(input), Buffer.from(token));
-    const lanHosts = () => Object.values(networkInterfaces()).flat().filter(item => item && item.family === 'IPv4' && !item.internal)
-        .map(item => item.address);
+    const lanHosts = () => {
+        try {
+            const list=(options.networkInterfaces || networkInterfaces)();
+            return Object.values(list).flat().filter(item => item && item.family === 'IPv4' && !item.internal).map(item => item.address);
+        } catch {return [];}
+    };
     function allowedHost(request, localListener) {
         if (localListener) return ['127.0.0.1:' + port, 'localhost:' + port].includes(request.headers.host);
         return lan && lanHosts().some(host => host + ':' + (port + 1) === request.headers.host);
@@ -182,6 +186,7 @@ function createApp(options = {}) {
     const server = createServer(true);
     async function setLan(enabled) {
         if (enabled && !lanServer) {
+            if (!lanHosts().length) throw errorOf('无法读取可用局域网地址，已保留本机访问模式',503);
             const peer = createServer(false);
             const sockets = new Set();
             peer.on('connection', socket => {

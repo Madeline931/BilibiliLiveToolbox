@@ -27,11 +27,15 @@ function unsignedPe(bytes) {
 async function main() {
     const target = process.env.TOOLBOX_TARGET || (process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc');
     if (!/^(x86_64|aarch64)-pc-windows-(msvc|gnu|gnullvm)$/.test(target)) throw Error('Unsupported target');
+    // When cross-building, use the official Windows x64 node.exe with exactly the host Node version.
+    const winNode=process.env.TOOLBOX_WIN_NODE;
+    if(winNode){
+        const pkg=JSON.parse(fs.readFileSync(path.resolve(path.dirname(winNode),'../package.json'),'utf8'));
+        if(pkg.name!=='node-win-x64'||pkg.version!==process.versions.node||!target.startsWith('x86_64-')||process.platform==='win32')throw Error('Windows Node package mismatch');
+    }
     const preview = process.argv.includes('--preview');
-    const frozen = process.argv.includes('--frozen');
-    if(frozen&&(preview||process.platform!=='win32'||Number(process.versions.node.split('.')[0])<26))throw Error('Frozen check requires its own Windows Node 26+ build');
-    if(preview&&(process.platform!=='win32'||Number(process.versions.node.split('.')[0])<26))throw Error('Preview requires Windows Node 26+');
-    const executable = frozen?path.join(project,'src-tauri','binaries','BiliFrozenCheck.exe'):preview?path.join(project,'src-tauri','binaries','BiliPreview.exe'):path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
+    if(preview&&!winNode&&(process.platform!=='win32'||Number(process.versions.node.split('.')[0])<26))throw Error('Preview requires Windows Node 26+');
+    const executable = preview?path.join(project,'src-tauri','binaries','BiliPreview.exe'):path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
     const injectOnly = process.argv[2] === '--inject';
     const stage = injectOnly ? path.resolve(process.argv[3]) : fs.mkdtempSync(path.join(project, 'sidecar-build-'));
     try {
@@ -46,7 +50,7 @@ async function main() {
         const {createRequire,isBuiltin}=require('node:module');
         const load=createRequire(path.join(project,'package.json'));
         const result=await esbuild.build({define:{BLT_PREVIEW:String(preview)},
-            entryPoints:[frozen?'./scripts/frozen-entry.cjs':'./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
+            entryPoints:['./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
             plugins:[{name:'node-resolver',setup(build){
                 build.onResolve({filter:/.*/},args=>{
                     if(isBuiltin(args.path)||['bufferutil','utf-8-validate'].includes(args.path))
@@ -62,7 +66,7 @@ async function main() {
         });
         fs.writeFileSync(bundled,result.outputFiles[0].contents);
     } else await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
-        bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
+        define:{BLT_PREVIEW:String(preview)}, bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
     const files = ['index.html', 'app.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
     const config = path.join(stage, 'sea.json');
     const assets = Object.fromEntries(files.map(file => [file, path.join(project, 'web', file)]));
@@ -76,11 +80,11 @@ async function main() {
         console.log('Built '+executable+' ('+fs.statSync(executable).size+' bytes)');
         return;
     }
-    fs.writeFileSync(config, JSON.stringify({ main: bundled, output: blob, assets, disableExperimentalSEAWarning: true }));
+    fs.writeFileSync(config, JSON.stringify({ main: bundled, output: blob, assets, useSnapshot:false, useCodeCache:false, disableExperimentalSEAWarning: true }));
     execFileSync(process.execPath, ['--experimental-sea-config', config], { stdio: 'inherit' });
     }
     const candidate = path.join(stage, 'toolbox-server.exe');
-    fs.writeFileSync(candidate, unsignedPe(fs.readFileSync(process.execPath)));
+    fs.writeFileSync(candidate, unsignedPe(fs.readFileSync(winNode||process.execPath)));
     await inject(candidate, 'NODE_SEA_BLOB', fs.readFileSync(blob), { sentinelFuse: 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2' });
     fs.mkdirSync(path.dirname(executable), { recursive: true });
     fs.copyFileSync(candidate, executable);

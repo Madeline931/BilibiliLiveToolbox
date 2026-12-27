@@ -15,7 +15,7 @@ function fresh(target){
  return path.join(fs.realpathSync(parent),path.basename(target));
 }
 function storage(root,{allowSwitch=true}={}){
- const blocked='当前桌面外壳不支持迁移进度。请使用配套新版外壳或独立后端。';
+ const blocked='当前桌面外壳不支持迁移进度，请使用配套新版外壳或独立后端。';
  const file=path.join(root,'storage.json');
  let conf=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{dir:root,hours:0};
  const persist=values=>{const next={...conf,...values};save(file,next);conf=next};
@@ -88,6 +88,6 @@ function storage(root,{allowSwitch=true}={}){
      retry=now+300000;jobs.start('backup',undefined,result=>{lastAutoError=result.state==='failed'?result.error:''});
    }catch(e){lastAutoError=e.message;retry=now+300000}
  }
- return {activate,plan,tick,status:()=>({...conf,lastAutoError,allowSwitch,error:!allowSwitch?(conf.pending?'已暂停待执行的目录切换。':'')+blocked:conf.error})};
+ return {activate,plan,tick,status:()=>({...conf,lastAutoError,allowSwitch,error:allowSwitch?conf.error:[conf.error,conf.pending?'已暂停待执行的目录切换。':'',blocked].filter(Boolean).join(' ')})};
 }
 module.exports={storage};

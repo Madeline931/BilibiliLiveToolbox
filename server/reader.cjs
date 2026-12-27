@@ -115,8 +115,7 @@ function reader(a,file,{autoWarm=true}={}){
      }
    }finally{warming=false}
  }
- const timer=autoWarm?setInterval(()=>warm().catch(e=>{if(!closed)console.warn(e.message)}),15000):null;
- timer?.unref();
+ const timer=autoWarm?setInterval(()=>warm().catch(e=>{if(!closed)console.warn(e.message)}),15000):null;timer?.unref();
  return {run,warm,close(){
     closed=true;clearInterval(timer);
     for(const channel of [background,live,interactive])channel.close();

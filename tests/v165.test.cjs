@@ -167,7 +167,7 @@ test('165 mock-only autostart quote-safe enable/disable, read, old path self-hea
 
 test('165 local API token, LAN 403, bootstrap and WS autostart event; no script settings/revision changes or real registry',async t=>{
  const f=fakeRegistry(),directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox165-api-'));
- const app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})},autostart:f.auto});
+ const app=createApp({networkInterfaces:()=>({lab:[{family:'IPv4',internal:false,address:'192.0.2.1'}]}),directory,bilibili:{initialize:async()=>{},status:()=>({})},autostart:f.auto});
  t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});const base=await app.start(0);
  const request=async(path,method='GET',body,auth=true)=>{
   const r=await fetch(base+path,{method,headers:{'Content-Type':'application/json',...(auth?{'X-Toolbox-Token':app.token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});return {status:r.status,data:await r.json()};

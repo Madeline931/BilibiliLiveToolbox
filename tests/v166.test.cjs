@@ -23,7 +23,7 @@ const n=(a,table)=>a.one('SELECT COUNT(*) n FROM '+table).n;
 function mem(t){const a=new Archive(':memory:');t.after(()=>a.close());return a}
 function noRegistry(){return new Autostart({platform:'test',executor:()=>{throw Error('real registry prohibited')}})}
 async function appFixture(t,auto=noRegistry()){
- const directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-')),app=createApp({directory,autostart:auto,bilibili:{initialize:async()=>{},status:()=>({})}});
+ const directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-')),app=createApp({networkInterfaces:()=>({lab:[{family:'IPv4',internal:false,address:'192.0.2.1'}]}),directory,autostart:auto,bilibili:{initialize:async()=>{},status:()=>({})}});
  t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120})});
  const base=await app.start(0);
  const request=async(path,body,auth=true)=>{

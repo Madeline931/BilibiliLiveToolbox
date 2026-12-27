@@ -59,7 +59,7 @@ function inspectArchive(archive, now = Date.now()) {
                 });
             }
             if (next) {
-                const effEnd = ended || (state === 'INFERRED_ENDED' && evMillis(sc.estimatedEndedAt)) || evMillis(sc.lastLiveAt);
+                const effEnd = ended || (state === "INFERRED_ENDED" && evMillis(sc.estimatedEndedAt)) || evMillis(sc.lastLiveAt);
                 if (effEnd > next.startedAt) {
                     const overlapMs = effEnd - next.startedAt;
                     const bucket = overshootBucket(overlapMs);
@@ -104,7 +104,7 @@ function inspectArchive(archive, now = Date.now()) {
                 const t = raw.time;
                 const nextScene = asc.find(s => s.startedAt >= t && s.startedAt - t <= 30 * 60 * 1000);
                 const prevScene = [...asc].reverse().find(s => {
-                    const e = evMillis(s.endedAt) || (deriveSceneState(s)==='INFERRED_ENDED' && (evMillis(s.estimatedEndedAt)||evMillis(s.lastLiveAt)));
+                    const e = evMillis(s.endedAt) || (deriveSceneState(s)==="INFERRED_ENDED" && (evMillis(s.estimatedEndedAt)||evMillis(s.lastLiveAt)));
                     return e > 0 && t >= e && t - e <= 5 * 60 * 1000;
                 });
                 let category = 'needs_review';

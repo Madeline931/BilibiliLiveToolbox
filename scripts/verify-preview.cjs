@@ -1,13 +1,29 @@
 'use strict';
 const assert=require('node:assert/strict'),path=require('path');
-const child=require('child_process').spawn(process.argv[2]||path.resolve('src-tauri/binaries/BiliPreview.exe'),['--check-preview'],{windowsHide:true,stdio:['pipe','pipe','inherit']});
+const native=process.argv.includes('--desktop');
+const binary=process.argv[2]||path.resolve('src-tauri/binaries/BiliPreview.exe');
+const js=binary.endsWith('.cjs');
+const args=native?['--parent-stdin','--storage-progress','--parent-pid',String(process.pid)]:['--check-preview'];
 (async()=>{
+ const probe=require('node:net').createServer();
+ await new Promise((resolve,reject)=>probe.once('error',reject).listen(0,'127.0.0.1',resolve));
+ const port=probe.address().port;
+ await new Promise(resolve=>probe.close(resolve));
+ const child=require('child_process').spawn(js?process.execPath:binary,js?[binary,...args]:args,
+   {windowsHide:true,stdio:['pipe','pipe','inherit'],env:{...process.env,TOOLBOX_PORT:String(port)}});
  try{
    const url=await new Promise((resolve,reject)=>{
      let text='';
      const timeout=setTimeout(()=>{child.kill();reject(Error('preview timeout'))},30000);
      child.on('exit',code=>{clearTimeout(timeout);reject(Error('preview exited '+code))});
-     child.stdout.on('data',d=>{text+=d;const m=text.match(/PREVIEW (http:\/\/127\.0\.0\.1:\d+)\s/);if(m){clearTimeout(timeout);resolve(m[1])}});
+     child.stdout.on('data',d=>{text+=d;const m=text.match(/PREVIEW (http:\/\/127\.0\.0\.1:\d+)\s/);if(native&&text.includes('TOOLBOX_READY')){
+       clearTimeout(timeout);
+       const lines=text.trim().split(/\r?\n/);
+       if(lines.join(',')!=='TOOLBOX_STORAGE prepare,TOOLBOX_STORAGE copy,TOOLBOX_STORAGE verify,TOOLBOX_STORAGE done,TOOLBOX_READY')return reject(Error('unexpected handshake'));
+       console.log(lines.join(' -> '));
+       child.stdout.destroy();
+       resolve('http://127.0.0.1:'+port);
+     }else if(!native&&m){clearTimeout(timeout);resolve(m[1])}});
    });
    const html=await (await fetch(url)).text();
    const token=html.match(/name="toolbox-token" content="([^"]+)"/)[1];

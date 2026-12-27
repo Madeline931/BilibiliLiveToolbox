@@ -14,7 +14,7 @@ function temp(){return fs.mkdtempSync(join(os.tmpdir(),'toolbox163-'))}
 function memory(t){const a=new Archive(':memory:');t.after(()=>a.close());return a}
 function removeFixture(t,a,spec,backup=null){const plan=a.previewDeletion(spec);return a.deleteHistory({...spec,cutoffTime:plan.cutoffTime},plan.counts,backup)}
 async function appFixture(t){
- const directory=temp(),app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})}});
+ const directory=temp(),app=createApp({networkInterfaces:()=>({lab:[{family:'IPv4',internal:false,address:'192.0.2.1'}]}),directory,bilibili:{initialize:async()=>{},status:()=>({})}});
  t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120})});
  const base=await app.start(0);
  const request=async(path,body,header=true)=>{

@@ -55,6 +55,17 @@ function aggregate(q,p){
  const ids=new Set(p.getAll('id'));
  const rows=q.archive.rows('SELECT room,id,endedAt,revision FROM scenes WHERE room=? ORDER BY startedAt',room).filter(r=>!ids.size||ids.has(r.id));
  if(ids.size&&ids.size!==rows.length)throw badInput('场次与房间不匹配');
+ // Cache only complete-room top lists, never entire per-viewer sets. The reader
+ // holds one SQLite snapshot throughout this request, including revision checks.
+ const version=!ids.size?JSON.stringify([STATS_CACHE_VERSION,q.dictRevision,a.roomDataSnapshot(room)]):null;
+ const prev=version&&q.roomTotals.get(room);
+ if(prev&&prev.version===version){
+   const finished=rows.filter(s=>s.endedAt>0);
+   // A manual cache purge must still lead to a rebuild.
+   if(finished.every(s=>a.one('SELECT 1 FROM scene_cache WHERE cacheKey=? AND cacheVer=? AND dictHash=? AND sceneRev=? AND dataRev=?',
+      JSON.stringify(['rollup-v1',room,s.id]),STATS_CACHE_VERSION,q.dictRevision,s.revision,a.sceneDataVersion(room,s.id))))
+     return {...prev.result,cached:finished.length};
+ }
  const words=new Map(),emotes=new Map(),people=new Set();
  let total=0,cached=0;
  for(const s of rows){
@@ -64,7 +75,12 @@ function aggregate(q,p){
    for(const id of part.people)people.add(id);
  }
  const rank=list=>list.sort((a,b)=>b.count-a.count).slice(0,20);
- return {total,cached,scenes:rows.length,uniqueUsers:people.size,estimated:[...people].filter(x=>x.startsWith('name:')).length,
+ const result={total,cached,scenes:rows.length,uniqueUsers:people.size,estimated:[...people].filter(x=>x.startsWith('name:')).length,
  wordRank:rank([...words].map(([word,count])=>({word,count}))),emojiRank:rank([...emotes.values()])};
+ if(version){
+    if(q.roomTotals.size>=12&&!q.roomTotals.has(room))q.roomTotals.delete(q.roomTotals.keys().next().value);
+    q.roomTotals.set(room,{version,result});
+ }
+ return result;
 }
 module.exports={aggregate,audit,identity};

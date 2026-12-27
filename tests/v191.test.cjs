@@ -120,9 +120,9 @@ test('191 migration confirmation, autocomplete, and desktop readiness handshake'
  const src=f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8');
  assert.match(src('web/app.mjs'),/await confirmDialog\('下次启动时/);
  for(const key of ['new-dir','recap-month','report-date','viewer-key'])assert.ok(src('web/index.html').includes('id="'+key+'" autocomplete="off"'));
- const rust=src('src-tauri/src/main.rs');
+ const rust=src('src-tauri/src/main.rs')+src('src-tauri/src/startup.rs');
  for(const phase of ['prepare','copy','verify','done'])assert.ok(rust.includes('TOOLBOX_STORAGE '+phase));
- assert.match(rust,/msg == "TOOLBOX_READY" => \{ ready\(\)/);
+ assert.ok(rust.includes('startup::handshake')&&rust.includes('"TOOLBOX_READY" if stage == 0 || stage == 4')&&rust.includes('Ok(()) => { ready();'));
 });
 test('191 UI plus live lane reconcile deletes and saturated windows without a 30s delay',async t=>{
  const {a,r,room,ids,start}=fixture(t);

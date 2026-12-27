@@ -74,6 +74,9 @@ class Queries {
         this.rankSampleLimit = Number(options.rankSampleLimit) || RANK_SAMPLE_LIMIT;
         this.pageScanBudget = Number(options.pageScanBudget) || PAGE_SCAN_BUDGET;
         this.wordCache = new Map();
+        this.tokenKeys = [];
+        this.tokenNext = 0;
+        this.roomTotals = new Map();
         this.rankCache = new Map();
         this.statsCache = new Map();
         this.dictRevision = '';
@@ -86,6 +89,9 @@ class Queries {
             this.dictRevision = revision;
             words.compileCustomDict(...dictKeys.map(key => dict[key]));
             this.wordCache.clear();
+            this.tokenKeys.length = 0;
+            this.tokenNext = 0;
+            this.roomTotals.clear();
             this.rankCache.clear();
             this.statsCache.clear();
         }
@@ -96,7 +102,11 @@ class Queries {
         if (row.imageOnly || !row.text) return [];
         if (this.wordCache.has(row.text)) return this.wordCache.get(row.text);
         const result = words.extractWords(row.text);
-        if (this.wordCache.size >= 60000) this.wordCache.delete(this.wordCache.keys().next().value);
+        // Bounded FIFO. Restarting a Map iterator on every miss rescans deleted slots.
+        const evicted = this.tokenKeys[this.tokenNext];
+        if (evicted !== undefined) this.wordCache.delete(evicted);
+        this.tokenKeys[this.tokenNext] = row.text;
+        this.tokenNext = (this.tokenNext + 1) % 60000;
         this.wordCache.set(row.text, result);
         return result;
     }

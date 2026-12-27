@@ -1,6 +1,64 @@
-# Bilibili Live Toolbox v1.9.2
+# Bilibili Live Toolbox v1.9.3
 
 Windows x64 源码快照。包含脚本猫生成文件、服务端、Web UI、Tauri 源码、测试与验证记录。保留现用版时，请使用单独的测试目录和端口。直接使用原数据目录会触发数据库迁移。
+
+## v1.9.3 交接与复现
+
+分支基于归档 v1.9.1 独立创建。本轮结论以 VALIDATION.md 和 validation/v193 为准。下文原有章节保留架构背景，旧验证数字仅代表旧版本。
+
+### 本轮维护入口
+
+- server/query.cjs 维护分词缓存队列。词典修订时同时清空 Map、队列和指针。server/insights.cjs 的全房间结果依赖场次修订、数据修订、全局变更与词典。子集查询跳过这层。若持久场次缓存已清空，重新生成，不用旧结果遮盖失效。web/app.mjs 用 rollupEpoch 丢弃已失效请求。
+- server/live-window.cjs 在场次数据版本大于零且一致时跳过摘要重算。server/diagnostics.cjs 用状态选择有效结束时间。server/main.cjs 无法枚举局域网地址时仅保留本机服务，测试通过 options.networkInterfaces 注入模拟地址。
+- 外壳启动参数 --storage-progress 表示支持进度协议。旧父进程缺少该能力时，server/storage.cjs 保留待处理切换并阻止新增切换，仍可在原位置加载数据库。这个保护只针对目录切换，不能防止旧版库被新版自动升级结构。严禁混用新旧二进制或指向现用目录。
+- src-tauri/src/startup.rs 同时用于主程序和测试驱动。storage-status.js 在文档尚未解析时保留最新阶段。isolated-preview 仅调用 BiliLabServer.exe，使用临时 WebView 数据目录。服务器预览入口由打包常量决定，拒绝账号操作和归档变更。就绪后不再向已经关闭的桌面握手管道输出预览网址。
+- 正式发布前还需 Windows 实机 WebView2 验收、冻结实库对照、可用磁盘余量和年报冷查询复测。不要根据模拟索引大小改变表结构。
+
+### 本机只读核对入口
+
+在独立源码目录安装依赖。只给下列工具传入已授权的本机冻结备份，输入文件需保持工具箱生成的名称。示例中的路径是假设值。禁止传入运行中的 archive.sqlite 或重命名它。原备份所在目录不进行 SQLite 打开操作。脚本用普通文件读取计算 SHA-256，将备份复制到随机临时目录，所有清缓存、迁移和查询都在工作副本上完成。拒绝文件链接、多硬链接及伴随日志。临时盘可用空间须大于输入的 3 倍加 64 MiB，约 2.94 GB 归档建议预留至少 10 GB。退出时仅清理本次新建目录。报告保存在本机，保留汇总统计，禁止上传真实备份和凭据。
+
+~~~powershell
+npm ci
+node scripts/frozen-lab.cjs "D:\独立备份\archive-20261227-120000-0123456789ab.sqlite" > report.json
+~~~
+
+### 隔离模拟与开发测试
+
+下列命令从源码根目录执行。Node.js 24.24.0 运行测试，浏览器用 Playwright 1.62.1 与 Chromium 158。可用 TEST_BROWSER 指定现有 Chromium。验证程序会把页面请求限制在本次测试的临时端口。Rust 测试不依赖 Tauri 窗口。Windows 下请给编译输出加 .exe 后缀。
+
+~~~sh
+npm ci
+npm test
+node scripts/token-bench.cjs .
+npm install --no-save --package-lock=false playwright@1.62.1
+node scripts/ui-regression.cjs
+rustc --edition=2021 --test src-tauri/src/startup.rs -o startup-tests
+./startup-tests
+rustc --edition=2021 tests/handshake-driver.rs -o startup-driver
+node scripts/handshake-test.cjs ./startup-driver --delay
+~~~
+
+以下命令只生成合成样本。独立目录必须是新建空目录。Windows PowerShell 将 ./synthetic/archive-*.sqlite 换成实际生成的文件路径。synthetic-restarts 仅接受本次大小和特征相符的合成样本，并在新的临时目录内启动 3 个本地测试进程。不能用它测试用户备份。
+
+~~~sh
+mkdir synthetic
+node scripts/seed-lab.cjs . synthetic/seed.sqlite 2180000 --scale
+node -e "require('./server/archive-tools.cjs').snapshot('synthetic/seed.sqlite','synthetic').then(console.log)"
+node scripts/frozen-lab.cjs ./synthetic/archive-*.sqlite > synthetic/result.json
+node scripts/synthetic-restarts.cjs ./synthetic/archive-*.sqlite
+~~~
+
+### Windows x64 构建边界
+
+本轮使用 Linux 上的 Rust 1.101.0、MinGW-w64 及 Windows GNU 目标。环境变量 TOOLBOX_WIN_NODE 指向同版本 node-win-x64 包内的 bin/node.exe，TOOLBOX_TARGET 为 x86_64-pc-windows-gnu。分别运行 npm run build:sidecar 与 npm run build:preview。在 src-tauri 中用下列命令生成标准与预览构建。第二条会覆盖相同路径的外壳产物，要先保存标准构建。
+
+~~~sh
+cargo build --locked --offline --target x86_64-pc-windows-gnu
+cargo rustc --locked --offline --features isolated-preview --target x86_64-pc-windows-gnu -- -C debug-assertions=no
+~~~
+
+离线构建前须已缓存依赖。仅将第二条生成的外壳改名 BiliLab.exe，配套复制 WebView2Loader.dll 及改名为 BiliLabServer.exe 的 BiliPreview.exe。严禁把标准后端改名混入。预览目录不应有 toolbox-server.exe。源码根目录运行 node scripts/verify-embedded.cjs 跟预览后端路径，可字节核对本次交叉构建。运行 node scripts/verify-preview.cjs 跟预览后端路径及 --desktop 可在 Windows 验证进度、数据和写入限制，省略 --desktop 则验证独立预览入口。
 
 ## 代码和数据流
 
@@ -38,11 +96,3 @@ storage.activate 在启动采集前独占切换流程。父目录必须存在，
 ### 后续验收
 
 使用授权的冻结备份做全量演练，核对 8 张业务表、未归场分布、收入、WAL 与空间余量。在具备 Rust 工具链的 Windows 环境验证 Tauri 慢启动、失败提示与进度交互。确认后再评估发布，预览版只用于模拟查看。
-
-## v1.9.2 增量说明
-
-1. 新桌面外壳传入 --storage-progress。带 --parent-pid 或 TOOLBOX_APP_EXE 且未声明支持进度的启动方式保留原目录和待处理计划，禁止新增 move / restore，允许取消。独立后端保留原有能力。旧外壳不应混用新后端。
-2. src-tauri/src/storage-status.js 由 Rust include_str! 引入。只替换固定文案，页面解析中只注册一次 DOMContentLoaded 回调，取最新阶段更新已有状态段落。首屏及错误处理仍需真实 WebView2 验收。
-3. 普通实时页按房间和场次数据修订号校验，词典和跨房删除不再触发窗口哈希。缺少修订计数的旧场次仍逐次核查。统计查询继续使用完整失效规则。诊断中已复播场次不使用过期的推断结束时间来判定重叠或播后互动。
-4. scripts/frozen-lab.cjs 只复制单文件备份。进程只在临时数据库上做 SQLite 操作，不连接 B 站或正式服务。独立入口 scripts/frozen-entry.cjs 支持只读查询子进程。用 npm run build:frozen 构建。报告字段见 FROZEN-CHECK.md。
-5. 现有 validation/benchmark.json、large-scene.json 与 migration.json 属于 v1.9.1。v1.9.2 的数据应以本次测试日志和 scale-192.json 为准。此前规模测试用的是另一份合成分布，不可直接计算提速倍数。

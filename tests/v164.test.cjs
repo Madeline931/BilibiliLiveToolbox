@@ -123,7 +123,7 @@ test('164 short/long room mapping retains old guard aliases after canonicalizati
 });
 test('164 anchor history DELETE: room, UID, all, invalid input, token and LAN permissions, archive isolation',async t=>{
  const directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox164-api-'));
- const app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})}});
+ const app=createApp({networkInterfaces:()=>({lab:[{family:'IPv4',internal:false,address:'192.0.2.1'}]}),directory,bilibili:{initialize:async()=>{},status:()=>({})}});
  t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});
  const base=await app.start(0),a=app.archive;
  a.watch({entered:alias,room,uid:'888',anchorName:'主播'},false);

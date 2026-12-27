@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod startup;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream,SocketAddr};
 use std::time::{Duration,Instant};
@@ -125,7 +126,7 @@ fn show_window(app: &tauri::AppHandle) {
 }
 
 fn executable() -> std::io::Result<PathBuf> {
-    let binary = std::env::current_exe()?.with_file_name("toolbox-server.exe");
+    let binary = std::env::current_exe()?.with_file_name(if cfg!(feature="isolated-preview") {"BiliLabServer.exe"} else {"toolbox-server.exe"});
     Ok(binary)
 }
 
@@ -163,8 +164,20 @@ fn update_autostart_menu(item:&MenuItem<tauri::Wry>,status:Option<serde_json::Va
 }
 
 fn main() {
+    #[cfg(feature="isolated-preview")]
+    {
+        let probe=std::net::TcpListener::bind(("127.0.0.1",0)).expect("localhost");
+        let port=probe.local_addr().expect("local port").port();
+        if port==65535 {return;}
+        let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp=std::env::temp_dir().join(format!("BLT-WebView-{}-{}",std::process::id(),suffix));
+        std::fs::create_dir(&tmp).expect("preview directory");
+        std::env::set_var("TOOLBOX_PORT",port.to_string());
+        std::env::set_var("TOOLBOX_DATA_DIR",&tmp);
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER",tmp.join("WebView"));
+    }
     let silent=std::env::args().any(|arg|arg=="--autostart"||arg=="--minimized");
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature="isolated-preview")))]
     let _instance=match single::acquire(){Some(lock)=>lock,None=>{if !silent&&!single::activate()&&health(){browser();}return;}};
     if let Ok(raw)=std::env::var("TOOLBOX_PORT"){if raw.parse::<u16>().ok().filter(|p|*p>=1024&&*p<65535).is_none(){eprintln!("Invalid TOOLBOX_PORT (1024–65534)");return;}}
 
@@ -237,7 +250,7 @@ fn main() {
             let silent_effective=silent&&app.state::<AtomicBool>().load(Ordering::Relaxed);
 
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("loading.html".into()))
-                .title("B 站直播工具箱")
+                .title(if cfg!(feature="isolated-preview") {"直播工具箱 · 隔离预览"} else {"B 站直播工具箱"})
                 .visible(!silent_effective)
                 .inner_size(1360.0, 900.0)
                 .min_inner_size(780.0, 600.0)
@@ -257,7 +270,7 @@ fn main() {
                     None
                 }
             };
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature="isolated-preview")))]
             single::listen(app.handle().clone());
             let owner = app.handle().clone();
             let result = std::thread::spawn(move || {
@@ -271,7 +284,7 @@ fn main() {
                     backend_ready.store(true,Ordering::Release);
                     if let Some(w)=&window {let _=w.navigate(url().parse().unwrap());}else if !silent_effective{browser();}
                 };
-                if health(){ready();return;}
+                if !cfg!(feature="isolated-preview") && health(){ready();return;}
                 if TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],port())),Duration::from_millis(300)).is_ok(){
                     show_error(&format!("端口 {} 已被其他服务占用。请更改 TOOLBOX_PORT 后重试。",port()));return;
                 }
@@ -298,36 +311,21 @@ fn main() {
                         }
                     });
                     *owner.state::<Backend>().lock().unwrap()=Some(child);
-                    let mut seconds = 30;
-                    loop {
-                        match rx.recv_timeout(Duration::from_secs(seconds)) {
-                            Ok(msg) if msg == "TOOLBOX_READY" => { ready(); break Ok(()); }
-                            Ok(msg) => {
-                                let label = match msg.as_str() {
-                                    "TOOLBOX_STORAGE prepare" => "正在检查归档和可用空间",
-                                    "TOOLBOX_STORAGE copy" => "正在复制归档，请勿关闭程序",
-                                    "TOOLBOX_STORAGE verify" => "正在校验新归档，请勿关闭程序",
-                                    "TOOLBOX_STORAGE done" => "正在启动本地服务",
-                                    _ => continue,
-                                };
-                                seconds = if msg == "TOOLBOX_STORAGE done" { 30 } else { 3600 };
-                                if let Some(w) = &window {
-                                    let _ = w.eval(include_str!("storage-status.js").replace("__STORAGE_TEXT__",label));
-                                }
-                            }
-                            Err(reason) => {
-                                std::thread::sleep(Duration::from_millis(100));
-                                let text=errors.lock().unwrap().clone();
-                                let fallback=match reason {
-                                    std::sync::mpsc::RecvTimeoutError::Timeout => format!("后端启动阶段超过 {} 秒。",seconds),
-                                    std::sync::mpsc::RecvTimeoutError::Disconnected => "后端在就绪前退出。".to_string(),
-                                };
-                                break Err(std::io::Error::other(if text.is_empty(){fallback}else{text}));
-                            }
+                    let status = startup::handshake(|limit|rx.recv_timeout(limit), |label| {
+                        if let Some(w) = &window {
+                            let _ = w.eval(include_str!("storage-status.js").replace("__STORAGE_TEXT__",label));
+                        }
+                    });
+                    match status {
+                        Ok(()) => { ready(); Ok(()) }
+                        Err(reason) => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            let text=errors.lock().unwrap().clone();
+                            Err(std::io::Error::other(if text.is_empty(){reason}else{text}))
                         }
                     }
                 })();
-                if let Err(error)=outcome{if health(){ready();}else{show_error(&error.to_string());}}
+                if let Err(error)=outcome{if !cfg!(feature="isolated-preview") && health(){ready();}else{show_error(&error.to_string());}}
             });
             drop(result);
             Ok(())
