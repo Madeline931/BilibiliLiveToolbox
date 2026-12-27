@@ -29,6 +29,9 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  assert.equal((await get('replay?room='+room+'&scene='+id)).bins[0].chats,1);
  assert.equal((await get('calendar?room='+room+'&month=2026-11')).days[0].chats,1);
  console.log('replay and calendar OK');
+ assert.equal((await get('period?room='+room+'&date=2026-11-01&period=week')).chats,1);
+ assert.equal((await get('viewer?room='+room+'&uid=123')).people[0].chats,1);
+ console.log('reports and viewer OK');
  let file;
  for(const action of ['backup','check','rehearse']){
    let status=await call({action,file});

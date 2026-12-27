@@ -27,7 +27,9 @@ function unsignedPe(bytes) {
 async function main() {
     const target = process.env.TOOLBOX_TARGET || (process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc');
     if (!/^(x86_64|aarch64)-pc-windows-(msvc|gnu|gnullvm)$/.test(target)) throw Error('Unsupported target');
-    const executable = path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
+    const preview = process.argv.includes('--preview');
+    if(preview&&(process.platform!=='win32'||Number(process.versions.node.split('.')[0])<26))throw Error('Preview requires Windows Node 26+');
+    const executable = preview?path.join(project,'src-tauri','binaries','BiliPreview.exe'):path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
     const injectOnly = process.argv[2] === '--inject';
     const stage = injectOnly ? path.resolve(process.argv[3]) : fs.mkdtempSync(path.join(project, 'sidecar-build-'));
     try {
@@ -41,7 +43,7 @@ async function main() {
     if (nativeSea) {
         const {createRequire,isBuiltin}=require('node:module');
         const load=createRequire(path.join(project,'package.json'));
-        const result=await esbuild.build({
+        const result=await esbuild.build({define:{BLT_PREVIEW:String(preview)},
             entryPoints:['./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
             plugins:[{name:'node-resolver',setup(build){
                 build.onResolve({filter:/.*/},args=>{

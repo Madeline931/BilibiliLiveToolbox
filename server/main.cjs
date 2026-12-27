@@ -237,6 +237,7 @@ function createApp(options = {}) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
         }
 
+        if(options.preview&&((method!=='GET'&&path!=='/api/ws-ticket')||path.startsWith('/api/account')))throw errorOf('模拟预览仅支持查看和分析',403);
         if(path==='/api/storage'){
             if(!local)throw errorOf('仅限本机',403);
             if(method==='POST'){
@@ -350,7 +351,7 @@ function createApp(options = {}) {
         }
         if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
             rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
-            lastSync, local, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null,
+            lastSync, local, preview:!!options.preview, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null,
             ...(local?{autostart:await autostartStatus()}: {})
         });
         if (method === 'GET' && path === '/api/network') return reply(res, network());
@@ -386,7 +387,7 @@ function createApp(options = {}) {
         const room = roomId(params.get('room'));
         if (room) params.set('room', archive.canonical(room));
         if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
-        if(method==='GET'&&['/api/replay','/api/calendar'].includes(path))return reply(res,await reader.run(path.slice(5),params));
+        if(method==='GET'&&['/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare'].includes(path))return reply(res,await reader.run(path.slice(5),params));
         if(method==='GET'&&path==='/api/aggregate')return reply(res,await reader.run('aggregate',params));
         if(method==='GET'&&path==='/api/stats')return reply(res,await reader.run('stats',params));
         if (method === 'GET' && path === '/api/chats') return reply(res, await reader.run('chats',params));
@@ -509,6 +510,7 @@ async function main() {
 if (require.main === module || isSea()) {
     if(process.argv.includes('--reader'))require('./reader.cjs').worker();
     else if (process.argv.includes('--archive-task')) workerMain();
+    else if(typeof BLT_PREVIEW!=='undefined'&&BLT_PREVIEW)void require('./preview.cjs').preview(createApp);
     else void main();
 }
 module.exports = { createApp };

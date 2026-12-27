@@ -792,3 +792,13 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
 .bin:hover,.bin:focus{outline:2px solid var(--accent);outline-offset:-2px}
 .report .toolbar{flex-wrap:wrap;margin-top:10px}
 .report summary{cursor:pointer;padding:10px 0}
+
+.report-scroll{width:100%;max-height:420px;overflow:auto;margin-top:12px}
+.data-report{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+.data-report th,.data-report td{padding:10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+.data-report th{position:sticky;top:0;background:var(--surface-solid);color:var(--muted)}
+.data-report tr>:first-child{text-align:left}.data-report tr:hover{background:var(--card-hover)}
+.data-report progress{accent-color:var(--accent);width:90px;height:10px}
+#compare-list{display:grid;max-height:220px;overflow:auto;margin:12px 0}
+#compare-list label{display:flex;gap:8px;align-items:center;padding:6px}
+#compare-list input{width:16px;min-height:16px;height:16px;accent-color:var(--accent)}

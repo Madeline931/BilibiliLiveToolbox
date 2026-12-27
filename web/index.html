@@ -18,6 +18,7 @@
     <nav aria-label="功能">
       <button class="nav active" data-tab="live"><span class="nav-icon">◉</span><span>实时监控</span></button>
       <button class="nav" data-tab="history"><span class="nav-icon">▥</span><span>历史复盘</span></button>
+      <button class="nav" data-tab="reports"><span class="nav-icon">↗</span><span>长期分析</span></button>
       <button class="nav" data-tab="dictionary"><span class="nav-icon">≡</span><span>专属分词表</span></button>
       <button class="nav" data-tab="emotes"><span class="nav-icon">☺</span><span>表情预览</span></button>
       <button class="nav" data-tab="settings"><span class="nav-icon">⚙</span><span>联动设置</span></button>
@@ -142,6 +143,24 @@
       </article>
     </section>
 
+    <section id="reports" class="view" hidden>
+      <article class="glass report">
+        <div class="toolbar"><label>房间 <select id="report-room"></select></label>
+        <label>周期 <select id="report-period"><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
+        <label>周期内日期 <input type="date" id="report-date"></label><button id="report-go" class="primary">生成报告</button></div>
+        <p class="muted">北京时间，周一开始。按事件时间统计已归场数据。缺失 UID 时用本房间昵称估计发言人数。</p>
+        <div id="report-result" aria-live="polite"></div>
+      </article>
+      <article class="glass report"><h2>多场对比</h2>
+        <p class="muted">勾选同一房间的 2 至 12 场。各场使用全部已归场数据。</p>
+        <div id="compare-list"></div><button id="compare-go">对比所选场次</button><div id="compare-result" aria-live="polite"></div>
+      </article>
+      <article class="glass report"><h2>观众档案</h2>
+        <div class="toolbar"><select aria-label="查找方式" id="viewer-mode"><option value="uid">UID</option><option value="name">完整昵称</option></select><input id="viewer-key" placeholder="输入 UID 或完整昵称" maxlength="200"><button id="viewer-go">查询本房间</button></div>
+        <p class="muted">查询范围为当前房间的全部场次。昵称查询仅列出同名记录，缺失 UID 时各场单列，不能确认是同一个人。</p>
+        <div id="viewer-result" aria-live="polite"></div>
+      </article>
+    </section>
     <section id="dictionary" class="view" hidden>
       <section class="glass">
         <div class="section-head"><h2>全局词库</h2><span id="dict-size" class="muted"></span></div>

@@ -21,6 +21,11 @@ async function main(){
  const startReplay=performance.now(),replay=await r.run('replay',new URLSearchParams({room:'200000',scene}));
  report.replay={ms:performance.now()-startReplay,bins:replay.bins.length,chats:replay.bins.reduce((n,b)=>n+b.chats,0)};
  assert.equal(report.replay.chats,3999);
+ const from=a.one("SELECT min(startedAt) n FROM scenes").n;
+ const startYear=performance.now();
+ const year=await r.run('period',new URLSearchParams({room:'200000',date:require('../server/replay.cjs').dateKey(from),period:'year'}));
+ report.annual={ms:performance.now()-startYear,chats:year.chats,speakers:year.speakers,orders:year.orders};
+ assert.equal(year.chats,a.one("SELECT count(*) n FROM chats WHERE room='200000' AND sceneId!='unassigned' AND time>=? AND time<?",year.from,year.to).n);
  // Extra version-specific checks
  report.before=a.one('SELECT count(*) n,round(sum(price),2) revenue FROM records');
  }finally{r.close();a.close()}

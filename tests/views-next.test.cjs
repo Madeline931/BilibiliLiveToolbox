@@ -10,9 +10,10 @@ function mount(ctx,first,end,expose){
  const t=(id,value)=>$(id).textContent=value;
  const state={historyRoom:ctx.room,scene:ctx.ids[0],historyScenes:ctx.a.scenes(ctx.room)};
  const api=uri=>{const u=new URL(uri,'http://localhost');return ctx.r.run(u.pathname.slice(5),u.searchParams)};
- const helpers={$,node,t,state,api,money:new Intl.NumberFormat('zh-CN'),url:(u,p)=>u+'?'+new URLSearchParams(p),
+ const helpers={$,node,t,state,api,selectAll:()=>ctx.ids.map(value=>({value})),money:new Intl.NumberFormat('zh-CN'),url:(u,p)=>u+'?'+new URLSearchParams(p),
    action:(id,f)=>events[id]=f,sceneLabel:s=>s.id,fail:e=>{throw e},refreshHistory:async()=>{},resetRank(){},fillAmounts(){},
    opt:(value,label)=>node('option',{value},label),beijingTime:t=>String(t)};
+ if(first.includes("reportStamp"))helpers.beijing=t=>String(t);
  const chunk=src.slice(src.indexOf(first),src.indexOf(end,src.indexOf(first)));
  return {...helpers,events,...Function(...Object.keys(helpers),chunk+';return {'+expose+'} ')(...Object.values(helpers))};
 }
@@ -31,4 +32,13 @@ test('180 calendar selection, buckets, focus and peak click update feed filter',
  await $('highlights').children[1].onClick();
  assert.equal($('history-window').value,'custom');assert.equal(new Date($('history-from').value).getTime(),ctx.start);
  assert.equal(new Date($('history-to').value).getTime(),ctx.start+59999);
+});
+test('190 report, comparison and viewer controls render Chinese labels',async t=>{
+ const ctx=fixture(t);
+ const {$,events}=mount(ctx,'const reportStamp','function chooseTab','');
+ $('report-room').value=ctx.room;$('report-period').value='month';$('report-date').value='2026-12-07';
+ await events['report-go']();assert.match(JSON.stringify($('report-result').children),/归档营收/);
+ await events['compare-go']();assert.match(JSON.stringify($('compare-result').children),/发言人数/);
+ $('viewer-key').value='701';$('viewer-mode').value='uid';await events['viewer-go']();
+ assert.match(JSON.stringify($('viewer-result').children),/UID 701/);
 });

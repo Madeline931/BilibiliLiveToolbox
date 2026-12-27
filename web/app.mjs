@@ -6,6 +6,7 @@ const guardLabels = ['', '总督', '提督', '舰长'];
 const dictKeys = ['toolbox.customWords', 'toolbox.ignoreWords'];
 const tabs = {
     live: ['实时监控', '查看当前直播的弹幕、礼物、大航海和SC'],
+    reports: ['长期分析','主播报告、大航海趋势、场次对比和观众档案'],
     history: ['历史复盘', '按房间、场次或时间范围查看归档'],
     dictionary: ['专属分词表', '调整高频词榜单使用的全局词库'],
     emotes: ['表情预览', '查询主播相关表情包和账号解锁状态'],
@@ -230,6 +231,14 @@ async function bootstrap() {
     applyTheme();
     showAccount();
     renderRooms();
+    if(data.preview){
+        state.historyRoom='900001';$('history-room').value='900001';
+        for(const b of selectAll('.nav'))b.hidden=!['reports','history'].includes(b.dataset.tab);
+        document.querySelector('.brand small').textContent='模拟数据 · 预览';
+        $('room-form').hidden=$('account-open').hidden=$('browser-open').hidden=true;state.local=false;
+        state.previewFirst=true;
+        chooseTab('history');
+    }
     renderSettings();
     renderAutostart();
     renderDictionary();
@@ -415,6 +424,7 @@ async function loadScenes() {
     menu.replaceChildren(opt('', '跨场次'), ...scenes.map(scene => opt(scene.id,
         sceneLabel(scene))),
         ...(expectedRoom ? [opt('unassigned', '未归入场次')] : []));
+    if(state.previewFirst&&scenes.length){state.scene=scenes[0].id;state.previewFirst=false}
     menu.value = state.scene;
     $('recap').hidden=!expectedRoom;
     $('recap-month').value=new Date((scenes[0]?.startedAt||Date.now())+28800000).toISOString().slice(0,7);
@@ -775,8 +785,73 @@ for(const action of ['backup','check','rehearse']){
     $('archive-'+action).addEventListener('click',()=>void archivePanel(action));
 }
 
+const reportStamp=t=>new Date(t+28800000).toISOString().slice(0,10);
+const reportRequests=new Map();
+function reportTable(headers,rows){
+    return node('div',{class:'report-scroll'},node('table',{class:'data-report'},
+        node('thead',{},node('tr',{},...headers.map(x=>node('th',{scope:'col'},x)))),
+        node('tbody',{},...rows.map(row=>node('tr',{},...row.map(x=>node('td',{},x)))))));
+}
+function reportScope(){
+    const room=$('report-room').value;
+    if(!room)throw Error('请先选择房间');
+    return room;
+}
+async function panelRequest(id,route,draw){
+    const marker=Symbol();reportRequests.set(id,marker);
+    t(id,'查询中…');
+    try{
+        const result=await api(route);
+        if(reportRequests.get(id)===marker)$(id).replaceChildren(...draw(result));
+    }catch(e){if(reportRequests.get(id)===marker)t(id,e.message)}
+}
+function openReports(){
+    const known=[...new Set([...state.rooms.map(r=>r.room),...state.archiveRooms])];
+    const prior=$('report-room').value;
+    $('report-room').replaceChildren(...known.map(room=>opt(room,roomLabel(room))));
+    $('report-room').value=[prior,state.historyRoom,state.room,...known].find(x=>known.includes(x))||'';
+    if(!$('report-date').value)$('report-date').value=reportStamp(Date.now());
+    return reportRoomChanged();
+}
+async function reportRoomChanged(){
+    reportRequests.clear();
+    for(const id of ['viewer-result','compare-result','report-result','compare-list'])$(id).replaceChildren();
+    const room=$('report-room').value;
+    if(!room){t('report-result','当前没有可分析的房间。');return}
+    const d=await api(url('/api/scenes',{room}));
+    if(room!==$('report-room').value)return;
+    $('compare-list').replaceChildren(...d.scenes.map(s=>node('label',{},node('input',{type:'checkbox',value:s.id}),sceneLabel(s))));
+}
+action('report-room',reportRoomChanged,'change');
+action('report-go',()=>panelRequest('report-result',url('/api/period',{room:reportScope(),period:$('report-period').value,date:$('report-date').value}),d=>{
+    const max=Math.max(1,...d.trend.map(x=>x.orders));
+    const bar=x=>{const meter=node('progress',{max,value:x.orders,'aria-label':x.label+' 大航海 '+x.orders+' 笔'});return node('span',{},meter,' '+x.orders+' 笔')};
+    return [
+        node('h2',{},reportStamp(d.from)+' 至 '+reportStamp(d.to-1)+' · 开播 '+d.starts+' 场'),
+        node('p',{},d.chats+' 条弹幕 · 发言 '+d.speakers+' 人（昵称估计 '+d.estimated+'） · 归档营收 '+money.format(d.yuan)),
+        node('p',{},'礼物 '+money.format(d.gift)+' · SC '+money.format(d.sc)+' · 大航海 '+money.format(d.guard)+'（'+d.orders+' 笔，已知 UID '+d.guardUids+' 个）'),
+        reportTable(['北京时间','弹幕','大航海笔数','大航海金额','总营收'],d.trend.map(x=>[x.label,x.chats,bar(x),money.format(x.guard),money.format(x.yuan)]))
+    ];
+}));
+action('compare-go',()=>{
+    const p=new URLSearchParams({room:reportScope()});
+    for(const box of selectAll('#compare-list input:checked'))p.append('id',box.value);
+    return panelRequest('compare-result','/api/compare?'+p,d=>[
+        reportTable(['开播（北京）','时长','弹幕','发言人数¹','礼物','SC','大航海','总营收'],d.rows.map(r=>[
+          beijing(r.startedAt),r.duration?(r.estimatedEnd?'约 ':'')+(r.duration/60000).toFixed(1)+' 分':'未确定',r.chats,r.speakers,money.format(r.gift),money.format(r.sc),money.format(r.guard),money.format(r.yuan)])),
+        node('small',{},'¹ 无 UID 的发言按场内昵称估计。')]);
+});
+action('viewer-go',()=>{
+    const key=$('viewer-key').value.trim();
+    if(!key)throw Error('请输入 UID 或完整昵称');
+    return panelRequest('viewer-result',url('/api/viewer',{room:reportScope(),[$('viewer-mode').value]:key}),d=>d.people.length?[
+        reportTable(['身份依据','出现过的昵称','场次','弹幕','大航海','消费总额','首次至最近（北京）'],d.people.map(x=>[
+            x.uid?'UID '+x.uid:'仅同场昵称 · 低可信',x.names.join('、'),x.scenes.length,x.chats,x.orders+' 笔',money.format(x.yuan),beijing(x.first)+' — '+beijing(x.last)]))
+    ]:[blank('未找到已归场记录。')]);
+});
 function chooseTab(tab) {
     state.tab = tab;
+    if(tab==='reports')void openReports().catch(fail);
     clearTimeout(archiveTimer);
     if(tab==='settings'&&state.local){void archivePanel();void storagePanel().catch(fail)}
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;

@@ -1,6 +1,6 @@
 {
   "name": "bilibili-live-toolbox-desktop",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "description": "Local Bilibili live archive and ScriptCat bridge",
   "license": "GPL-3.0-only",
@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node server/main.cjs --open",
     "test": "node --test --test-isolation=none tests/*.test.cjs",
+    "build:preview": "node scripts/build-sidecar.cjs --preview",
     "build:sidecar": "node scripts/build-sidecar.cjs",
     "build:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1",
     "dev:desktop": "npm run build:sidecar && tauri dev"

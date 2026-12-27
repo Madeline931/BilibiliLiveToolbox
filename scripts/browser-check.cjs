@@ -19,7 +19,10 @@ async function exercise(){
    await wait(()=>el('replay-strip').children.length>0,'strip');
    el('replay-strip').children[0].click();
    await wait(()=>el('history-window').value==='custom','bucket filter');
-   // next-version-ui
+   tab('reports');choose('report-date','2026-12-01');el('report-go').click();
+   await wait(()=>el('report-result').textContent.includes('归档营收'),'period');
+   el('viewer-key').value='701';el('viewer-go').click();
+   await wait(()=>el('viewer-result').textContent.includes('UID 701'),'viewer');
    await fetch('/__verdict?ok');
  }catch(e){await fetch('/__verdict?'+encodeURIComponent(e.message))}
 }
