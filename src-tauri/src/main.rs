@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod startup;
+#[cfg(feature="isolated-preview")]
+mod preview;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream,SocketAddr};
 use std::time::{Duration,Instant};
@@ -166,12 +168,16 @@ fn update_autostart_menu(item:&MenuItem<tauri::Wry>,status:Option<serde_json::Va
 fn main() {
     #[cfg(feature="isolated-preview")]
     {
+        if !std::env::args_os().any(|arg|arg=="--lab-window") {
+            std::process::exit(preview::supervise().unwrap_or_else(|err|{
+                eprintln!("Preview startup failed: {err}"); 1
+            }));
+        }
         let probe=std::net::TcpListener::bind(("127.0.0.1",0)).expect("localhost");
         let port=probe.local_addr().expect("local port").port();
         if port==65535 {return;}
-        let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let tmp=std::env::temp_dir().join(format!("BLT-WebView-{}-{}",std::process::id(),suffix));
-        std::fs::create_dir(&tmp).expect("preview directory");
+        let tmp=PathBuf::from(std::env::var_os("BLT_PREVIEW_PROFILE").expect("preview profile"));
+        if !tmp.is_absolute() || !tmp.is_dir() {return;}
         std::env::set_var("TOOLBOX_PORT",port.to_string());
         std::env::set_var("TOOLBOX_DATA_DIR",&tmp);
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER",tmp.join("WebView"));
@@ -196,9 +202,11 @@ fn main() {
             let toggle=startup.clone();
             let task_lock=Arc::new(Mutex::new(()));
             let toggle_lock=task_lock.clone();
-            let menu = Menu::with_items(app, &[&show, &web, &startup, &quit])?;
+            let menu = if cfg!(feature="isolated-preview") {
+                Menu::with_items(app, &[&show, &web, &quit])?
+            } else { Menu::with_items(app, &[&show, &web, &startup, &quit])? };
             let mut tray = TrayIconBuilder::new()
-                .tooltip("B 站直播工具箱")
+                .tooltip(if cfg!(feature="isolated-preview") {"直播工具箱 · 隔离预览"} else {"B 站直播工具箱"})
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -230,6 +238,7 @@ fn main() {
                 tray = tray.icon(icon);
             }
             tray.build(app)?;
+            if cfg!(feature="isolated-preview") { return Ok(()); }
             std::thread::spawn(move||{
                 // The sidecar ready callback signals us only after the server
                 // is listening. No premature one-minute initialization delay.
@@ -263,7 +272,14 @@ fn main() {
             if let Some(directory) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER") {
                 builder = builder.data_directory(directory.into());
             }
-            let window = match builder.build() {
+            #[cfg(feature="isolated-preview")]
+            let timer=preview::window_deadline();
+            let outcome=builder.build();
+            #[cfg(feature="isolated-preview")]
+            {
+                if timer.send(()).is_err() || outcome.is_err() { std::process::exit(73); }
+            }
+            let window = match outcome {
                 Ok(window) => Some(window),
                 Err(error) => {
                     eprintln!("WebView2 window unavailable; use the browser dashboard: {error}");
@@ -332,6 +348,10 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if cfg!(feature="isolated-preview") {
+                    window.app_handle().exit(0);
+                    return;
+                }
                 if !window.state::<AtomicBool>().load(Ordering::Relaxed) { return; }
                 api.prevent_close();
                 let _ = window.hide();

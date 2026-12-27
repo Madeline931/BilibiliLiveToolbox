@@ -35,7 +35,10 @@ async function main() {
     }
     const preview = process.argv.includes('--preview');
     if(preview&&!winNode&&(process.platform!=='win32'||Number(process.versions.node.split('.')[0])<26))throw Error('Preview requires Windows Node 26+');
-    const executable = preview?path.join(project,'src-tauri','binaries','BiliPreview.exe'):path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
+    const frozen=process.argv.includes('--frozen');
+    if(frozen && (preview || process.platform!=='win32' || Number(process.versions.node.split('.')[0])<26 || process.argv.includes('--inject')))
+        throw Error('Use a separate Windows Node 26+ frozen build');
+    const executable = frozen?path.join(project,'src-tauri','binaries','BiliFrozenCheck.exe'):preview?path.join(project,'src-tauri','binaries','BiliPreview.exe'):path.join(project, 'src-tauri', 'binaries', 'toolbox-server-' + target + '.exe');
     const injectOnly = process.argv[2] === '--inject';
     const stage = injectOnly ? path.resolve(process.argv[3]) : fs.mkdtempSync(path.join(project, 'sidecar-build-'));
     try {
@@ -50,7 +53,7 @@ async function main() {
         const {createRequire,isBuiltin}=require('node:module');
         const load=createRequire(path.join(project,'package.json'));
         const result=await esbuild.build({define:{BLT_PREVIEW:String(preview)},
-            entryPoints:['./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
+            entryPoints:[frozen?'./scripts/frozen-entry.cjs':'./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
             plugins:[{name:'node-resolver',setup(build){
                 build.onResolve({filter:/.*/},args=>{
                     if(isBuiltin(args.path)||['bufferutil','utf-8-validate'].includes(args.path))
@@ -67,7 +70,7 @@ async function main() {
         fs.writeFileSync(bundled,result.outputFiles[0].contents);
     } else await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
         define:{BLT_PREVIEW:String(preview)}, bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
-    const files = ['index.html', 'app.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
+    const files = frozen?[]:['index.html', 'app.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
     const config = path.join(stage, 'sea.json');
     const assets = Object.fromEntries(files.map(file => [file, path.join(project, 'web', file)]));
     assets['schema.sql'] = path.join(project, 'server', 'schema.sql');

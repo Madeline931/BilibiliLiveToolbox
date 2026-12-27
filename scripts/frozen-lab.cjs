@@ -9,6 +9,7 @@ function check(ok,why){if(!ok)throw Error(why)}
 const elapsed=t=>Math.round((performance.now()-t)*100)/100;
 function inspectSource(file){
  check(typeof file==='string'&&/^archive-\d{8}-\d{6}-[a-f0-9]{12}\.sqlite$/.test(path.basename(file)),'仅接受未改名的独立工具箱备份');
+ check(!/^(?:\\\\|\/\/)/.test(file),'仅支持本机冻结副本');
  const s=fs.lstatSync(file);
  check(s.isFile()&&s.nlink===1&&!['-wal','-shm','-journal'].some(k=>fs.existsSync(file+k)),'拒绝链接和含日志的备份');
  return s;
@@ -73,12 +74,19 @@ async function profile(a,file,load){
    return out;
  }finally{r.close()}
 }
-async function run(source,baseDir=path.resolve(__dirname,'..')){
+// SEA has no project directory. Statically include the offline reader and schema.
+const bundled={
+ db:require('../server/db.cjs'),
+ reader:require('../server/reader.cjs'),
+ insights:require('../server/insights.cjs')
+};
+async function run(source,baseDir){
  const input=inspectSource(source),space=fs.statfsSync(os.tmpdir());
  check(space.bsize*space.bavail>input.size*3+67108864,'临时空间不足');
- const load=name=>require(path.join(baseDir,'server',name+'.cjs'));
+ if(require('node:sea').isSea() && baseDir)throw Error('离线版不支持外部模块路径');
+ const load=name=>baseDir?require(path.join(baseDir,'server',name+'.cjs')):bundled[name];
  const {Archive}=load('db');
- const result={version:require(path.join(baseDir,'package.json')).version,node:process.version,bytes:input.size,passes:[]};
+ const result={version:baseDir?require(path.join(baseDir,'package.json')).version:require('../package.json').version,node:process.version,bytes:input.size,passes:[]};
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'blt-frozen-')),file=path.join(dir,'copy.sqlite');
  try{
    fs.copyFileSync(source,file,fs.constants.COPYFILE_EXCL);
@@ -103,5 +111,5 @@ async function run(source,baseDir=path.resolve(__dirname,'..')){
    return {...result,unchanged:true};
  }finally{fs.rmSync(dir,{recursive:true,force:true,maxRetries:8})}
 }
-if(require.main===module)run(process.argv[2],process.argv[3]?path.resolve(process.argv[3]):undefined).then(v=>console.log(JSON.stringify(v,null,2))).catch(e=>{console.error('验收失败',e.code||(/^[\u4e00-\u9fff]/.test(e.message)?e.message:'请检查独立备份、工具版本与可用空间'));process.exitCode=1});
+if(!require('node:sea').isSea()&&require.main===module)run(process.argv[2],process.argv[3]?path.resolve(process.argv[3]):undefined).then(v=>console.log(JSON.stringify(v,null,2))).catch(e=>{console.error('验收失败',e.code||(/^[\u4e00-\u9fff]/.test(e.message)?e.message:'请检查独立备份、工具版本与可用空间'));process.exitCode=1});
 module.exports={run,scan,inspectSource,hash};
