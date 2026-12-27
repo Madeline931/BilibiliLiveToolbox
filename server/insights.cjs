@@ -1,13 +1,19 @@
 'use strict';
+const {badInput,roomFor,identity,viewerSQL}=require('./analysis-common.cjs');
 const {emojiKey,normalize}=require('./emojis.cjs');
-const {roomId,STATS_CACHE_VERSION}=require('./db.cjs');
+const {STATS_CACHE_VERSION}=require('./db.cjs');
 function audit(a){
  const pages=a.one('PRAGMA page_count').page_count, size=a.one('PRAGMA page_size').page_size;
- const plans=['SELECT time,key FROM chats WHERE room=? AND sceneId=? ORDER BY time DESC,key DESC LIMIT 1000',
- 'SELECT count(*) FROM chats WHERE room=? AND instr(lower(text),lower(?))',
- 'SELECT uid,user,text FROM chats WHERE room=? AND sceneId=?'].map(sql=>{
-   const st=a.sql(sql);let n=0;const pair=a.one('SELECT room,sceneId FROM chats LIMIT 1');
-   const args=[pair?.room||'1',sql.includes('instr')?'哈哈':pair?.sceneId||''];
+ const {pageStatement}=require('./query.cjs');
+ const pair=a.one('SELECT room,sceneId,user FROM chats LIMIT 1');
+ const room=pair?.room||'1',scene=pair?.sceneId||'';
+ const probes=[{room,scene},{room,q:'哈哈'},{room,scene,q:'哈哈'}].map(input=>{
+    const {sql,args}=pageStatement('chats',new URLSearchParams(input));
+    return {sql,args:[...args,1000]};
+ });
+ for(const table of ['chats','records'])probes.push({sql:viewerSQL(table,false),args:[room,pair?.user||'']});
+ const plans=probes.map(({sql,args})=>{
+   const st=a.sql(sql);let n=0;
    const start=performance.now();
    for(const row of st.iterate(...args))n++;
    return {sql,ms:+(performance.now()-start).toFixed(2),rows:n,plan:a.rows('EXPLAIN QUERY PLAN '+sql,...args).map(r=>r.detail)};
@@ -17,11 +23,7 @@ function audit(a){
  catch{method='page_count';objects=a.rows("SELECT name FROM sqlite_master WHERE type='index'")}
  return {bytes:pages*size,free:a.one('PRAGMA freelist_count').freelist_count*size,method,objects,plans};
 }
-function identity(row){
- const id=String(row.uid||'');
- if(/^[1-9]\d*$/.test(id))return 'uid:'+id;
- return row.user&&!['匿名','***','匿名用户'].includes(row.user)?'name:'+row.room+':'+row.user:null;
-}
+
 function bump(map,k,n=1){if(k)map.set(k,(map.get(k)||0)+n)}
 function rollup(q,scene){
  const a=q.archive,{id,room,revision}=scene;
@@ -48,10 +50,11 @@ function rollup(q,scene){
 }
 function aggregate(q,p){
  q.dictionary();
- const room=roomId(p.get('room'));if(!room)throw Error('请选择房间');
+ const a=q.archive;
+ const room=roomFor(a,p);
  const ids=new Set(p.getAll('id'));
  const rows=q.archive.rows('SELECT room,id,endedAt,revision FROM scenes WHERE room=? ORDER BY startedAt',room).filter(r=>!ids.size||ids.has(r.id));
- if(ids.size&&ids.size!==rows.length)throw Error('场次与房间不匹配');
+ if(ids.size&&ids.size!==rows.length)throw badInput('场次与房间不匹配');
  const words=new Map(),emotes=new Map(),people=new Set();
  let total=0,cached=0;
  for(const s of rows){

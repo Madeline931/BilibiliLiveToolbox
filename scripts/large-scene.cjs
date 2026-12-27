@@ -19,6 +19,22 @@ async function main(){
  assert.equal(data.emojiRank[0].count,300001);
  const t=performance.now();assert.equal((await r.run('aggregate',p)).cached,1);
  const report={messages:data.total,words:300001,emotes:300001,users:data.uniqueUsers,coldMs:elapsed,warmMs:performance.now()-t,mainLoopTicks:ticks};
+ // Pre-open the live lane so this measures queue isolation independently of process startup.
+ const live=new URLSearchParams({room,scene:id,liveWindow:1,limit:1000});
+ const peek=()=>r.run('chats',live);
+ await peek();
+ a.invalidateSceneCache(room);
+ const started=performance.now();
+ let finished=false;
+ const warming=r.warm().then(()=>{finished=true;report.precomputeMs=performance.now()-started});
+ await new Promise(resolve=>setTimeout(resolve,75));
+ const queryStart=performance.now();
+ const page=await peek();
+ report.liveDuringPrecomputeMs=performance.now()-queryStart;
+ report.liveReturnedBeforeWarm=!finished;
+ assert.equal(page.items.length,1000);
+ await warming;
+ assert.equal((await r.run('aggregate',p)).cached,1);
  fs.writeFileSync('validation/large-scene.json',JSON.stringify(report,null,2));console.log(report);
  }finally{r.close();a.close();fs.rmSync(dir,{recursive:true,force:true,maxRetries:8})}
 }

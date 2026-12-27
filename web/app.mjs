@@ -309,10 +309,11 @@ const livePages=new Map();
 async function deltaPage(table,params,reset,epoch){
     const scope=JSON.stringify(params),old=livePages.get(table);
     const top=!reset&&old?.scope===scope&&Date.now()-old.synced<30000&&old.items[0];
-    const data=await api(url('/api/'+table,top?{...params,after:top.time,afterKey:top.key}:params));
-    const items=top?[...new Map([...data.items,...old.items].map(v=>[v.key,v])).values()].slice(0,params.limit):data.items;
-    if(epoch===state.liveEpoch)livePages.set(table,{scope,items,synced:top?old.synced:Date.now()});
-    return {items};
+    const data=await api(url('/api/'+table,top?{...params,liveWindow:1,after:top.time,afterKey:top.key,order:'asc',windowTag:old.tag}:{...params,liveWindow:1}));
+    const append=top&&!data.replace;
+    const items=append?[...new Map([...data.items.slice().reverse(),...old.items].map(v=>[v.key,v])).values()].slice(0,params.limit):data.items;
+    if(epoch===state.liveEpoch)livePages.set(table,{scope,items,tag:data.windowTag,synced:append?old.synced:Date.now()});
+    return {items,overflow:data.overflow};
 }
 async function refreshLive(force = false) {
     const room = liveScope();
@@ -332,6 +333,7 @@ async function refreshLive(force = false) {
         state.paused&&!force?Promise.resolve(null):api(url('/api/stats',{room:room.room,scene:room.sceneId,summary:1}))
     ]);
     if (epoch !== state.liveEpoch || state.tab !== 'live' || state.paused && !force) return;
+    if(chat.overflow||records.overflow)notice('新增消息超过实时显示上限，已跳到最新记录。完整内容可在历史页查看。');
     if(summary&&(!state.paused||force))renderRevenue('live-kpis',summary);
     feed('live-chats',chat.items,q?'没有匹配的弹幕。':'本场尚未收到弹幕。','replace',JSON.stringify([common,$('live-guard').value]));
     feed('live-records',records.items,'当前筛选条件下暂无记录。','replace',JSON.stringify([common,state.kind,limits('live')]));
@@ -964,10 +966,10 @@ async function storagePanel(body){
 }
 action('save-period',()=>storagePanel({action:'schedule',hours:Number($('period').value)}));
 action('cancel-db',()=>storagePanel({action:'cancel'}));
-for(const mode of ['move','restore'])action(mode+'-db',()=>{
+for(const mode of ['move','restore'])action(mode+'-db',async()=>{
     const target=$('new-dir').value.trim(),file=$('archive-file').value;
     if(!target||mode==='restore'&&!file)throw Error('请填写新目录，恢复时需选择备份');
-    if(confirm('下次启动时'+(mode==='restore'?'从 '+file+' 恢复，较新的记录只保留在原库':'迁移当前归档')+'。切换到 '+target+'？'))
+    if(await confirmDialog('下次启动时'+(mode==='restore'?'从 '+file+' 恢复，较新的记录只保留在原库':'迁移当前归档')+'。切换到 '+target+'？',mode==='restore'?'恢复归档':'迁移归档'))
         return storagePanel({action:mode,target,file,confirm:true});
 });
 action('audit',async()=>{

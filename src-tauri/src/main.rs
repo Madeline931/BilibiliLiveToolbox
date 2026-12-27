@@ -289,11 +289,42 @@ fn main() {
                     let err_copy=errors.clone();
                     std::thread::spawn(move||{for line in BufReader::new(error).lines().map_while(Result::ok){let mut text=err_copy.lock().unwrap();text.push_str(&line);text.push('\n');if text.len()>4000{*text=text.chars().rev().take(1500).collect::<String>().chars().rev().collect();}}});
                     let(tx,rx)=std::sync::mpsc::channel();
-                    std::thread::spawn(move||{for line in BufReader::new(output).lines().map_while(Result::ok){if line.trim()=="TOOLBOX_READY"{let _=tx.send(());break;}}});
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(output).lines().map_while(Result::ok) {
+                            let msg = line.trim();
+                            if msg == "TOOLBOX_READY" || msg.starts_with("TOOLBOX_STORAGE ") {
+                                if tx.send(msg.to_owned()).is_err() || msg == "TOOLBOX_READY" { break; }
+                            }
+                        }
+                    });
                     *owner.state::<Backend>().lock().unwrap()=Some(child);
-                    match rx.recv_timeout(Duration::from_secs(30)){
-                        Ok(())=>{ready();Ok(())},
-                        Err(_)=>{std::thread::sleep(Duration::from_millis(100));let text=errors.lock().unwrap().clone();Err(std::io::Error::other(if text.is_empty(){"后端未能在 30 秒内启动。".to_string()}else{text}))}
+                    let mut seconds = 30;
+                    loop {
+                        match rx.recv_timeout(Duration::from_secs(seconds)) {
+                            Ok(msg) if msg == "TOOLBOX_READY" => { ready(); break Ok(()); }
+                            Ok(msg) => {
+                                let label = match msg.as_str() {
+                                    "TOOLBOX_STORAGE prepare" => "正在检查归档和可用空间",
+                                    "TOOLBOX_STORAGE copy" => "正在复制归档，请勿关闭程序",
+                                    "TOOLBOX_STORAGE verify" => "正在校验新归档，请勿关闭程序",
+                                    "TOOLBOX_STORAGE done" => "正在启动本地服务",
+                                    _ => continue,
+                                };
+                                seconds = if msg == "TOOLBOX_STORAGE done" { 30 } else { 3600 };
+                                if let Some(w) = &window {
+                                    let _ = w.eval(format!("document.body.textContent='{}';",label));
+                                }
+                            }
+                            Err(reason) => {
+                                std::thread::sleep(Duration::from_millis(100));
+                                let text=errors.lock().unwrap().clone();
+                                let fallback=match reason {
+                                    std::sync::mpsc::RecvTimeoutError::Timeout => format!("后端启动阶段超过 {} 秒。",seconds),
+                                    std::sync::mpsc::RecvTimeoutError::Disconnected => "后端在就绪前退出。".to_string(),
+                                };
+                                break Err(std::io::Error::other(if text.is_empty(){fallback}else{text}));
+                            }
+                        }
                     }
                 })();
                 if let Err(error)=outcome{if health(){ready();}else{show_error(&error.to_string());}}

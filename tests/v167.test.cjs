@@ -1082,7 +1082,7 @@ test('167-M01 legacy v1.6.6 DB migrates idempotently, preserves counts/revenues/
     assert.equal(a.change, revBeforeReopen);
     const snapshot2 = inspectArchive(a, baseNow);
     assert.deepEqual(snapshot2.totals, snapshot1.totals);
-    assert.equal(STATS_CACHE_VERSION, 2);
+    assert.equal(STATS_CACHE_VERSION, 3);
     a.close();
 });
 
@@ -1300,17 +1300,17 @@ test('167 version consistency across package, lockfile, Cargo, Tauri, NSIS insta
     const cargoLock = fs.readFileSync(join(root, 'src-tauri/Cargo.lock'), 'utf8');
     const nsi = fs.readFileSync(join(root, 'scripts/installer.nsi'), 'utf8');
     const userjs = fs.readFileSync(join(root, 'bilibili-live-toolbox.user.js'), 'utf8');
-    assert.equal(pkg.version, '1.9.0');
-    assert.equal(lock.version, '1.9.0');
-    assert.equal(lock.packages[''].version, '1.9.0');
-    assert.equal(tauri.version, '1.9.0');
-    assert.match(cargo, /^version = "1\.9\.0"/m);
-    assert.match(cargoLock, /name = "bilibili-live-toolbox"\r?\nversion = "1\.9\.0"/);
-    assert.match(nsi, /Name "Bilibili Live Toolbox 1\.9\.0"/);
-    assert.match(nsi, /VIProductVersion "1\.9\.0\.0"/);
-    assert.match(nsi, /"FileVersion" "1\.9\.0"/);
-    assert.match(nsi, /"DisplayVersion" "1\.9\.0"/);
-    assert.match(userjs, /@version\s+1\.9\.0/);
+    assert.equal(pkg.version, '1.9.1');
+    assert.equal(lock.version, '1.9.1');
+    assert.equal(lock.packages[''].version, '1.9.1');
+    assert.equal(tauri.version, '1.9.1');
+    assert.match(cargo, /^version = "1\.9\.1"/m);
+    assert.match(cargoLock, /name = "bilibili-live-toolbox"\r?\nversion = "1\.9\.1"/);
+    assert.match(nsi, /Name "Bilibili Live Toolbox 1\.9\.1"/);
+    assert.match(nsi, /VIProductVersion "1\.9\.1\.0"/);
+    assert.match(nsi, /"FileVersion" "1\.9\.1"/);
+    assert.match(nsi, /"DisplayVersion" "1\.9\.1"/);
+    assert.match(userjs, /@version\s+1\.9\.1/);
 });
 
 // ---------------------------------------------------------------------------

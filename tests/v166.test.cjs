@@ -251,7 +251,7 @@ test('166 business frame or pong arriving before post-wake watchdog cannot bridg
 test('166 gift catalog ambiguity protection: server SEND_GIFT, COMBO_SEND and SEND_GIFT_V2 do not 10x price 粉丝团灯牌 ×10',()=>{
  const {createEventParser}=require('../server/original-events.cjs');
  const parser=createEventParser(()=>false);
- // Real Bilibili giftConfig list shape for room 1713546334 where id=34292 (1000 gold) sits at the end.
+ // Real Bilibili giftConfig list shape where id=34292 (1000 gold) sits at the end.
  parser.ingestGiftConfigData({list:[
   {id:32276,name:'粉丝团灯牌',price:1,coin_type:'silver'},
   {id:34001,name:'粉丝团灯牌',price:100,coin_type:'gold'},

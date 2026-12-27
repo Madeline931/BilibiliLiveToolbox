@@ -174,5 +174,5 @@ async function run(job,progress=()=>{}) {
     }else throw Error('不支持的归档操作');
     return {version,action,...result,durationMs:Date.now()-start};
 }
-module.exports={run,available,snapshot,review,select};
+module.exports={readable,run,available,snapshot,review,select};
 

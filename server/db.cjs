@@ -13,7 +13,7 @@ const SE = require('./scene-evidence.cjs');
 const { randomUUID } = require('node:crypto');
 const { parseCustomList, sortWordsAlphaPinyin } = require('./words.cjs');
 
-const STATS_CACHE_VERSION = 2;
+const STATS_CACHE_VERSION = 3;
 const normalizedName = s => String(s || '').normalize('NFKC').trim().toLowerCase();
 const samePerson = (a, b) => a.uid && b.uid ? a.uid === b.uid : named(a.user) && named(b.user) && normalizedName(a.user) === normalizedName(b.user);
 const normChatText = s => stripUpower(s).trim();
@@ -141,7 +141,7 @@ class Archive {
         this.db = new DatabaseSync(filename,{readOnly:!!options.readOnly,timeout:5000});
         this.now = options.now || Date.now;
         const schema = isSea() ? getAsset('schema.sql', 'utf8') : readFileSync(join(__dirname, 'schema.sql'), 'utf8');
-        if(options.readOnly)this.db.exec('PRAGMA query_only=ON');else this.db.exec(schema);
+        if(options.readOnly)this.db.exec('PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY; PRAGMA query_only=ON');else this.db.exec(schema);
         this.statements = new Map();
         this.change = Number(this.one("SELECT value FROM metadata WHERE key='revision'").value);
         this.dataVersion = 0;

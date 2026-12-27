@@ -63,7 +63,7 @@ function createApp(options = {}) {
     const token = readFileSync(tokenPath, 'utf8').trim();
     if (!/^[a-f0-9]{64}$/.test(token)) throw Error('本地配对密钥文件格式错误');
     const store=require('./storage.cjs').storage(dataDir);
-    const dbDir=store.activate();
+    const dbDir=store.activate(options.onStorage);
     const filename=join(dbDir,'archive.sqlite');
     const archive=new Archive(filename);
     const reader=require('./reader.cjs').reader(archive,filename);
@@ -459,7 +459,7 @@ function createApp(options = {}) {
             for (const socket of lanSockets) socket.destroy();
             server.close();
             server.closeAllConnections();
-            clearInterval(schedule);reader.close();archive.close();
+            clearInterval(schedule);jobs.close();reader.close();archive.close();
             return stopReport;
         }
     };
@@ -476,7 +476,7 @@ function listen(server, port, host) {
 }
 
 async function main() {
-    const app = createApp({ directory: process.env.TOOLBOX_DATA_DIR });
+    const app = createApp({ directory: process.env.TOOLBOX_DATA_DIR, onStorage:stage=>console.log('TOOLBOX_STORAGE '+stage) });
     try {
         const port=Number(process.env.TOOLBOX_PORT||18765);
         if(!Number.isInteger(port)||port<1024||port>65534)throw Error('TOOLBOX_PORT must be 1024–65534');

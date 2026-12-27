@@ -19,9 +19,10 @@ function workerMain(){
 }
 function maintenance(dataDir){
     const source=join(dataDir,'archive.sqlite'),dir=join(dataDir,'archive-backups');
-    let task={state:'idle'},child;
+    let task={state:'idle'},child,closed=false;
     function status(){return {task,dir,backups:available(dir)}}
-    function start(action,file){
+    function start(action,file,onFinish){
+        if(closed)throw Error('归档服务已关闭');
         if(child)throw Object.assign(Error('归档任务正在进行'),{status:409});
         if(!['backup','check','rehearse'].includes(action))throw Object.assign(Error('无效的操作'),{status:400});
         if(action!=='backup'){
@@ -44,11 +45,19 @@ function maintenance(dataDir){
             task={state:ok?'done':'failed',action,startedAt:task.startedAt,finishedAt:Date.now(),
                 ...(ok?{result:answer.result}:{error:answer?.error||'归档任务中断，请检查备份目录和磁盘空间'})};
             child=null;
+            onFinish?.(task);
         });
         proc.send({source,dir,action,file:task.file},err=>{if(err)answer={error:err.message}});
         return status();
     }
-    return {status,start};
+    return {status,start,close(){
+        closed=true;
+        if(child){
+            const proc=child;child=null;
+            task={...task,state:'failed',error:'服务已关闭',finishedAt:Date.now()};
+            proc.kill();
+        }
+    }};
 }
 module.exports={maintenance,workerMain};
 

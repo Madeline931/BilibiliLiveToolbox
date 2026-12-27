@@ -1,17 +1,18 @@
 'use strict';
-const {roomId,rangesUnion}=require('./db.cjs');
-const {identity}=require('./insights.cjs');
+const {badInput,roomFor,endpoint,identity}=require('./analysis-common.cjs');
+const {rangesUnion}=require('./db.cjs');
+
 const minute=60000,day=86400000,zone=8*3600000;
 function dateKey(time){return new Date(time+zone).toISOString().slice(0,10)}
 function monthBounds(month){
- if(!/^(19|20)\d\d-(0[1-9]|1[012])$/.test(month))throw Error('月份无效');
+ if(!/^(19|20)\d\d-(0[1-9]|1[012])$/.test(month))throw badInput('月份无效');
  const d=new Date(month+'-01T00:00:00Z');
  const from=d.getTime()-zone;d.setUTCMonth(d.getUTCMonth()+1);
  return [from,d.getTime()-zone];
 }
 function calendar(a,p){
- const room=roomId(p.get('room')),month=p.get('month');
- if(!room)throw Error('请选择房间');
+ const room=roomFor(a,p),month=p.get('month');
+ if(!room)throw badInput('请选择房间');
  const [from,to]=monthBounds(month);
  const days=[];
  for(let t=from;t<to;t+=day)days.push({day:dateKey(t),ids:[],chats:0,yuan:0});
@@ -27,14 +28,14 @@ function calendar(a,p){
  return {month,days};
 }
 function replay(a,p){
- const room=roomId(p.get('room')),id=p.get('scene');
+ const room=roomFor(a,p),id=p.get('scene');
  const raw=room&&a.one('SELECT payload FROM scenes WHERE room=? AND id=?',room,id);
- if(!raw)throw Error('未找到本房间场次');
+ if(!raw)throw badInput('未找到本房间场次');
  const sc=JSON.parse(raw.payload),from=sc.startedAt;
  const last=table=>a.one('SELECT max(time) t FROM '+table+' WHERE room=? AND sceneId=?',room,id).t||0;
  const events=a.sceneEvents(room,id).map(e=>({type:e.type,at:e.occurredAt||e.observedAt,observed:!e.occurredAt}));
  const coverage=rangesUnion(sc.coverage||[]);
- const stop=Math.max(from,sc.endedAt||sc.estimatedEndedAt||Math.max(sc.lastLiveAt||0,coverage.at(-1)?.[1]||0));
+ const stop=Math.max(from,endpoint(sc).end||Math.max(sc.lastLiveAt||0,coverage.at(-1)?.[1]||0));
  const end=Math.max(stop,last('chats'),last('records'));
  const step=Math.max(([1,5,15,30].includes(+p.get('minutes'))?+p.get('minutes'):1),Math.ceil((end-from+1)/minute/3000))*minute;
  const bins=Array.from({length:Math.floor((end-from)/step)+1},(_,i)=>({at:from+i*step,to:Math.min(end,from+(i+1)*step-1),chats:0,speakers:0,yuan:0,records:0}));

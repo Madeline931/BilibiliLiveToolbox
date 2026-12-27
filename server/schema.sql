@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS scene_cache (
   sceneId TEXT NOT NULL,
   dictHash TEXT NOT NULL,
   sceneRev INTEGER NOT NULL,
-  cacheVer INTEGER NOT NULL DEFAULT 2,
+  cacheVer INTEGER NOT NULL DEFAULT 3,
   dataRev INTEGER NOT NULL DEFAULT 0,
   payload TEXT NOT NULL CHECK(json_valid(payload))
 );

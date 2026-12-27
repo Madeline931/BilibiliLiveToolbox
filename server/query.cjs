@@ -60,6 +60,14 @@ function scope(params, table, filters = true) {
     return { where: clauses.length ? ' WHERE ' + clauses.join(' AND ') : '', args };
 }
 
+function pageStatement(table,params){
+        const { where, args } = scope(params, table);
+        const asc = params.get('order') === 'asc';
+        const before = millis(params.get('before')), after = millis(params.get('after'));
+        const page = before || after ? (where ? ' AND ' : ' WHERE ') + (before ? '(time,key)<(?,?)' : '(time,key)>(?,?)') : '';
+        if (before || after) args.push(before || after, params.get(before ? 'beforeKey' : 'afterKey') || (before ? '\uffff' : ''));
+        return {sql:'SELECT payload FROM ' + table + where + page + ' ORDER BY time ' + (asc ? 'ASC,key ASC' : 'DESC,key DESC') + ' LIMIT ?',args};
+}
 class Queries {
     constructor(archive, options = {}) {
         this.archive = archive;
@@ -102,11 +110,7 @@ class Queries {
     }
 
     page(table, params) {
-        const { where, args } = scope(params, table);
-        const asc = params.get('order') === 'asc';
-        const before = millis(params.get('before')), after = millis(params.get('after'));
-        const page = before || after ? (where ? ' AND ' : ' WHERE ') + (before ? '(time,key)<(?,?)' : '(time,key)>(?,?)') : '';
-        if (before || after) args.push(before || after, params.get(before ? 'beforeKey' : 'afterKey') || (before ? '\uffff' : ''));
+        const {sql,args}=pageStatement(table,params);
         const rank = table === 'chats' ? params.get('rank') : null;
         const limit = pageSize(params);
         const budget = this.pageScanBudget;
@@ -114,7 +118,7 @@ class Queries {
         let visited = 0;
         let cursor = null;
         if (rank) { this.dictionary(); if (rank.startsWith('e:')) this.ranks(params); }
-        const statement = this.archive.sql('SELECT payload FROM ' + table + where + page + ' ORDER BY time ' + (asc ? 'ASC,key ASC' : 'DESC,key DESC') + ' LIMIT ?');
+        const statement = this.archive.sql(sql);
         for (const raw of statement.iterate(...args, rank ? budget + 1 : limit + 1)) {
             const row = dataOf(raw);
             if (items.length === limit || ++visited > budget) {
@@ -202,7 +206,7 @@ class Queries {
         if (!summaryOnly) {
             const mem = this.statsCache.get(statsKey);
             if (mem && mem.dict === dictHash && mem.mutVer === mutVer) {
-                if (mem.ver === scopeVer) {
+                if (mem.ver === scopeVer && (!active || Date.now()-mem.at < 10000)) {
                     this.emojiAliases = mem.aliases;
                     return mem.value;
                 }
@@ -221,7 +225,7 @@ class Queries {
             attempts++;
             const snapBefore = !summaryOnly ? this._sceneScopeVersion(room, sceneParam) : '';
             const { where, args } = scope(params, 'chats', false);
-            const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT CASE WHEN uid!='' THEN 'uid:'||uid WHEN user!='' THEN 'name:'||user END) AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
+            const count = this.archive.one("SELECT COUNT(*) AS total, COUNT(DISTINCT " + require('./analysis-common.cjs').identitySQL + ") AS uniqueUsers,COALESCE(SUM(guardLevel>0),0) AS guards,MAX(time) AS latest FROM chats" + where, ...args);
             const rec = this.archive.one("SELECT COUNT(*) AS records,COALESCE(SUM(kind='gift'),0) AS gifts,COALESCE(SUM(kind='guard'),0) AS guards,COALESCE(SUM(kind='sc'),0) AS sc,COALESCE(SUM(CASE WHEN kind='gift' THEN price ELSE 0 END),0) AS giftYuan,COALESCE(SUM(CASE WHEN kind='guard' THEN price ELSE 0 END),0) AS guardYuan,COALESCE(SUM(CASE WHEN kind='sc' THEN price ELSE 0 END),0) AS scYuan,MAX(time) AS latest FROM records" + where, ...args);
             rec.totalYuan = rec.giftYuan + rec.guardYuan + rec.scYuan;
             const latest = Math.max(count.latest || 0, rec.latest || 0) || null;
@@ -437,4 +441,4 @@ class Queries {
     }
 }
 
-module.exports = { Queries, emojiKey, csvValues, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };
+module.exports = { pageStatement, Queries, emojiKey, csvValues, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };
