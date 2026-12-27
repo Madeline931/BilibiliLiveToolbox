@@ -96,6 +96,7 @@
           <label>开始 <input id="history-from" type="datetime-local" autocomplete="off"></label>
           <label>结束 <input id="history-to" type="datetime-local" autocomplete="off"></label>
         </div>
+        <details id="rollup"><summary>全房间跨场合计</summary><button type="button" id="calculate-rollup">统计所选房间全部场次</button><p id="rollup-result" class="analysis-text" aria-live="polite"></p></details>
         <p id="coverage" class="muted">选择单场直播可查看采集覆盖率与标题历史。</p>
         <details id="scene-details" hidden><summary>标题记录与采集时段</summary><h3>标题记录</h3><ul id="title-history"></ul><h3>采集时段</h3><ul id="coverage-gaps"></ul></details>
       </section>
@@ -211,7 +212,12 @@
           <progress id="archive-progress" max="100" hidden></progress>
           <div id="archive-result"></div>
         </div>
-        <small class="muted" id="archive-location"></small>
+        <details id="storage-options"><summary>自动备份、存储审计与数据目录</summary>
+<div class="toolbar"><label>运行期间自动备份 <select id="period"><option value="0">关闭</option><option value="1">每小时</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="48">每两天</option><option value="168">每周</option></select></label><button id="save-period">保存周期</button><button id="audit">存储审计</button></div>
+<p class="muted">自动备份保留全部快照，请定期检查剩余空间。迁移或恢复只切换归档库，保留原目录及其备份。请先停止其他写入端，重启时执行。</p>
+<div class="toolbar"><input id="new-dir" aria-label="新目录" placeholder="尚不存在的新目录绝对路径"><button id="move-db">迁移到新目录</button><button id="restore-db">将所选备份恢复到新目录</button><button id="cancel-db">取消待执行操作</button></div>
+<p id="db-state" class="analysis-text"></p><p id="audit-output" class="analysis-text"></p></details>
+<small class="muted" id="archive-location"></small>
         <small class="muted">备份含弹幕和消费记录，不含登录凭据、配对令牌及尚未入库的消息。演练需额外预留约一份数据库的空间。</small>
       </article>
 

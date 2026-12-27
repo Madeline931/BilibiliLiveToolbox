@@ -28,7 +28,7 @@ test('161 dual stream: either arrival order, replay, local-local, preserve rich 
  const a=memory(t);a.push({chats:[dom('x'),dom('y',{time:now-6000}),dom('z',{time:now+1000})]});assert.equal(all(a).length,2);
 });
 test('161 old database migration coalesces existing rows on reopen',t=>{
- const dir=mkdtempSync(join(tmpdir(),'toolbox161-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const dir=mkdtempSync(join(tmpdir(),'toolbox161-'));t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const file=join(dir,'a.sqlite');let a=new Archive(file);
  for(const r of [dom('old'),ws('old')])a.run('INSERT INTO chats VALUES (?,?,?,?,?,?,?,?,?)',r.key,r.room,r.sceneId,r.time,r.uid,r.user,r.text,r.guardLevel,JSON.stringify(r));
  a.run("DELETE FROM metadata WHERE key='chat-dedup-161'");a.close();
@@ -60,7 +60,7 @@ test('161 coverage: initial gap, reconnect tolerance, active tail and historical
  const cross=q.stats(params({window:'10'}),now+86400000);assert.equal(cross.rankTo,now-10000);
 });
 test('161 UID resolves room and actual guard; MedalWall fallback; startup retry',async t=>{
- const dir=mkdtempSync(join(tmpdir(),'toolbox161-auth-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const dir=mkdtempSync(join(tmpdir(),'toolbox161-auth-'));t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const b=new Bilibili(dir);b.cookies={SESSDATA:'fixture'};
  let calls=[];b.data=async raw=>{const u=new URL(raw);calls.push(u);
  if(u.pathname.endsWith('room_id_by_uid')){assert.equal(u.searchParams.get('uid'),uid);return {room_id:Number(room)};}

@@ -138,16 +138,17 @@ function giftTidOf(key) {
 
 class Archive {
     constructor(filename, options = {}) {
-        this.db = new DatabaseSync(filename);
+        this.db = new DatabaseSync(filename,{readOnly:!!options.readOnly,timeout:5000});
         this.now = options.now || Date.now;
         const schema = isSea() ? getAsset('schema.sql', 'utf8') : readFileSync(join(__dirname, 'schema.sql'), 'utf8');
-        this.db.exec(schema);
+        if(options.readOnly)this.db.exec('PRAGMA query_only=ON');else this.db.exec(schema);
         this.statements = new Map();
         this.change = Number(this.one("SELECT value FROM metadata WHERE key='revision'").value);
         this.dataVersion = 0;
         this.mutationVersion = 0;
         this.roomVersions = new Map();
         this.roomsCache = null;
+        if(options.readOnly)return;
 
         if (!this.rows('PRAGMA table_info(monitored_rooms)').some(column => column.name === 'uid')) {
             this.atomic(() => {

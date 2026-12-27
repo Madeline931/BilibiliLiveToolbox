@@ -6,7 +6,7 @@ const {Archive}=require('../server/db.cjs'),{RoomManager,RoomWorker,POLL_INTERVA
 const {Bilibili}=require('../server/bilibili.cjs'),{Autostart,RUN_KEY,RUN_VALUE,startupCommand,registryValues}=require('../server/autostart.cjs'),{createApp}=require('../server/main.cjs');
 const NOW=1796259600000;
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function temp(t,prefix='toolbox165-'){const dir=fs.mkdtempSync(join(os.tmpdir(),prefix));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));return dir}
+function temp(t,prefix='toolbox165-'){const dir=fs.mkdtempSync(join(os.tmpdir(),prefix));t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:120}));return dir}
 const meta=(room,uid,live=false,start=NOW-1000,title='主播标题')=>({room,entered:room,uid,live,startedAt:live?start:0,title,anchorName:'主播'+uid});
 function setup(t,mock,rooms){
  const a=new Archive(':memory:'),clock={now:NOW,intervals:[],cleared:[]};
@@ -168,7 +168,7 @@ test('165 mock-only autostart quote-safe enable/disable, read, old path self-hea
 test('165 local API token, LAN 403, bootstrap and WS autostart event; no script settings/revision changes or real registry',async t=>{
  const f=fakeRegistry(),directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox165-api-'));
  const app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})},autostart:f.auto});
- t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true});});const base=await app.start(0);
+ t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});const base=await app.start(0);
  const request=async(path,method='GET',body,auth=true)=>{
   const r=await fetch(base+path,{method,headers:{'Content-Type':'application/json',...(auth?{'X-Toolbox-Token':app.token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});return {status:r.status,data:await r.json()};
  };

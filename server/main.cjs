@@ -62,8 +62,14 @@ function createApp(options = {}) {
     }
     const token = readFileSync(tokenPath, 'utf8').trim();
     if (!/^[a-f0-9]{64}$/.test(token)) throw Error('本地配对密钥文件格式错误');
-    const archive = new Archive(join(dataDir, 'archive.sqlite'));
-    const jobs = maintenance(dataDir);
+    const store=require('./storage.cjs').storage(dataDir);
+    const dbDir=store.activate();
+    const filename=join(dbDir,'archive.sqlite');
+    const archive=new Archive(filename);
+    const reader=require('./reader.cjs').reader(archive,filename);
+    const jobs = maintenance(dbDir);
+    const schedule=setInterval(()=>store.tick(jobs),60000);
+    schedule.unref();store.tick(jobs);
     const bilibili = options.bilibili || new Bilibili(dataDir);
     const queries = new Queries(archive);
     const websocket = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
@@ -231,6 +237,17 @@ function createApp(options = {}) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
         }
 
+        if(path==='/api/storage'){
+            if(!local)throw errorOf('仅限本机',403);
+            if(method==='POST'){
+                try { store.plan(await body(req)) } catch(e){throw errorOf(e.message,400)}
+            }
+            return reply(res,store.status());
+        }
+        if(path==='/api/audit'&&method==='GET'){
+            if(!local)throw errorOf('仅限本机',403);
+            return reply(res,await reader.run('audit',url.searchParams));
+        }
         if (path === '/api/archive-maintenance') {
             if (!local) throw errorOf('归档维护仅限本机',403);
             if (method === 'GET') return reply(res,jobs.status());
@@ -369,12 +386,13 @@ function createApp(options = {}) {
         const room = roomId(params.get('room'));
         if (room) params.set('room', archive.canonical(room));
         if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
-        if (method === 'GET' && path === '/api/stats') return reply(res, queries.stats(params));
-        if (method === 'GET' && path === '/api/chats') return reply(res, queries.page('chats', params));
-        if (method === 'GET' && path === '/api/records') return reply(res, queries.page('records', params));
+        if(method==='GET'&&path==='/api/aggregate')return reply(res,await reader.run('aggregate',params));
+        if(method==='GET'&&path==='/api/stats')return reply(res,await reader.run('stats',params));
+        if (method === 'GET' && path === '/api/chats') return reply(res, await reader.run('chats',params));
+        if (method === 'GET' && path === '/api/records') return reply(res, await reader.run('records',params));
         if (method === 'GET' && path === '/api/timeline') {
             if (!params.get('uid') && !params.get('name')) throw errorOf('请选择要查询的观众');
-            return reply(res, queries.timeline(params));
+            return reply(res, await reader.run('timeline',params));
         }
         if (method === 'GET' && path === '/api/export') {
             const table = params.get('type') === 'chats' ? 'chats' : 'records';
@@ -439,7 +457,7 @@ function createApp(options = {}) {
             for (const socket of lanSockets) socket.destroy();
             server.close();
             server.closeAllConnections();
-            archive.close();
+            clearInterval(schedule);reader.close();archive.close();
             return stopReport;
         }
     };
@@ -488,7 +506,8 @@ async function main() {
 }
 
 if (require.main === module || isSea()) {
-    if (process.argv.includes('--archive-task')) workerMain();
+    if(process.argv.includes('--reader'))require('./reader.cjs').worker();
+    else if (process.argv.includes('--archive-task')) workerMain();
     else void main();
 }
 module.exports = { createApp };

@@ -24,7 +24,7 @@ function mem(t){const a=new Archive(':memory:');t.after(()=>a.close());return a}
 function noRegistry(){return new Autostart({platform:'test',executor:()=>{throw Error('real registry prohibited')}})}
 async function appFixture(t,auto=noRegistry()){
  const directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-')),app=createApp({directory,autostart:auto,bilibili:{initialize:async()=>{},status:()=>({})}});
- t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true})});
+ t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120})});
  const base=await app.start(0);
  const request=async(path,body,auth=true)=>{
   const r=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json',...(auth?{'X-Toolbox-Token':app.token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -431,7 +431,7 @@ test('166 upower_ emote parsing, dual-source emote chat dedupe, legacy migration
   }finally{a.close();}
  }
  // 2. Legacy DB migration cleans upower_ prefix and merges existing duplicate :local: + :dmid: rows
- const dir=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-emote-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const dir=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-emote-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const dbPath=join(dir,'archive.sqlite');
  let a=new Archive(dbPath);
  try{
@@ -507,7 +507,7 @@ test('166 self-gift DOM/WS dedupe, userscript emote timeline & clean UID, deskto
   }finally{a.close();}
  }
  // 2. Legacy gift-dom-dedup-166 migration cleans existing duplicate DOM gift rows on reopen
- const dir=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-giftdom-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const dir=fs.mkdtempSync(join(os.tmpdir(),'toolbox166-giftdom-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const dbPath=join(dir,'archive.sqlite');
  let a=new Archive(dbPath);
  try{

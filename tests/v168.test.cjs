@@ -38,6 +38,8 @@ test('168 online backup includes uncheckpointed WAL commits and excludes in-flig
             assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode,'delete');
             assert.equal(a.one('SELECT text FROM chats').text,'uncommitted');
         }finally{db.close()}
+        // Windows can briefly retain a delete-pending .partial-shm.tmp.
+        for(let i=0;i<20 && fs.readdirSync(out).length>1;i++)await new Promise(r=>setTimeout(r,50));
         assert.deepEqual(fs.readdirSync(out),[result.file]);
     }finally{a.close()}
 });
@@ -55,6 +57,8 @@ test('168 exercise legacy migration twice without changing source or frozen file
     assert.equal(result.stats.revenue[0].yuan,12.34);
     assert.equal(result.diagnostics.orphans,0);
     assert.equal(hash(source),original);assert.equal(hash(file),frozen);
+    // Windows can briefly retain a delete-pending .partial-shm.tmp.
+    for(let i=0;i<20 && fs.readdirSync(out).length>1;i++)await new Promise(r=>setTimeout(r,50));
     assert.deepEqual(fs.readdirSync(out),[snap.file]);
 });
 test('168 failure never publishes a partial snapshot; arbitrary paths and nonarchives are rejected',async t=>{

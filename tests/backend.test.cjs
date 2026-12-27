@@ -24,7 +24,7 @@ const record = (kind, id, props = {}) => ({ key: room + '|' + kind + '|' + id, r
     uid: '123', user: '观众', kind, text: '测试礼物', price: 30, coinType: 'gold', quantity: 1, ...props });
 function temp(t) {
     const dir = mkdtempSync(join(tmpdir(), 'toolbox-test-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    t.after(() => rmSync(dir, { recursive: true, force: true,maxRetries:8,retryDelay:120}));
     return dir;
 }
 function memory(t) { const a = new Archive(':memory:'); t.after(() => a.close()); return a; }
@@ -183,7 +183,7 @@ test('real HTTP, static assets, API auth/CORS, WebSocket ticket, exports, restar
     const base=await app.start(0);
     const headers={'X-Toolbox-Token':app.token,'Content-Type':'application/json'};
     const api=(path,opts={})=>fetch(base+path,{headers,...opts});
-    t.after(()=>{app?.close();rmSync(directory,{recursive:true,force:true});});
+    t.after(()=>{app?.close();rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});
     assert.equal((await fetch(base+'/api/bootstrap')).status,401);
     assert.equal((await fetch(base+'/api/bootstrap',{headers:{...headers,Origin:'https://example.com'}})).status,403);
     assert.equal((await fetch(base+'/api/sync/status',{headers:{...headers,Origin:'https://live.bilibili.com'}})).headers.get('Access-Control-Allow-Origin'),'https://live.bilibili.com');

@@ -15,7 +15,7 @@ function memory(t){const a=new Archive(':memory:');t.after(()=>a.close());return
 function removeFixture(t,a,spec,backup=null){const plan=a.previewDeletion(spec);return a.deleteHistory({...spec,cutoffTime:plan.cutoffTime},plan.counts,backup)}
 async function appFixture(t){
  const directory=temp(),app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})}});
- t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true})});
+ t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120})});
  const base=await app.start(0);
  const request=async(path,body,header=true)=>{
   const res=await fetch(base+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json',...(header?{'X-Toolbox-Token':app.token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -74,7 +74,7 @@ test('163 backup failure and stale preview leave archive, aliases, revision inta
  assert.equal((await confirm(request,bulk,false)).status,409);assert.equal(n(a,'chats'),2);
 });
 test('163 single local/dmid alias, unknown DOM fallback, late room alias and durable reopen',async t=>{
- const directory=temp();t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ const directory=temp();t.after(()=>fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const file=join(directory,'archive.sqlite');let a=new Archive(file);
  const d=chat('original'),l={...d,key:room+':local:original',id:'',time:d.time+100};
  try{
@@ -133,7 +133,7 @@ test('163 collection display normalization preserves identity and historical dat
  let csv='';await q.export('chats',p({rank:'e:'+emojiKey(es[0])}),new Writable({write(c,e,cb){csv+=c.toString();cb()}}));assert.equal(csv.trim().split('\r\n').length,2);assert.ok(csv.includes('"盯"'));
 });
 test('163 guard response variants and MedalWall viewer identity',async t=>{
- const d=temp();t.after(()=>fs.rmSync(d,{recursive:true,force:true}));
+ const d=temp();t.after(()=>fs.rmSync(d,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const b=new Bilibili(d);b.cookies={SESSDATA:'mock',DedeUserID:'555'};b.account={uid:'999'};
  b.data=async raw=>{const u=new URL(raw);
   if(u.pathname.endsWith('getInfoByUser'))return {info:{guard_level:2},medal:{curr_weared:{target_id:'888',level:30}}};
@@ -166,7 +166,7 @@ test('163 real generated bridge: desktop deletion, offline outbox, replay/migrat
     const directory=mkdtempSync(join(tmpdir(),'toolbox-bridge-'));
     const app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})}});
     const base=await app.start(0), port=Number(new URL(base).port);
-    t.after(()=>{app.close();rmSync(directory,{recursive:true,force:true});});
+    t.after(()=>{app.close();rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});
     const indexedDB=new IDBFactory();
     const old=indexedDB.open('bili-toolbox-live-records',2);
     old.onupgradeneeded=()=>{

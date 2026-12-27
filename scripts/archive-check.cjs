@@ -8,7 +8,8 @@ async function main(){
     const action=args[0]||'all';
     if(!['all','backup','check','rehearse'].includes(action))throw Error('请选择 all、backup、check 或 rehearse');
     if (!args[1] && !process.env.LOCALAPPDATA) throw Error('请指定源数据库文件');
-    const source=path.resolve(args[1]||path.join(process.env.LOCALAPPDATA,'BilibiliLiveToolbox','archive.sqlite'));
+    const home=path.join(process.env.LOCALAPPDATA||'.','BilibiliLiveToolbox');
+    const source=path.resolve(args[1]||path.join(require('../server/storage.cjs').storage(home).status().dir,'archive.sqlite'));
     const existing=action==='check'||action==='rehearse';
     const dir=existing?path.dirname(source):path.resolve(args[2]||path.join(path.dirname(source),'archive-backups'));
     console.log('来源',source,'\n备份目录',dir);

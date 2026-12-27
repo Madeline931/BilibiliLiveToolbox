@@ -295,6 +295,16 @@ function liveScope() {
         node('small', {}, room ? notes.filter(Boolean).join(' · ') : '直播数据将在开始监测后显示'));
     return room;
 }
+setInterval(()=>{if(state.tab==='live'&&!state.paused&&!document.hidden&&livePages.size)void refreshLive(true).catch(fail)},30000);
+const livePages=new Map();
+async function deltaPage(table,params,reset,epoch){
+    const scope=JSON.stringify(params),old=livePages.get(table);
+    const top=!reset&&old?.scope===scope&&Date.now()-old.synced<30000&&old.items[0];
+    const data=await api(url('/api/'+table,top?{...params,after:top.time,afterKey:top.key}:params));
+    const items=top?[...new Map([...data.items,...old.items].map(v=>[v.key,v])).values()].slice(0,params.limit):data.items;
+    if(epoch===state.liveEpoch)livePages.set(table,{scope,items,synced:top?old.synced:Date.now()});
+    return {items};
+}
 async function refreshLive(force = false) {
     const room = liveScope();
     if (state.paused && !force) return;
@@ -308,8 +318,8 @@ async function refreshLive(force = false) {
     const q = $('live-q').value.trim();
     const common = { room: room.room, scene: room.sceneId, q };
     const [chat, records, summary] = await Promise.all([
-        api(url('/api/chats', { ...common, guard: $('live-guard').value, limit: 1000 })),
-        api(url('/api/records', { ...common, kind: state.kind, ...limits('live'), limit: 100 })),
+        deltaPage('chats',{ ...common, guard: $('live-guard').value, limit: 1000 },force,epoch),
+        deltaPage('records',{ ...common, kind: state.kind, ...limits('live'), limit: 100 },force,epoch),
         state.paused&&!force?Promise.resolve(null):api(url('/api/stats',{room:room.room,scene:room.sceneId,summary:1}))
     ]);
     if (epoch !== state.liveEpoch || state.tab !== 'live' || state.paused && !force) return;
@@ -698,7 +708,7 @@ for(const action of ['backup','check','rehearse']){
 function chooseTab(tab) {
     state.tab = tab;
     clearTimeout(archiveTimer);
-    if(tab==='settings'&&state.local)void archivePanel();
+    if(tab==='settings'&&state.local){void archivePanel();void storagePanel().catch(fail)}
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
     for (const button of selectAll('.nav')) {
         const active = button.dataset.tab === tab;
@@ -755,7 +765,7 @@ async function connectEvents() {
                     scheduleRefresh(directEndedHit ? 1200 : 5000, directEndedHit);
                 }
             }
-            if(message.type==='deletions')void refreshDeletionViews().catch(fail);
+            if(message.type==='deletions'){livePages.clear();void refreshDeletionViews().catch(fail);}
             if(message.type==='autostart'&&state.local)void refreshAutostart().catch(fail);
             if(message.type==='account'&&state.local)void api('/api/account').then(value=>{state.account=value;showAccount();}).catch(fail);
             if (message.type === 'events') {
@@ -801,6 +811,36 @@ function bindForm(id, handler) {
 function action(id, handler, type = 'click') {
     $(id).addEventListener(type, () => Promise.resolve().then(handler).catch(fail));
 }
+async function storagePanel(body){
+    const data=await api('/api/storage',body?{body,method:'POST'}:{});
+    $('period').value=String(data.hours);
+    t('db-state',['当前归档目录  '+data.dir,data.previous&&'上次目录  '+data.previous,data.error,data.lastAutoError,
+      data.pending&&(data.pending.file?'待恢复 '+data.pending.file:'待迁移')+' → '+data.pending.target].filter(Boolean).join('\n'));
+}
+action('save-period',()=>storagePanel({action:'schedule',hours:Number($('period').value)}));
+action('cancel-db',()=>storagePanel({action:'cancel'}));
+for(const mode of ['move','restore'])action(mode+'-db',()=>{
+    const target=$('new-dir').value.trim(),file=$('archive-file').value;
+    if(!target||mode==='restore'&&!file)throw Error('请填写新目录，恢复时需选择备份');
+    if(confirm('下次启动时'+(mode==='restore'?'从 '+file+' 恢复，较新的记录只保留在原库':'迁移当前归档')+'。切换到 '+target+'？'))
+        return storagePanel({action:mode,target,file,confirm:true});
+});
+action('audit',async()=>{
+    t('audit-output','正在核对索引和查询计划…');
+    const d=await api('/api/audit');
+    const size=x=>x==null?'未知':(x/1048576).toFixed(2)+' MiB';
+    t('audit-output',['总计 '+size(d.bytes)+' · 空闲 '+size(d.free)+' · '+d.method,
+      ...d.objects.map(x=>x.name+'   '+size(x.bytes)),...d.plans.map(x=>x.ms+' ms  '+x.plan.join(' / '))].join('\n'));
+});
+action('calculate-rollup',async()=>{
+    const room=state.historyRoom;
+    if(!room)throw Error('请先选择房间');
+    t('rollup-result','正在合并全部场次…');
+    const r=await api(url('/api/aggregate',{room}));
+    t('rollup-result',['房间 '+room+' · '+r.scenes+' 场 · '+r.total+' 条弹幕 · 发言身份 '+r.uniqueUsers+'（其中昵称估计 '+r.estimated+'）',
+      '全量词频前 20  '+r.wordRank.map(x=>x.word+' ×'+x.count).join('  '),
+      '全量表情前 20  '+r.emojiRank.map(x=>x.name+' ×'+x.count).join('  ')].join('\n'));
+});
 function resetRank() {
     state.rank = '';
     $('clear-rank').hidden = true;
@@ -914,6 +954,7 @@ for (const button of selectAll('#live-kind button')) button.addEventListener('cl
 });
 action('history-room', () => {
     state.historyRoom = $('history-room').value;
+    t('rollup-result','');
     state.scene = '';
     resetRank();
     return loadScenes();

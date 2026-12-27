@@ -1,4 +1,7 @@
 *{box-sizing:border-box}
+.analysis-text {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.85;font-variant-numeric:tabular-nums}
+#storage-options summary,#rollup summary{cursor:pointer;font-weight:600;margin:12px 0}
+#new-dir{min-width:220px;flex:1}
 :root{
   color-scheme:light;
   --bg:#f4f6fb;

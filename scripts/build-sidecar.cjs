@@ -47,12 +47,12 @@ async function main() {
                 build.onResolve({filter:/.*/},args=>{
                     if(isBuiltin(args.path)||['bufferutil','utf-8-validate'].includes(args.path))
                         return {path:args.path,external:true};
-                    const file=(args.importer?createRequire(args.importer):load).resolve(args.path);
+                    const file=(args.importer?createRequire(path.resolve(project,args.importer)):load).resolve(args.path);
                     if(!file.startsWith(project+path.sep))throw Error('Dependency outside project: '+file);
-                    return {path:file,namespace:'project'};
+                    return {path:path.relative(project,file),namespace:'project'};
                 });
                 build.onLoad({filter:/.*/,namespace:'project'},args=>({
-                    contents:fs.readFileSync(args.path,'utf8'),loader:args.path.endsWith('.json')?'json':'js'
+                    contents:fs.readFileSync(path.resolve(project,args.path),'utf8'),loader:args.path.endsWith('.json')?'json':'js'
                 }));
             }}]
         });
@@ -65,8 +65,8 @@ async function main() {
     assets['schema.sql'] = path.join(project, 'server', 'schema.sql');
     if (nativeSea) {
         const candidate=path.join(stage,'toolbox-server.exe');
-        fs.writeFileSync(config, JSON.stringify({main:bundled,output:candidate,assets,disableExperimentalSEAWarning:true}));
-        execFileSync(process.execPath, ['--build-sea='+config], {stdio:'inherit'});
+        fs.writeFileSync(config, JSON.stringify({main:'server.cjs',output:candidate,assets,disableExperimentalSEAWarning:true}));
+        execFileSync(process.execPath, ['--build-sea='+config], {stdio:'inherit',cwd:stage});
         fs.mkdirSync(path.dirname(executable),{recursive:true});
         fs.copyFileSync(candidate,executable);
         console.log('Built '+executable+' ('+fs.statSync(executable).size+' bytes)');

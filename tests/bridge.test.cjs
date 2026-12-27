@@ -16,7 +16,7 @@ test('patched v2 IndexedDB upgrades without loss, offline queue survives reload,
     const directory=mkdtempSync(join(tmpdir(),'toolbox-bridge-'));
     const app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})}});
     const base=await app.start(0), port=Number(new URL(base).port);
-    t.after(()=>{app.close();rmSync(directory,{recursive:true,force:true});});
+    t.after(()=>{app.close();rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});
     const indexedDB=new IDBFactory();
     const old=indexedDB.open('bili-toolbox-live-records',2);
     old.onupgradeneeded=()=>{

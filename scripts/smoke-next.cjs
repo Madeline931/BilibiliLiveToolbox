@@ -1,0 +1,38 @@
+'use strict';
+const fs=require('node:fs'), path=require('node:path'),assert=require('node:assert/strict'),net=require('node:net'),{spawn}=require('node:child_process');
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+(async()=>{
+ const data=fs.mkdtempSync(path.join(require('os').tmpdir(),'blt-smoke-'));
+ const version=require('../package.json').version;
+ const {Archive}=require('../server/db.cjs');
+ const a=new Archive(path.join(data,'archive.sqlite'));
+ const room='30001',startedAt=Date.UTC(2026,10,1),id=room+':'+startedAt;
+ a.push({scenes:[{room,id,startedAt,lastLiveAt:startedAt+40000,endedAt:startedAt+50000,coverage:[[startedAt,startedAt+30000]]}],chats:[{room,sceneId:id,time:startedAt+100,user:'测试',uid:'123',text:'演示',key:room+':dmid:1'}]});a.close();
+ const port=await new Promise(resolve=>{const server=net.createServer();server.listen(0,'127.0.0.1',()=>{const p=server.address().port;server.close(()=>resolve(p))})});
+ const cp=spawn(path.resolve('src-tauri/binaries/toolbox-server-x86_64-pc-windows-msvc.exe'),['--parent-stdin'],{windowsHide:true,env:{...process.env,TOOLBOX_APP_EXE:'',TOOLBOX_PORT:String(port),TOOLBOX_DATA_DIR:data},stdio:['pipe','pipe','pipe']});
+ try{
+ let ready=false;cp.stdout.on('data',d=>{if(d.toString().includes('TOOLBOX_READY'))ready=true});cp.stderr.on('data',d=>console.error(d.toString().slice(0,350)));
+ for(let i=0;i<100&&!ready&&cp.exitCode===null;i++)await wait(100);
+ assert.ok(ready);
+ const base='http://127.0.0.1:'+port;
+ console.log(await (await fetch(base+'/api/health')).json());
+ const token=fs.readFileSync(path.join(data,'sync-token'),'utf8').trim();
+ const call=async(body)=>{const r=await fetch(base+'/api/archive-maintenance',{method:body?'POST':'GET',headers:{'Content-Type':'application/json','X-Toolbox-Token':token},body:body?JSON.stringify(body):undefined});if(!r.ok)throw Error(await r.text());return r.json()};
+ const get=async route=>{const res=await fetch(base+'/api/'+route,{headers:{'X-Toolbox-Token':token}});if(!res.ok)throw Error(await res.text());return res.json()};
+ assert.equal((await get('health')).version,version);
+ assert.equal((await get('aggregate?room='+room)).total,1);
+ assert.equal((await get('stats?room='+room+'&scene='+id)).total,1);
+ assert.equal((await get('chats?room='+room)).items.length,1);
+ assert.ok((await get('audit')).objects.length);
+ assert.equal((await get('storage')).hours,0);
+ console.log('reader and storage OK');
+ let file;
+ for(const action of ['backup','check','rehearse']){
+   let status=await call({action,file});
+   for(let j=0;j<150&&status.task.state==='running';j++){await wait(100);status=await call()}
+   console.log(action,status.task.state,status.task.error||'',status.task.result?.integrity,status.task.result?.opens);
+   assert.equal(status.task.state,'done');file=status.backups[0].file;
+ }
+ }finally{cp.stdin.end();await wait(600);if(cp.exitCode===null)cp.kill();else fs.rmSync(data,{recursive:true,force:true,maxRetries:5})}
+})().catch(e=>{console.error(e);process.exitCode=1})
+

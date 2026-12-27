@@ -73,7 +73,7 @@ test('164 distinct order IDs, same command, exact-price mismatch, masked names, 
  }finally{a.close();}
 });
 test('164 one-time historical migration, accurate revenue, no user tombstones and old alias replay after reopen',async t=>{
- const dir=fs.mkdtempSync(join(os.tmpdir(),'toolbox164-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const dir=fs.mkdtempSync(join(os.tmpdir(),'toolbox164-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:8,retryDelay:120}));
  const file=join(dir,'archive.sqlite'),legacy=[guard(commands[0],now-10000),guard(commands[1],now-5000),order(guard(commands[2],now),'migrated')];
  let a=new Archive(file);
  try{
@@ -124,7 +124,7 @@ test('164 short/long room mapping retains old guard aliases after canonicalizati
 test('164 anchor history DELETE: room, UID, all, invalid input, token and LAN permissions, archive isolation',async t=>{
  const directory=fs.mkdtempSync(join(os.tmpdir(),'toolbox164-api-'));
  const app=createApp({directory,bilibili:{initialize:async()=>{},status:()=>({})}});
- t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true});});
+ t.after(()=>{app.close();fs.rmSync(directory,{recursive:true,force:true,maxRetries:8,retryDelay:120});});
  const base=await app.start(0),a=app.archive;
  a.watch({entered:alias,room,uid:'888',anchorName:'主播'},false);
  a.remember({room:'777',uid:'999',anchorName:'另一主播'});a.remember({uid:'111',anchorName:'无房间'});
