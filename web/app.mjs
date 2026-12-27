@@ -328,6 +328,72 @@ async function refreshLive(force = false) {
     feed('live-records',records.items,'当前筛选条件下暂无记录。','replace',JSON.stringify([common,state.kind,limits('live')]));
 }
 
+let replayEpoch=0,monthEpoch=0;
+const beijing=t=>new Date(t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+function localInput(ms){
+    const d=new Date(ms);
+    return new Date(ms-d.getTimezoneOffset()*60000).toISOString().slice(0,23);
+}
+async function jumpBin(b,kind){
+    $('history-window').value='custom';$('history-dates').hidden=false;
+    $('history-from').value=localInput(b.at);$('history-to').value=localInput(b.to);
+    resetRank();$('history-q').value='';$('history-kind').value=kind;
+    fillAmounts('history-amount',kind);$('history-amount').hidden=kind==='chats';
+    await refreshHistory();
+    $('archive-feed').scrollIntoView({block:'nearest'});
+}
+async function loadCalendar(){
+    const room=state.historyRoom,month=$('recap-month').value,epoch=++monthEpoch;
+    $('heatmap').replaceChildren();$('day-scenes').replaceChildren();
+    if(!room||!month)return;
+    const {days}=await api(url('/api/calendar',{room,month}));
+    if(epoch!==monthEpoch||room!==state.historyRoom)return;
+    const max=Math.max(1,...days.map(x=>x.chats));
+    const tiles=days.map((d,i)=>{
+        const desc=d.day+' · '+d.chats+' 条 · '+money.format(d.yuan);
+        const button=node('button',{title:desc,'aria-label':desc,onClick:()=>{
+            const options=d.ids.map(id=>state.historyScenes.find(s=>s.id===id)).filter(Boolean);
+            $('day-scenes').replaceChildren(node('span',{},desc),...options.map(s=>node('button',{onClick:()=>{
+                $('history-scene').value=s.id;
+                $('history-scene').dispatchEvent(new Event('change'));
+            }},sceneLabel(s))));
+        }},String(i+1),node('small',{},d.chats?d.chats.toLocaleString():d.ids.length?'开播':'·'));
+        if(!i)button.style.gridColumnStart=String((new Date(month+'-01T00:00:00Z').getUTCDay()+6)%7+1);
+        button.disabled=!d.ids.length&&!d.chats&&!d.yuan;
+        button.style.backgroundColor='color-mix(in srgb,var(--blue) '+Math.round(55*Math.sqrt(d.chats/max))+'%,var(--card))';
+        return button;
+    });
+    $('heatmap').replaceChildren(...Array.from('一二三四五六日',x=>node('small',{},x)),...tiles);
+}
+async function loadReplay(){
+    const room=state.historyRoom,scene=state.scene,epoch=++replayEpoch;
+    const enabled=room&&scene&&scene!=='unassigned';
+    $('replay-panel').hidden=!enabled;
+    for(const id of ['bin-focus','highlights','recap-events','replay-strip','recap-meta'])$(id).replaceChildren();
+    if(!enabled)return;
+    const d=await api(url('/api/replay',{room,scene,minutes:$('recap-step').value}));
+    if(epoch!==replayEpoch||state.scene!==scene||room!==state.historyRoom)return;
+    const maxC=Math.max(1,...d.bins.map(x=>x.chats)),maxY=Math.max(.0001,...d.bins.map(x=>x.yuan));
+    const desc=b=>beijing(b.at)+' — '+beijing(b.to)+' · '+b.chats+' 条弹幕 · 发言 '+b.speakers+' 人（缺 UID 按昵称估计） · '+money.format(b.yuan)+' · 采集空档 '+(b.gapMs/1000)+' 秒';
+    const bar=value=>{const n=node('i');n.style.height=value*100+'%';return n};
+    t('recap-meta',d.step/60000+' 分钟一格 · 粉色弹幕、蓝色营收分别按峰值缩放 · 黄线空档、红线停播 · 点柱查看明细。开播前 '+d.early+' 条未绘入。');
+    const bins=d.bins.map(b=>{
+        const title=desc(b),btn=node('button',{class:'bin'+(b.offlineMs?' off':b.gapMs?' gap':''),title,'aria-label':title,onClick:()=>jumpBin(b,b.chats?'chats':'records').catch(fail)},bar(b.chats/maxC),bar(b.yuan/maxY));
+        for(const event of ['mouseenter','focus'])btn.addEventListener(event,()=>t('bin-focus',title));
+        return btn;
+    });
+    $('replay-strip').replaceChildren(...bins);
+    t('bin-focus',desc(d.bins[0]));
+    $('highlights').replaceChildren(node('strong',{},'局部峰值'),...d.peaks.map(({i,metric})=>{
+        const b=d.bins[i],chat=metric==='chats';
+        return node('button',{title:desc(b),onClick:()=>jumpBin(b,chat?'chats':'records').catch(fail)},beijing(b.at).split(' ').at(-1)+' · '+(chat?b.chats+' 条':money.format(b.yuan)));
+    }));
+    const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
+    const spans=(label,list)=>list.map(([a,b])=>label+'  '+beijing(a)+' — '+beijing(b));
+    t('recap-events',[...spans('采集空档',d.gaps),...spans('停播',d.offline),...d.events.map(e=>beijing(e.at)+(e.observed?'（观察时间）':' ')+(types[e.type]||e.type))].join('\n')||'无已记录事件');
+}
+action('recap-month',loadCalendar,'change');
+action('recap-step',loadReplay,'change');
 function sceneLabel(scene){
     const fmt=(v,date=true)=>{const d=new Date(v);const pad=n=>String(n).padStart(2,'0');return (date?d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+' ':'')+timeOnly(v);};
     const sameDay=v=>new Date(scene.startedAt).toDateString()===new Date(v).toDateString();
@@ -350,6 +416,9 @@ async function loadScenes() {
         sceneLabel(scene))),
         ...(expectedRoom ? [opt('unassigned', '未归入场次')] : []));
     menu.value = state.scene;
+    $('recap').hidden=!expectedRoom;
+    $('recap-month').value=new Date((scenes[0]?.startedAt||Date.now())+28800000).toISOString().slice(0,7);
+    void loadCalendar().catch(fail);
     updateDeleteAvailability();
     await refreshHistory();
 }
@@ -413,6 +482,7 @@ function renderStats(data, scopeKey) {
 }
 async function refreshHistory(updateFeed=true) {
     updateDeleteAvailability();
+    if(updateFeed)void loadReplay().catch(fail);
     const epoch = ++state.historyEpoch;
     const params = historyParams();
     const data = await api(url('/api/stats', params));
@@ -961,6 +1031,7 @@ action('history-room', () => {
 }, 'change');
 action('history-scene', () => {
     state.scene = $('history-scene').value;
+    $('history-window').value='all';$('history-dates').hidden=true;
     resetRank();
     return refreshHistory();
 }, 'change');

@@ -779,3 +779,16 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
 .archive-feedback{padding:12px 14px;border:1px solid var(--line);background:var(--card);border-radius:12px;overflow-wrap:anywhere}
 .archive-feedback progress{display:block;width:100%;height:8px;margin-top:10px;accent-color:var(--accent)}
 #archive-result:not(:empty){line-height:1.7;margin-top:6px;font-size:.9rem;white-space:pre-line}
+
+.report{padding:18px;min-width:0;margin:12px 0}.report h2{font-size:16px;margin:10px 0}
+.heatmap{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;text-align:center;color:var(--muted)}
+.heatmap button{min-width:0;border:1px solid var(--line);padding:5px;display:grid;gap:2px;font-variant-numeric:tabular-nums}
+.heatmap small{font-size:11px;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.heatmap button:disabled{opacity:.55}
+.replay-strip{height:155px;display:flex;align-items:stretch;overflow-x:auto;gap:2px;border-bottom:1px solid var(--line)}
+.replay-strip .bin{position:relative;display:flex;align-items:flex-end;flex:1 0 12px;min-width:12px;padding:0;border:0;border-radius:3px;background:var(--track);overflow:hidden}
+.bin i{flex:1;display:block}.bin i:first-child{background:var(--pink)}.bin i:last-child{background:var(--blue)}
+.bin.gap{border-top:5px dotted var(--gold)}.bin.off{border-top:5px solid var(--danger)}
+.bin:hover,.bin:focus{outline:2px solid var(--accent);outline-offset:-2px}
+.report .toolbar{flex-wrap:wrap;margin-top:10px}
+.report summary{cursor:pointer;padding:10px 0}

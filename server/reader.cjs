@@ -17,6 +17,7 @@ function execute(filename,kind,query,mutationVersion,send){
     case 'timeline':return q.timeline(p);
     case 'records':case 'chats':return q.page(kind,p);
     case 'aggregate':return insights.aggregate(q,p);
+    case 'replay':case 'calendar':return require('./replay.cjs')[kind](a,p);
     case 'audit':return insights.audit(a);
     default:throw Error('未知查询');
    }

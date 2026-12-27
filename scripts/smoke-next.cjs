@@ -26,6 +26,9 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
  assert.ok((await get('audit')).objects.length);
  assert.equal((await get('storage')).hours,0);
  console.log('reader and storage OK');
+ assert.equal((await get('replay?room='+room+'&scene='+id)).bins[0].chats,1);
+ assert.equal((await get('calendar?room='+room+'&month=2026-11')).days[0].chats,1);
+ console.log('replay and calendar OK');
  let file;
  for(const action of ['backup','check','rehearse']){
    let status=await call({action,file});

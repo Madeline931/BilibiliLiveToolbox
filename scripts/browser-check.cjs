@@ -15,6 +15,10 @@ async function exercise(){
    await wait(()=>el('history-scene').options.length>=3,'scenes');
    el('rollup').open=true;el('calculate-rollup').click();
    await wait(()=>el('rollup-result').textContent.includes('2 条弹幕'),'aggregate');
+   choose('history-scene',el('history-scene').options[1].value);
+   await wait(()=>el('replay-strip').children.length>0,'strip');
+   el('replay-strip').children[0].click();
+   await wait(()=>el('history-window').value==='custom','bucket filter');
    // next-version-ui
    await fetch('/__verdict?ok');
  }catch(e){await fetch('/__verdict?'+encodeURIComponent(e.message))}

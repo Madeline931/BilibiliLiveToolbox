@@ -21,3 +21,14 @@ test('170 rendered cross-scene output and storage audit use the selected room',a
  await events['calculate-rollup']();assert.match($('rollup-result').textContent,/2 条弹幕/);
  await events.audit();assert.match($('audit-output').textContent,/chats_room/);
 });
+test('180 calendar selection, buckets, focus and peak click update feed filter',async t=>{
+ const ctx=fixture(t);
+ const {$,loadCalendar,loadReplay}=mount(ctx,'let replayEpoch','function sceneLabel','loadCalendar,loadReplay');
+ $('recap-month').value='2026-12';await loadCalendar();
+ $('heatmap').children[12].onClick();assert.equal($('day-scenes').children.length,2);
+ $('recap-step').value='1';await loadReplay();
+ $('replay-strip').children[0].focus();assert.match($('bin-focus').textContent,/发言 1 人/);
+ await $('highlights').children[1].onClick();
+ assert.equal($('history-window').value,'custom');assert.equal(new Date($('history-from').value).getTime(),ctx.start);
+ assert.equal(new Date($('history-to').value).getTime(),ctx.start+59999);
+});

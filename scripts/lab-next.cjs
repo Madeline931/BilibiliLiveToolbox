@@ -17,6 +17,10 @@ async function main(){
    report[phase]={ms:+(performance.now()-start).toFixed(2),messages:result.total,people:result.uniqueUsers,hits:result.cached};
    assert.equal(result.total,expected.n);assert.equal(result.uniqueUsers,expected.people);
  }
+ const scene=a.one("SELECT id FROM scenes WHERE room='200000' ORDER BY startedAt LIMIT 1").id;
+ const startReplay=performance.now(),replay=await r.run('replay',new URLSearchParams({room:'200000',scene}));
+ report.replay={ms:performance.now()-startReplay,bins:replay.bins.length,chats:replay.bins.reduce((n,b)=>n+b.chats,0)};
+ assert.equal(report.replay.chats,3999);
  // Extra version-specific checks
  report.before=a.one('SELECT count(*) n,round(sum(price),2) revenue FROM records');
  }finally{r.close();a.close()}
