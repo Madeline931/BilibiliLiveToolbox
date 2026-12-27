@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站综合增强控制面板（表情 · 点赞 · 弹幕统计 · 礼物SC · 活动提醒）
 // @namespace    bilibili.toolbox.scriptcat
-// @version      1.9.4
+// @version      1.9.5
 // @description  整合B站粉丝团/充电表情增强、直播自动点赞、弹幕实时统计导出、礼物与SC本地历史记录、红包与抽奖活动提醒的统一控制面板（粉蓝毛玻璃UI，亮暗主题，参数实时生效）。
 // @author       Merged & Redesigned (大D老师 / Yiero / emote-lab)
 // @match        https://www.bilibili.com/*

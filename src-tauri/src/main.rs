@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod startup;
+mod launch;
+use launch::{BrowserFallback,Event};
 #[cfg(feature="isolated-preview")]
 mod preview;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -108,7 +110,17 @@ mod single {
         signaled
     }
 }
-type Backend = Mutex<Option<Child>>;
+#[derive(Default)]
+struct Sidecar {
+    child: Option<Child>,
+    closing: bool,
+}
+type Backend = Arc<Mutex<Sidecar>>;
+enum Notice { Progress(String), Ready, Failed(String) }
+
+fn fallback(gate: &BrowserFallback, event: Event) {
+    if gate.update(event) && health() { browser(); }
+}
 
 fn browser() {
     #[cfg(windows)]
@@ -173,9 +185,14 @@ fn main() {
                 eprintln!("Preview startup failed: {err}"); 1
             }));
         }
-        let probe=std::net::TcpListener::bind(("127.0.0.1",0)).expect("localhost");
-        let port=probe.local_addr().expect("local port").port();
-        if port==65535 {return;}
+        let (_probe,port)=launch::reserve(|| {
+            let socket=std::net::TcpListener::bind(("127.0.0.1",0))?;
+            let port=socket.local_addr()?.port();
+            Ok((socket,port))
+        }).unwrap_or_else(|e| {
+            eprintln!("Preview port unavailable: {e}");
+            std::process::exit(73);
+        });
         let tmp=PathBuf::from(std::env::var_os("BLT_PREVIEW_PROFILE").expect("preview profile"));
         if !tmp.is_absolute() || !tmp.is_dir() {return;}
         std::env::set_var("TOOLBOX_PORT",port.to_string());
@@ -188,7 +205,7 @@ fn main() {
     if let Ok(raw)=std::env::var("TOOLBOX_PORT"){if raw.parse::<u16>().ok().filter(|p|*p>=1024&&*p<65535).is_none(){eprintln!("Invalid TOOLBOX_PORT (1024–65534)");return;}}
 
     let app = tauri::Builder::default()
-        .manage(Backend::new(None))
+        .manage(Backend::default())
         .manage(AtomicBool::new(false))
         .setup(move |app| {
             let backend_ready=Arc::new(AtomicBool::new(false));
@@ -258,6 +275,25 @@ fn main() {
             }
             let silent_effective=silent&&app.state::<AtomicBool>().load(Ordering::Relaxed);
 
+            let backend=Arc::clone(&*app.state::<Backend>());
+            let (notices,updates)=std::sync::mpsc::channel::<Notice>();
+            let gate=Arc::new(BrowserFallback::new(silent_effective));
+            app.manage(gate.clone());
+            let (deadline_cancel,deadline)=std::sync::mpsc::channel::<()>();
+            #[cfg(not(feature="isolated-preview"))]
+            {
+                // No window handle is needed to collect, migrate or accept IPC.
+                spawn_backend(backend,backend_ready,notices,gate.clone());
+                let observer=gate.clone();
+                std::thread::spawn(move||{
+                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout)=
+                        deadline.recv_timeout(Duration::from_secs(45)){
+                        fallback(&observer,Event::TimedOut);
+                    }
+                });
+            }
+            #[cfg(feature="isolated-preview")]
+            drop(deadline);
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("loading.html".into()))
                 .title(if cfg!(feature="isolated-preview") {"直播工具箱 · 隔离预览"} else {"B 站直播工具箱"})
                 .visible(!silent_effective)
@@ -288,62 +324,34 @@ fn main() {
             };
             #[cfg(all(windows, not(feature="isolated-preview")))]
             single::listen(app.handle().clone());
-            let owner = app.handle().clone();
-            let result = std::thread::spawn(move || {
-                let show_error = |message: &str| {
-                    if let Some(w)=&window {
-                        let escaped=message.replace('\\',"\\\\").replace('\'',"\\'").replace('\r'," ").replace('\n',"\\n").replace('<',"\\x3c");
-                        let _=w.eval(format!("document.body.textContent='启动失败：{}';",escaped));
-                    } else { eprintln!("Startup failed: {message}"); }
-                };
-                let ready = || {
-                    backend_ready.store(true,Ordering::Release);
-                    if let Some(w)=&window {let _=w.navigate(url().parse().unwrap());}else if !silent_effective{browser();}
-                };
-                if !cfg!(feature="isolated-preview") && health(){ready();return;}
-                if TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],port())),Duration::from_millis(300)).is_ok(){
-                    show_error(&format!("端口 {} 已被其他服务占用。请更改 TOOLBOX_PORT 后重试。",port()));return;
-                }
-                let outcome=(|| -> std::io::Result<()> {
-                    let mut command=Command::new(executable()?);
-                    command.args(["--parent-pid",&std::process::id().to_string(),"--parent-stdin","--storage-progress"])
-                        .env("TOOLBOX_PORT",port().to_string())
-                        .env("TOOLBOX_APP_EXE",std::env::current_exe()?)
-                        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-                    #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
-                    let mut child=command.spawn()?;
-                    let output=child.stdout.take().expect("stdout");
-                    let error=child.stderr.take().expect("stderr");
-                    let errors=std::sync::Arc::new(Mutex::new(String::new()));
-                    let err_copy=errors.clone();
-                    std::thread::spawn(move||{for line in BufReader::new(error).lines().map_while(Result::ok){let mut text=err_copy.lock().unwrap();text.push_str(&line);text.push('\n');if text.len()>4000{*text=text.chars().rev().take(1500).collect::<String>().chars().rev().collect();}}});
-                    let(tx,rx)=std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(output).lines().map_while(Result::ok) {
-                            let msg = line.trim();
-                            if msg == "TOOLBOX_READY" || msg.starts_with("TOOLBOX_STORAGE ") {
-                                if tx.send(msg.to_owned()).is_err() || msg == "TOOLBOX_READY" { break; }
-                            }
+            let _=deadline_cancel.send(());
+            fallback(&gate,if window.is_some(){Event::Built}else{Event::Failed});
+            // The demo must wait until its WebView succeeds. Otherwise the
+            // supervisor's browser retry would start a second demo service.
+            #[cfg(feature="isolated-preview")]
+            spawn_backend(backend,backend_ready,notices,gate);
+            std::thread::spawn(move || {
+                // All Tauri operations stay off the handshake thread. The channel
+                // contains at most four phase changes and a terminal result.
+                for message in updates {
+                    match message {
+                        Notice::Progress(label) => if let Some(w)=&window {
+                            let _=w.eval(include_str!("storage-status.js").replace("__STORAGE_TEXT__",&label));
+                        },
+                        Notice::Ready => {
+                            if let Some(w)=&window { let _=w.navigate(url().parse().unwrap()); }
+                            break;
                         }
-                    });
-                    *owner.state::<Backend>().lock().unwrap()=Some(child);
-                    let status = startup::handshake(|limit|rx.recv_timeout(limit), |label| {
-                        if let Some(w) = &window {
-                            let _ = w.eval(include_str!("storage-status.js").replace("__STORAGE_TEXT__",label));
-                        }
-                    });
-                    match status {
-                        Ok(()) => { ready(); Ok(()) }
-                        Err(reason) => {
-                            std::thread::sleep(Duration::from_millis(100));
-                            let text=errors.lock().unwrap().clone();
-                            Err(std::io::Error::other(if text.is_empty(){reason}else{text}))
+                        Notice::Failed(reason) => {
+                            if let Some(w)=&window {
+                                let text=serde_json::to_string(&format!("启动失败：{reason}")).unwrap();
+                                let _=w.eval(format!("document.body.textContent={text};"));
+                            } else { eprintln!("Startup failed: {reason}"); }
+                            break;
                         }
                     }
-                })();
-                if let Err(error)=outcome{if !cfg!(feature="isolated-preview") && health(){ready();}else{show_error(&error.to_string());}}
+                }
             });
-            drop(result);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -361,7 +369,16 @@ fn main() {
         .expect("cannot initialize Tauri");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
-            if let Some(mut child) = app.state::<Backend>().lock().unwrap().take() {
+            if let Some(gate)=app.try_state::<Arc<BrowserFallback>>() {
+                gate.update(Event::Closing);
+            }
+            let child={
+                let state=app.state::<Backend>();
+                let mut slot=state.lock().unwrap();
+                slot.closing=true;
+                slot.child.take()
+            };
+            if let Some(mut child) = child {
                 // Closing the pipe asks the sidecar to flush its queue and close SQLite.
                 drop(child.stdin.take());
                 let deadline=Instant::now()+Duration::from_secs(4);
@@ -372,5 +389,65 @@ fn main() {
                 let _=child.kill();let _=child.wait();
             }
         }
+    });
+}
+
+fn spawn_backend(backend: Backend, backend_ready: Arc<AtomicBool>,
+                 notices: std::sync::mpsc::Sender<Notice>, gate: Arc<BrowserFallback>) {
+    std::thread::spawn(move || {
+        let show_error=|message:&str| {
+            eprintln!("Startup failed: {message}");
+            let _=notices.send(Notice::Failed(message.to_string()));
+        };
+        let ready=|| {
+            backend_ready.store(true,Ordering::Release);
+            let _=notices.send(Notice::Ready);
+            fallback(&gate,Event::Ready);
+        };
+        if !cfg!(feature="isolated-preview") && health(){ready();return;}
+        if TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],port())),Duration::from_millis(300)).is_ok(){
+            show_error(&format!("端口 {} 已被其他服务占用。请更改 TOOLBOX_PORT 后重试。",port()));return;
+        }
+        let outcome=(|| -> std::io::Result<()> {
+            let mut command=Command::new(executable()?);
+            command.args(["--parent-pid",&std::process::id().to_string(),"--parent-stdin","--storage-progress"])
+                .env("TOOLBOX_PORT",port().to_string())
+                .env("TOOLBOX_APP_EXE",std::env::current_exe()?)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
+            // Serialise spawn/registration with shutdown. Never hold this
+            // lock while waiting for a child's progress or READY.
+            let mut slot=backend.lock().unwrap();
+            if slot.closing { return Ok(()); }
+            let mut child=command.spawn()?;
+            let output=child.stdout.take().expect("stdout");
+            let error=child.stderr.take().expect("stderr");
+            let errors=std::sync::Arc::new(Mutex::new(String::new()));
+            let err_copy=errors.clone();
+            std::thread::spawn(move||{for line in BufReader::new(error).lines().map_while(Result::ok){let mut text=err_copy.lock().unwrap();text.push_str(&line);text.push('\n');if text.len()>4000{*text=text.chars().rev().take(1500).collect::<String>().chars().rev().collect();}}});
+            let(tx,rx)=std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(output).lines().map_while(Result::ok) {
+                    let msg = line.trim();
+                    if msg == "TOOLBOX_READY" || msg.starts_with("TOOLBOX_STORAGE ") {
+                        if tx.send(msg.to_owned()).is_err() || msg == "TOOLBOX_READY" { break; }
+                    }
+                }
+            });
+            slot.child=Some(child);
+            drop(slot);
+            let status = startup::handshake(|limit|rx.recv_timeout(limit), |label| {
+                let _=notices.send(Notice::Progress(label.to_owned()));
+            });
+            match status {
+                Ok(()) => { ready(); Ok(()) }
+                Err(reason) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let text=errors.lock().unwrap().clone();
+                    Err(std::io::Error::other(if text.is_empty(){reason}else{text}))
+                }
+            }
+        })();
+        if let Err(error)=outcome { show_error(&error.to_string()); }
     });
 }

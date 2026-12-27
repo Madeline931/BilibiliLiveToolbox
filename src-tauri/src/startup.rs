@@ -27,7 +27,12 @@ pub fn handshake(
             "TOOLBOX_STORAGE done" => (4, "正在启动本地服务"),
             _ => continue,
         };
-        if next <= stage { continue; }
+        if next == stage { continue; }
+        // A failed copy can return to the previous directory. A bare "done"
+        // or a jump directly from prepare to verify is never emitted.
+        if next != stage + 1 && !(next == 4 && (stage == 1 || stage == 2)) {
+            return Err("归档进度顺序异常。".into());
+        }
         stage = next;
         seconds = if stage == 4 { 30 } else { 3600 };
         deadline = Instant::now() + Duration::from_secs(seconds);
@@ -47,6 +52,13 @@ mod tests {
         },|_|{});
         assert_eq!(waits,expected);
         result
+    }
+    #[test] fn missing_stage(){
+        for first in ["TOOLBOX_STORAGE done","TOOLBOX_STORAGE copy","TOOLBOX_STORAGE verify"] {
+            assert!(check(&[first],&[30],RecvTimeoutError::Timeout).is_err());
+        }
+        assert!(check(&["TOOLBOX_STORAGE prepare","TOOLBOX_STORAGE verify"],&[30,3600],RecvTimeoutError::Timeout).is_err());
+        assert!(check(&["TOOLBOX_STORAGE prepare","TOOLBOX_STORAGE copy","TOOLBOX_STORAGE done","TOOLBOX_READY"],&[30,3600,3600,30],RecvTimeoutError::Timeout).is_ok());
     }
     #[test] fn normal(){assert!(check(&["TOOLBOX_READY"],&[30],RecvTimeoutError::Timeout).is_ok());}
     #[test] fn migration(){

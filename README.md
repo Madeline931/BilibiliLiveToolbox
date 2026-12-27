@@ -1,9 +1,9 @@
-# Bilibili Live Toolbox v1.9.4
+# Bilibili Live Toolbox v1.9.5
 
-Windows 本机验证版。保留现用目录。交付两个独立的命令行程序，不含安装器、正式服务或 Tauri 外壳。
+本版调整桌面端启动顺序，包含 Windows 本机测试记录。发布包提供两款隔离工具。正式桌面外壳仍需 Windows Rust 编译及原生验收，不要覆盖现用版或搭配旧外壳运行。
 
-- 双击 BiliPreview.exe，在默认浏览器查看 8 场临时生成的模拟直播。进入历史复盘或长期分析，房间 900001，示例 UID 701。按 Ctrl+C 结束服务。此模式不需要 WebView2。
-- 将独立冻结备份拖到 BiliFrozenCheck.exe，或从 PowerShell 调用，细节见 FROZEN-CHECK.md。只运行核验工具无需安装 Node、登录或启动正式工具箱。
-- 本机验证见 VALIDATION.md。开发交接见 HANDOVER.md。旧版使用说明保存在 docs/v1.9.3-README.md，旧版桌面预览的启动方式不适用于本包。
+- 运行 BiliPreview.exe，浏览器可查看临时生成的 8 场模拟数据。选择历史复盘、时间轴或长期分析，可试房间 900001 和 UID 701。按 Ctrl+C 退出。
+- 将已授权、独立生成的工具箱冻结备份拖到 BiliFrozenCheck.exe，或用命令行核验。程序先复制再操作，原始文件只作普通文件读取。只在本机保存汇总报告，说明见 FROZEN-CHECK.md。请勿重命名现用数据库或人为构造备份文件名。
+- 中文验收结论见 VALIDATION.md。复测和后续版本入口见 HANDOVER.md。validation/v195 保存本轮日志，其余版本目录为历史记录。
 
-正式换版仍需用真实冻结副本验收及重新编译桌面外壳。不要混用旧版外壳与新版后端。
+两个 EXE 都可以单独运行，无需安装或登录。程序包未签名。
