@@ -12,8 +12,11 @@ function liveWindow(q,table,p){
  const prior=cache.get(scope);
  const valid=prior&&prior.tag===p.get('windowTag')&&prior.key===p.get('afterKey')&&prior.time===Number(p.get('after'));
  const a=q.archive;
- const rev=[a.mutationVersion,a.sceneDataVersion(p.get('room'),p.get('scene'))].join(':');
- if(valid&&prior.rev===rev)return {items:[],windowTag:prior.tag};
+ // Raw pages do not depend on dictionaries. Scoped revisions change in the same
+ // transaction as local writes/deletes. Legacy scenes without counters need a recheck.
+ const room=require('./db.cjs').roomId(p.get('room'));
+ const rev=room?a.sceneDataVersion(room,p.get('scene').slice(0,100)):0;
+ if(valid&&rev>0&&prior.rev===rev)return {items:[],windowTag:prior.tag};
  const changed=valid?q.page(table,new URLSearchParams([...base,['after',String(prior.time)],['afterKey',prior.key],['order','asc']])):null;
  const {sql,args}=pageStatement(table,base);
  const hashes=[];

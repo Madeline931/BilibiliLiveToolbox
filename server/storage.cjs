@@ -14,7 +14,8 @@ function fresh(target){
  if(!fs.statSync(parent).isDirectory())throw Error('父目录不存在');
  return path.join(fs.realpathSync(parent),path.basename(target));
 }
-function storage(root){
+function storage(root,{allowSwitch=true}={}){
+ const blocked='当前桌面外壳不支持迁移进度。请使用配套新版外壳或独立后端。';
  const file=path.join(root,'storage.json');
  let conf=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{dir:root,hours:0};
  const persist=values=>{const next={...conf,...values};save(file,next);conf=next};
@@ -24,6 +25,7 @@ function storage(root){
      if(![0,1,6,12,24,48,168].includes(input.hours))throw Error('不支持的备份周期');
      persist({hours:input.hours,since:Date.now()});
    }else{
+     if(!allowSwitch)throw Error(blocked);
      if(!['move','restore'].includes(input.action)||input.confirm!==true)throw Error('请确认操作');
      if(input.action==='restore')select(path.join(conf.dir,'archive-backups'),input.file);
      persist({pending:{target:fresh(input.target),file:input.action==='restore'?input.file:null},error:''});
@@ -34,7 +36,7 @@ function storage(root){
  function activate(progress=()=>{}){
    const active=path.join(conf.dir,'archive.sqlite');
    if(conf.dir!==root&&!fs.existsSync(active))throw Error('归档目录不可用，已停止以避免误建空库');
-   if(!conf.pending)return conf.dir;
+   if(!conf.pending||!allowSwitch)return conf.dir;
    let stage;
    try{
      const {file:name,target}=conf.pending;
@@ -86,6 +88,6 @@ function storage(root){
      retry=now+300000;jobs.start('backup',undefined,result=>{lastAutoError=result.state==='failed'?result.error:''});
    }catch(e){lastAutoError=e.message;retry=now+300000}
  }
- return {activate,plan,tick,status:()=>({...conf,lastAutoError})};
+ return {activate,plan,tick,status:()=>({...conf,lastAutoError,allowSwitch,error:!allowSwitch?(conf.pending?'已暂停待执行的目录切换。':'')+blocked:conf.error})};
 }
 module.exports={storage};

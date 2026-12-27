@@ -2,10 +2,10 @@
 const {badInput,roomFor,identity,viewerSQL}=require('./analysis-common.cjs');
 const {emojiKey,normalize}=require('./emojis.cjs');
 const {STATS_CACHE_VERSION}=require('./db.cjs');
-function audit(a){
+function audit(a,sampleRoom){
  const pages=a.one('PRAGMA page_count').page_count, size=a.one('PRAGMA page_size').page_size;
  const {pageStatement}=require('./query.cjs');
- const pair=a.one('SELECT room,sceneId,user FROM chats LIMIT 1');
+ const pair=sampleRoom?a.one("SELECT room,sceneId,user FROM chats WHERE room=? AND sceneId!='unassigned' LIMIT 1",sampleRoom):a.one('SELECT room,sceneId,user FROM chats LIMIT 1');
  const room=pair?.room||'1',scene=pair?.sceneId||'';
  const probes=[{room,scene},{room,q:'哈哈'},{room,scene,q:'哈哈'}].map(input=>{
     const {sql,args}=pageStatement('chats',new URLSearchParams(input));

@@ -961,6 +961,7 @@ function action(id, handler, type = 'click') {
 async function storagePanel(body){
     const data=await api('/api/storage',body?{body,method:'POST'}:{});
     $('period').value=String(data.hours);
+    for(const id of ['move-db','restore-db'])if($(id))$(id).disabled=data.allowSwitch===false;
     t('db-state',['当前归档目录  '+data.dir,data.previous&&'上次目录  '+data.previous,data.error,data.lastAutoError,
       data.pending&&(data.pending.file?'待恢复 '+data.pending.file:'待迁移')+' → '+data.pending.target].filter(Boolean).join('\n'));
 }

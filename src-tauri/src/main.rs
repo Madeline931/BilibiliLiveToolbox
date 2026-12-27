@@ -277,7 +277,7 @@ fn main() {
                 }
                 let outcome=(|| -> std::io::Result<()> {
                     let mut command=Command::new(executable()?);
-                    command.args(["--parent-pid",&std::process::id().to_string(),"--parent-stdin"])
+                    command.args(["--parent-pid",&std::process::id().to_string(),"--parent-stdin","--storage-progress"])
                         .env("TOOLBOX_PORT",port().to_string())
                         .env("TOOLBOX_APP_EXE",std::env::current_exe()?)
                         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -312,7 +312,7 @@ fn main() {
                                 };
                                 seconds = if msg == "TOOLBOX_STORAGE done" { 30 } else { 3600 };
                                 if let Some(w) = &window {
-                                    let _ = w.eval(format!("document.body.textContent='{}';",label));
+                                    let _ = w.eval(include_str!("storage-status.js").replace("__STORAGE_TEXT__",label));
                                 }
                             }
                             Err(reason) => {

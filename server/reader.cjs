@@ -95,7 +95,7 @@ function lane(a,file,lowPriority=false){
    if(proc)lost(proc,Error('服务关闭'));
  }};
 }
-function reader(a,file){
+function reader(a,file,{autoWarm=true}={}){
  const live=lane(a,file),interactive=lane(a,file),background=lane(a,file,true);
  let closed=false;
  function run(kind,p){
@@ -115,7 +115,8 @@ function reader(a,file){
      }
    }finally{warming=false}
  }
- const timer=setInterval(()=>warm().catch(e=>{if(!closed)console.warn(e.message)}),15000);timer.unref();
+ const timer=autoWarm?setInterval(()=>warm().catch(e=>{if(!closed)console.warn(e.message)}),15000):null;
+ timer?.unref();
  return {run,warm,close(){
     closed=true;clearInterval(timer);
     for(const channel of [background,live,interactive])channel.close();
