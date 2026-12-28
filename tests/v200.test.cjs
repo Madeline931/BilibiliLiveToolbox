@@ -291,3 +291,26 @@ check('202 elapsed mode background period-fill preserves effective cutoff',async
  assert.equal(d.partial,false);
  assert.equal(d.coveredChats,2101);
 });
+check('203 merges duplicate gift names across giftId and DOM records',({view,add,room})=>{
+ add({uid:'701',key:room+'|gift|ws1',kind:'gift',price:2,text:'喜欢你',giftId:34315,quantity:20});
+ add({uid:'701',key:room+'|gift|dom1',kind:'gift',price:0.9,text:'喜欢你',source:'dom',quantity:9});
+ add({uid:'701',key:room+'|gift|ws2',kind:'gift',price:0.1,text:'粉丝团灯牌',giftId:31164,quantity:15});
+ const d=view();
+ const likes=d.giftRank.filter(g=>g.name==='喜欢你');
+ assert.equal(likes.length,1);
+ assert.equal(likes[0].count,29);
+ assert.equal(likes[0].yuan,2.9);
+});
+check('203 guardHighlights never crowded out by 35 newer SCs and trend tracks scOrders',({view,period,add,room,start})=>{
+ add({uid:'701',key:room+'|guard|early',kind:'guard',price:138,text:'舰长',guardLevel:3,time:start+100});
+ for(let i=0;i<35;i++)add({uid:'701',key:room+'|sc|many'+i,kind:'sc',price:30,text:'留言'+i,time:start+200+i});
+ const d=view();
+ assert.equal(d.highlights.length,30);
+ assert.equal(d.guardHighlights.length,3);
+ assert.equal(d.scHighlights.length,30);
+ assert.ok(d.guardHighlights.some(h=>h.kind==='guard'&&h.price===138));
+ const rep=period({part:'summary'});
+ const scDay=rep.trend.find(b=>b.scOrders>0);
+ assert.equal(scDay.scOrders,35);
+ assert.equal(scDay.sc,1050);
+});

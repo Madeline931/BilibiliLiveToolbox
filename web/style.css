@@ -1251,6 +1251,106 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
 #highlights{gap:6px}
 #highlights button{font-size:.82rem;min-height:30px;padding:4px 10px;border-radius:999px}
 
+/* Deduplicated live refresh banner, inline card toggles & SVG line chart */
+.analysis-refresh-bar{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:10px;
+  padding:9px 14px;
+  margin-bottom:12px;
+  border-radius:12px;
+  background:linear-gradient(120deg,color-mix(in srgb,var(--pink) 10%,var(--card)),color-mix(in srgb,var(--blue) 10%,var(--card)));
+  border:1px solid color-mix(in srgb,var(--blue) 35%,var(--line));
+}
+.analysis-refresh-bar button{min-height:30px;padding:4px 12px;font-size:.82rem}
+.card-head-inline{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:10px;
+  margin-bottom:12px;
+}
+.card-head-inline h3{margin:0}
+.segmented-mini{
+  display:inline-flex;
+  gap:3px;
+  padding:3px;
+  border-radius:10px;
+  background:color-mix(in srgb,var(--track) 70%,transparent);
+  border:1px solid var(--line);
+}
+.segmented-mini button{
+  min-height:26px;
+  padding:3px 11px;
+  font-size:.78rem;
+  font-weight:600;
+  border-radius:7px;
+  border:1px solid transparent;
+  background:transparent;
+  color:var(--muted);
+  box-shadow:none;
+}
+.segmented-mini button:hover{color:var(--text);background:color-mix(in srgb,var(--card) 75%,transparent);border-color:transparent}
+.segmented-mini button.active{
+  color:var(--text);
+  background:linear-gradient(120deg,color-mix(in srgb,var(--pink) 18%,var(--card-hover)),color-mix(in srgb,var(--blue) 16%,var(--card-hover)));
+  border-color:color-mix(in srgb,var(--blue) 42%,var(--line));
+  box-shadow:0 2px 8px rgba(0,0,0,.14);
+}
+.trend-metrics{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.metric-pill{
+  min-height:28px;
+  padding:3px 12px;
+  border-radius:999px;
+  font-size:.8rem;
+  font-weight:600;
+  background:color-mix(in srgb,var(--card) 80%,transparent);
+  border:1px solid var(--line);
+  color:var(--muted);
+}
+.metric-pill.active{
+  color:var(--text);
+  background:linear-gradient(120deg,color-mix(in srgb,var(--pink) 20%,var(--card)),color-mix(in srgb,var(--blue) 18%,var(--card)));
+  border-color:color-mix(in srgb,var(--pink) 42%,var(--blue));
+}
+.trend-chart-wrap{display:grid;gap:10px}
+.trend-svg{width:100%;height:auto;max-height:260px;display:block;overflow:visible}
+.chart-grid{stroke:var(--line);stroke-dasharray:4 4;stroke-width:1}
+.chart-axis{fill:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.chart-line{fill:none;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+.chart-area{stroke:none;opacity:.18}
+.chart-dot{stroke:var(--surface-solid);stroke-width:1.8;cursor:pointer;transition:r .12s ease}
+.chart-dot:hover,.chart-dot:focus{r:6;outline:none}
+.s-pink{stroke:var(--pink);fill:var(--pink)}
+.s-blue{stroke:var(--blue);fill:var(--blue)}
+.s-purple{stroke:var(--purple);fill:var(--purple)}
+.s-coral{stroke:#f97316;fill:#f97316}
+.chart-line.s-pink,.chart-line.s-blue,.chart-line.s-purple,.chart-line.s-coral{fill:none}
+.trend-chart-foot{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:8px 14px;
+  padding:8px 12px;
+  border-radius:10px;
+  background:color-mix(in srgb,var(--card) 75%,transparent);
+  border:1px solid var(--line);
+  font-size:.82rem;
+}
+.chart-legend{display:inline-flex;flex-wrap:wrap;gap:12px;align-items:center}
+.legend-item{display:inline-flex;align-items:center;gap:6px;font-weight:600;color:var(--text)}
+.legend-item i{width:10px;height:10px;border-radius:999px;display:inline-block}
+.legend-item.s-pink i{background:var(--pink)}
+.legend-item.s-blue i{background:var(--blue)}
+.legend-item.s-purple i{background:var(--purple)}
+.legend-item.s-coral i{background:#f97316}
+.trend-readout{color:var(--muted);font-variant-numeric:tabular-nums}
+.highlight-note{margin:0 0 10px;font-size:.82rem}
+
 @container main (max-width:920px){
  .analysis-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
  .analysis-card{padding:15px}

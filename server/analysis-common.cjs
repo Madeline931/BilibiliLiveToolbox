@@ -32,12 +32,13 @@ const ratio=(n,d)=>d>0?n/d:null;
 function totals(){
  const guardBreakdown={};
  for(const tier of ['1','2','3','unknown'])guardBreakdown[tier]={orders:0,yuan:0};
- return {chats:0,records:0,guard:0,gift:0,sc:0,yuan:0,orders:0,guardBreakdown};
+ return {chats:0,records:0,guard:0,gift:0,sc:0,yuan:0,orders:0,scOrders:0,guardBreakdown};
 }
 function record(row,part){
  const price=Number(row.price)||0;
  part.records++;part.yuan+=price;
  if(['guard','gift','sc'].includes(row.kind))part[row.kind]+=price;
+ if(row.kind==='sc')part.scOrders++;
  if(row.kind==='guard'){
    part.orders++;
    const tier=part.guardBreakdown[[1,2,3].includes(row.guardLevel)?row.guardLevel:'unknown'];

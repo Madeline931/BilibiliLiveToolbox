@@ -858,13 +858,130 @@ function reportTable(headers,rows,cls=''){
         node('thead',{},node('tr',{},...headers.map(x=>node('th',{scope:'col'},x)))),
         node('tbody',{},...rows.map(row=>node('tr',{},...row.map(x=>node('td',{},x)))))));
 }
+let trendMode='table',trendMetric='chats';
+function svgEl(tag,attrs={},...kids){
+    if(typeof document==='undefined'||!document.createElementNS)return node(tag,attrs,...kids);
+    const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for(const [k,v] of Object.entries(attrs))if(v!=null)el.setAttribute(k,String(v));
+    for(const k of kids)if(k!=null)el.append(k);
+    return el;
+}
+function trendChart(d,selected){
+    const rows=d.trend||[];
+    if(!rows.length)return blank('暂无趋势数据');
+    const seriesMap={
+        chats:[{key:'chats',label:'弹幕',cls:'s-pink',fmt:metric}],
+        yuan:[{key:'yuan',label:'总营收',cls:'s-blue',fmt:v=>money.format(v)}],
+        guard:[{key:'guard',label:'大航海金额',cls:'s-purple',fmt:v=>money.format(v)}],
+        sc:[{key:'sc',label:'SC 金额',cls:'s-coral',fmt:v=>money.format(v)}],
+        rev:[
+            {key:'yuan',label:'总营收',cls:'s-blue',fmt:v=>money.format(v)},
+            {key:'guard',label:'大航海',cls:'s-purple',fmt:v=>money.format(v)},
+            {key:'sc',label:'SC',cls:'s-coral',fmt:v=>money.format(v)}
+        ]
+    };
+    const list=seriesMap[selected]||seriesMap.chats;
+    const isMoney=selected!=='chats';
+    const W=760,H=236,padL=58,padR=18,padT=18,padB=34,pw=W-padL-padR,ph=H-padT-padB;
+    const rawMax=Math.max(0,...rows.flatMap(r=>list.map(s=>Number(r[s.key])||0)));
+    const maxV=rawMax>0?rawMax:1;
+    const xAt=i=>rows.length<=1?padL+pw/2:padL+i/(rows.length-1)*pw;
+    const yAt=v=>padT+ph-(Math.max(0,Number(v)||0)/maxV)*ph;
+    const shortY=v=>isMoney?(v>=10000?'¥'+(v/10000).toFixed(1)+'万':'¥'+Math.round(v)):(v>=10000?(v/10000).toFixed(1)+'万':String(Math.round(v)));
+    const shortX=lbl=>lbl.length===10?lbl.slice(5):lbl;
+    const svg=svgEl('svg',{class:'trend-svg',viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':'互动与营收折线图'});
+    for(let i=0;i<=4;i++){
+        const y=padT+ph*(i/4),val=maxV*(1-i/4);
+        svg.append(svgEl('line',{class:'chart-grid',x1:padL,y1:y.toFixed(1),x2:W-padR,y2:y.toFixed(1)}));
+        svg.append(svgEl('text',{class:'chart-axis',x:padL-8,y:(y+4).toFixed(1),'text-anchor':'end'},shortY(val)));
+    }
+    const step=Math.max(1,Math.ceil(rows.length/8));
+    rows.forEach((r,i)=>{
+        if(i%step!==0&&i!==rows.length-1)return;
+        svg.append(svgEl('text',{class:'chart-axis',x:xAt(i).toFixed(1),y:H-10,'text-anchor':'middle'},shortX(r.label)));
+    });
+    const detail=node('div',{class:'trend-readout'},'悬停或点击数据点查看每日完整明细');
+    const describe=r=>`${r.label} · 弹幕 ${metric(r.chats)} · 大航海 ${r.orders} 笔 / ${money.format(r.guard)} · SC ${r.scOrders||0} 笔 / ${money.format(r.sc)} · 总营收 ${money.format(r.yuan)}`;
+    const activeIndex=rows.reduce((best,r,i)=>(Number(r[list[0].key])||0)>=(Number(rows[best][list[0].key])||0)?i:best,0);
+    detail.textContent=describe(rows[activeIndex]);
+    for(const s of list){
+        const pts=rows.map((r,i)=>[xAt(i),yAt(r[s.key])]);
+        const lineD=pts.map(([x,y],i)=>(i?'L':'M')+x.toFixed(1)+','+y.toFixed(1)).join(' ');
+        if(list.length===1){
+            const areaD=lineD+` L${pts.at(-1)[0].toFixed(1)},${(padT+ph).toFixed(1)} L${pts[0][0].toFixed(1)},${(padT+ph).toFixed(1)} Z`;
+            svg.append(svgEl('path',{class:'chart-area '+s.cls,d:areaD}));
+        }
+        svg.append(svgEl('path',{class:'chart-line '+s.cls,d:lineD}));
+        pts.forEach(([x,y],i)=>{
+            const r=rows[i],info=describe(r);
+            const dot=svgEl('circle',{class:'chart-dot '+s.cls,cx:x.toFixed(1),cy:y.toFixed(1),r:rows.length>20?'3.2':'4.2',tabindex:'0','aria-label':info},svgEl('title',{},info));
+            dot.addEventListener?.('mouseenter',()=>{detail.textContent=info});
+            dot.addEventListener?.('focus',()=>{detail.textContent=info});
+            dot.addEventListener?.('click',()=>{detail.textContent=info});
+            svg.append(dot);
+        });
+    }
+    const legend=node('div',{class:'chart-legend'},...list.map(s=>node('span',{class:'legend-item '+s.cls},node('i',{}),s.label)));
+    return node('div',{class:'trend-chart-wrap'},svg,node('div',{class:'trend-chart-foot'},legend,detail));
+}
+function trendSection(d){
+    const peak=Math.max(1,...d.trend.map(b=>b.chats)),high=Math.max(.01,...d.trend.map(b=>b.yuan)),
+        orders=Math.max(1,...d.trend.map(b=>b.orders)),scOrders=Math.max(1,...d.trend.map(b=>b.scOrders||0)),
+        scPeak=Math.max(.01,...d.trend.map(b=>b.sc||0));
+    const bar=(text,f)=>node('div',{class:'trend-value'},text,analysisMeter(f));
+    const body=node('div',{class:'trend-body'});
+    const metricsBar=node('div',{class:'trend-metrics'});
+    const metricDefs=[['chats','弹幕'],['yuan','总营收'],['guard','大航海'],['sc','SC'],['rev','营收对比']];
+    const modeBtns=[['table','表格'],['chart','折线图']];
+    const modeBar=node('div',{class:'segmented-mini',role:'group','aria-label':'趋势展示方式'});
+    const draw=()=>{
+        modeBar.replaceChildren(...modeBtns.map(([m,lbl])=>node('button',{type:'button',class:trendMode===m?'active':'',onClick:()=>{trendMode=m;draw()}},lbl)));
+        metricsBar.hidden=trendMode!=='chart';
+        if(trendMode==='chart'){
+            metricsBar.replaceChildren(...metricDefs.map(([k,lbl])=>node('button',{type:'button',class:'metric-pill'+(trendMetric===k?' active':''),onClick:()=>{trendMetric=k;draw()}},lbl)));
+            body.replaceChildren(trendChart(d,trendMetric));
+        }else{
+            body.replaceChildren(reportTable(['北京时间','弹幕','大航海笔数','大航海金额','SC 笔数','SC 金额','总营收'],d.trend.map(v=>[
+                v.label,bar(v.chats,v.chats/peak),bar(v.orders,v.orders/orders),money.format(v.guard),
+                bar(v.scOrders||0,(v.scOrders||0)/scOrders),bar(money.format(v.sc||0),(v.sc||0)/scPeak),bar(money.format(v.yuan),v.yuan/high)])));
+        }
+    };
+    draw();
+    return node('section',{class:'glass analysis-card'},
+        node('div',{class:'card-head-inline'},node('h3',{},'互动与营收趋势'),modeBar),
+        metricsBar,body);
+}
+function highlightsSection(x){
+    const guards=Array.isArray(x.guardHighlights)?x.guardHighlights:(x.highlights||[]).filter(r=>r.kind==='guard');
+    const scs=Array.isArray(x.scHighlights)?x.scHighlights:(x.highlights||[]).filter(r=>r.kind==='sc');
+    const seen=new Set();
+    const all=[...guards,...scs,...(x.highlights||[])].filter(r=>{
+        const k=[r.kind,r.room,r.time,r.price,r.text].join('|');
+        if(seen.has(k))return false;seen.add(k);return true;
+    }).sort((a,b)=>b.time-a.time);
+    let filter='all';
+    const bar=node('div',{class:'segmented-mini',role:'group','aria-label':'记录筛选'});
+    const body=node('div',{});
+    const note=x.orders===0&&x.observedGuardLevel>0
+        ?node('p',{class:'muted highlight-note'},'近期弹幕显示当前为'+['','总督','提督','舰长'][x.observedGuardLevel]+'，开通记录不在当前归档范围内。'):null;
+    const draw=()=>{
+        const tabs=[['all','全部 ('+all.length+')'],['guard','大航海 ('+guards.length+')'],['sc','SC ('+scs.length+')']];
+        bar.replaceChildren(...tabs.map(([k,lbl])=>node('button',{type:'button',class:filter===k?'active':'',onClick:()=>{filter=k;draw()}},lbl)));
+        const list=filter==='guard'?guards:filter==='sc'?scs:all;
+        body.replaceChildren(list.length?reportTable(['北京时间','房间','类型','内容','金额'],list.map(r=>[
+            beijing(r.time),r.room,node('span',{class:'kind-pill '+(r.kind==='sc'?'kind-sc':'kind-guard')},r.kind==='sc'?'SC':'大航海'),
+            node('span',{class:'highlight-message'},r.text),r.price==null?'—':money.format(r.price)]),'highlights-table'):blank('暂无记录'));
+    };
+    draw();
+    return node('section',{class:'glass analysis-card'},
+        node('div',{class:'card-head-inline'},node('h3',{},'最近大航海与 SC'),bar),
+        note,body);
+}
 function summaryView(d){
     const change=(key,format=metric)=>{
         const {delta,rate}=d.changes[key];
         return deltaBadge(format(d.previous[key]),delta,rate,format);
     };
-    const peak=Math.max(1,...d.trend.map(b=>b.chats)),high=Math.max(.01,...d.trend.map(b=>b.yuan)),orders=Math.max(1,...d.trend.map(b=>b.orders));
-    const bar=(text,f)=>node('div',{class:'trend-value'},text,analysisMeter(f));
     return [
         node('div',{class:'analysis-meta-bar'},
             node('span',{class:'meta-range'},reportStamp(d.from)+' 至 '+reportStamp(d.to-1)+' · 北京时间'+(d.current?'，截至 '+beijing(d.asOf):'')),
@@ -878,8 +995,7 @@ function summaryView(d){
             node('small',{class:'muted'},'含未发言的付费观众。时长含 '+d.estimatedScenes+' 场估算，'+d.openScenes+' 场未确定结束。')),
             analysisCard('归档营收构成',...['gift','sc','guard'].map((k,i)=>analysisLine(['礼物','SC','大航海'][i],money.format(d[k]),d[k]/(d.yuan||1))),
                 analysisLine('大航海已知 UID',d.guardUids),guardCard(d))),
-        analysisCard('互动与营收趋势',reportTable(['北京时间','弹幕','大航海笔数','大航海金额','总营收'],d.trend.map(v=>[
-            v.label,bar(v.chats,v.chats/peak),bar(v.orders,v.orders/orders),money.format(v.guard),bar(money.format(v.yuan),v.yuan/high)]))),
+        trendSection(d),
         analysisGrid(distribution('星期分布 · 弹幕',d.weekdays,[...'一二三四五六日'].map(x=>'周'+x)),distribution('时段分布 · 弹幕',d.hours,hourLabels))
     ];
 }
@@ -923,9 +1039,7 @@ function viewerCard(x,matched){
         analysisGrid(distribution('发言时段 · 北京时间',x.hours.map(chats=>({chats})),hourLabels),rankCard('常送礼物 · Top 5',x.giftRank)),
         node('div',{class:'analysis-meta-bar'},node('small',{class:'muted'},note)),
         analysisGrid(rankCard('个人热词 · Top 10',x.wordRank),rankCard('常用表情 · Top 10',x.emojiRank,'emoji')),
-        analysisCard('最近大航海与 SC',x.highlights.length?reportTable(['北京时间','房间','类型','内容','金额'],x.highlights.map(r=>[
-            beijing(r.time),r.room,node('span',{class:'kind-pill '+(r.kind==='sc'?'kind-sc':'kind-guard')},r.kind==='sc'?'SC':'大航海'),
-            node('span',{class:'highlight-message'},r.text),r.price==null?'—':money.format(r.price)]),'highlights-table'):blank('暂无记录')));
+        highlightsSection(x));
 }
 
 const reportRequests=new Map();
@@ -977,15 +1091,25 @@ async function generateReport(){
         if(signal.aborted)return;
         $('report-result').replaceChildren(...summaryView(d));
     }catch(e){if(!signal.aborted)t('report-result',e.message);return}
+    let staleShown=false;
+    const notifyStale=()=>{
+        if(staleShown)return;
+        staleShown=true;
+        const bar=node('div',{class:'analysis-refresh-bar'},
+            node('span',{class:'muted'},'直播采集中，归档已有新消息 · 当前展示最新分块数据'),
+            node('button',{type:'button',class:'subtle',onClick:()=>generateReport().catch(fail)},'刷新本期报告'));
+        $('report-result').prepend?.(bar);
+    };
     const load=async(part,draw)=>{
         const id=part+'-result';
         try{
             const r=await fetchPart(part,d.asOf);
             if(signal.aborted)return;
-            if(d.version!==r.version||(r.asOf!=null&&d.asOf!==r.asOf)){
-                $(id).replaceChildren(node('button',{onClick:()=>generateReport().catch(fail)},'归档已更新，刷新本期报告'));
+            if(r.asOf!=null&&d.asOf!==r.asOf){
+                notifyStale();
                 return;
             }
+            if(d.version!==r.version)notifyStale();
             $(id).replaceChildren(...draw(r));
             if(r.partial)pollContent=setTimeout(()=>load('content',contentView),2200);
         }catch(e){if(!signal.aborted)t(id,e.message)}

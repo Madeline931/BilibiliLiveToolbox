@@ -1,8 +1,19 @@
-# Bilibili Live Toolbox v2.0.2 验收报告
+# Bilibili Live Toolbox v2.0.3 验收报告
 
 2026-12-28 · Windows x64 · Node.js 26.14.0 · SQLite 3.54.1 · Rust 1.101.0 (x86_64-pc-windows-msvc)
 
-## v2.0.2 收尾修复与实测汇总
+## v2.0.3 实库反馈修复与升级
+
+基于 3.06 GB 真实生产库上手体验反馈，完成 4 项修复与体验升级（`docs/v2.0.2-*.md` 原样归档，`schema.sql` 保持与 v1.9.5 逐字节一致）：
+
+1. **直播采集中报告不丢失榜单、刷新提示去重**（`web/app.mjs`、`web/style.css`）：直播期间 `audience` / `content` 分块返回更新的 `version` 时继续渲染最新数据，并在报告顶部最多展示一条去重后的非阻断刷新条，消除底部双重复刷新按钮和榜单被清空的问题。
+2. **「互动与营收趋势」补齐 SC 与「表格 / 折线图」切换**（`server/analysis-common.cjs`、`web/app.mjs`、`web/style.css`）：趋势数据新增 `scOrders`，表格补齐「SC 笔数」「SC 金额」两列；新增严格 CSP 兼容的零依赖交互式 SVG 折线图，支持「弹幕 / 总营收 / 大航海 / SC / 营收对比（总营收+大航海+SC 叠加）」5 种维度切换与悬停/点击明细读数。
+3. **观众画像「常送礼物」合并同名重复项**（`server/viewer.cjs`）：按规范化礼物名称聚合，彻底合并桌面端 WS（含 `giftId`）、脚本猫 DOM（无 `giftId`）及同名称活动礼物的拆分条目（如「喜欢你」「粉丝团灯牌」「小花花」等）。
+4. **观众画像「最近大航海与 SC」不再被大量 SC 挤掉大航海**（`server/viewer.cjs`、`web/app.mjs`）：后端独立保留 `guardHighlights`（最新 30 条）与 `scHighlights`（最新 30 条）并记录弹幕观测到的 `observedGuardLevel`；前端新增「全部 / 大航海 / SC」分类筛选，且当用户在归档外开通大航海但近期弹幕携带大航海标识时给出清晰提示。
+
+---
+
+## v2.0.2 验收摘要（参考）
 
 基于已通过独立复验的 v2.0.1，本轮修复「同期进度（`comparison=elapsed`）」在活跃周期内本期未按 `asOf` 截断导致虚增环比的问题，并重新完成全量测试、原生 MSVC 编译、真实 WebView2 窗口实测与全套产物同步封装（历史 `docs/v2.0.1-*.md`、`docs/v2.0.0-*.md` 与 `docs/v1.9.5-*.md` 均原样归档；`schema.sql` 与 v1.9.5 逐字节一致；未触碰 E 盘运行中的 v1.9.5、真实 3.06 GB 数据库、凭据与自启注册表）：
 

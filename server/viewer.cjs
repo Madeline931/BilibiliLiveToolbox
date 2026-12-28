@@ -71,7 +71,7 @@ function profile(q,room,uid,name,all){
  // Newest chats first across the entire scope, with a stable tie-breaker. Only
  // content analysis is capped. The remaining rows still contribute all metrics.
  for(const table of ['chats','records']){
-   const sql='SELECT room,uid,user,time,sceneId,payload'+(table==='records'?',kind,guardLevel,price,text':'')+
+   const sql='SELECT room,uid,user,time,sceneId,guardLevel,payload'+(table==='records'?',kind,price,text':'')+
      ' FROM '+table+' WHERE '+where+' ORDER BY time DESC,key DESC';
    for(const row of a.sql(sql).iterate(...args)){
      const valid=known(row.uid);
@@ -79,7 +79,7 @@ function profile(q,room,uid,name,all){
      const id=valid?'uid:'+row.uid:'scene:'+row.sceneId;
      if(!groups.has(id))groups.set(id,{...totals(),uid:valid?row.uid:'',confidence:valid?'uid':'scene-name',
        first:row.time,last:row.time,names:new Map(),scenes:new Set(),rooms:new Map(),hours:Array(24).fill(0),
-       medal:null,wealthLevel:0,scOrders:0,highlights:[],gifts:new Map(),sample:[],emotes:0});
+       medal:null,wealthLevel:0,observedGuardLevel:0,highlights:[],guardHighlights:[],scHighlights:[],gifts:new Map(),sample:[],emotes:0});
      const x=groups.get(id),data=JSON.parse(row.payload);
      x.first=Math.min(x.first,row.time);x.last=Math.max(x.last,row.time);
      if(!x.rooms.has(row.room))x.rooms.set(row.room,{room:row.room,chats:0,yuan:0,orders:0});
@@ -91,6 +91,8 @@ function profile(q,room,uid,name,all){
      }
      x.scenes.add(row.sceneId);
      x.wealthLevel=Math.max(x.wealthLevel,Number(data.wealthLevel)||0);
+     const gl=Number(row.guardLevel||data.guardLevel)||0;
+     if(gl>0&&gl<=3&&(!x.observedGuardLevel||gl<x.observedGuardLevel))x.observedGuardLevel=gl;
      if(data.medalName&&data.medalLevel>0&&row.time>(x.medal?.at||0))x.medal={name:data.medalName,level:data.medalLevel,at:row.time,room:row.room};
      if(table==='chats'){
        x.chats++;foot.chats++;x.hours[hour(row.time)]++;
@@ -98,12 +100,16 @@ function profile(q,room,uid,name,all){
      }else{
        record(row,x);foot.yuan+=row.price||0;
        if(row.kind==='guard')foot.orders++;
-       if(row.kind==='sc')x.scOrders++;
        if(row.kind==='gift'){
-         const key=String(data.giftId||row.text),g=x.gifts.get(key)||{key,name:row.text,count:0,orders:0,yuan:0};
+         const name=String(row.text||data.giftName||data.giftId||'').trim();
+         const key=name?name.toLowerCase():String(data.giftId||'');
+         const g=x.gifts.get(key)||{key,name:name||'礼物',count:0,orders:0,yuan:0};
          g.count+=Math.max(1,Number(data.quantity)||1);g.orders++;g.yuan+=row.price||0;x.gifts.set(key,g);
-       }else if(['guard','sc'].includes(row.kind)&&x.highlights.length<30){
-         x.highlights.push({room:row.room,sceneId:row.sceneId,time:row.time,kind:row.kind,text:row.text,price:row.price,guardLevel:row.guardLevel});
+       }else if(row.kind==='guard'||row.kind==='sc'){
+         const item={room:row.room,sceneId:row.sceneId,time:row.time,kind:row.kind,text:row.text,price:row.price,guardLevel:row.guardLevel};
+         if(x.highlights.length<30)x.highlights.push(item);
+         if(row.kind==='guard'&&x.guardHighlights.length<30)x.guardHighlights.push(item);
+         if(row.kind==='sc'&&x.scHighlights.length<30)x.scHighlights.push(item);
        }
      }
    }
