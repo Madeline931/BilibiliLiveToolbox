@@ -8,6 +8,7 @@ function bounds(p){
  if(!/^(19|20)\d\d-\d\d-\d\d$/.test(date))throw badInput('请选择日期');
  let from=Date.parse(date+'T00:00:00Z')-zone;
  if(!Number.isFinite(from)||dateKey(from)!==date)throw badInput('无效日期');
+ if(period==='day')return [from,from+day];
  if(period==='week'){from-=((new Date(from+zone).getUTCDay()+6)%7)*day;return [from,from+7*day]}
  if(period==='month')return monthBounds(date.slice(0,7));
  if(period==='year'){const y=Number(date.slice(0,4));return [Date.UTC(y,0,1)-zone,Date.UTC(y+1,0,1)-zone]}
@@ -29,29 +30,49 @@ function span(sc,next=Infinity,from=0,to=Infinity){
 }
 function timeStats(a,room,from,to){
  const scenes=a.rows('SELECT startedAt,payload FROM scenes WHERE room=? ORDER BY startedAt',room);
- const weekdays=Array(7).fill(0),hours=Array(24).fill(0);
+ const weekdays=Array(7).fill(0),hours=Array(24).fill(0),intervals=[];
  let duration=0,starts=0,measured=0,estimatedScenes=0,openScenes=0;
  for(const [i,row] of scenes.entries()){
    const t=row.startedAt;
    if(t>=to)break;
+   const sc=JSON.parse(row.payload),next=scenes[i+1]?.startedAt;
    if(t>=from){starts++;weekdays[weekday(t)]++;hours[clock(t)]++}
-   const s=span(JSON.parse(row.payload),scenes[i+1]?.startedAt,from,to);
+   const s=span(sc,next,from,to);
    if(s.ms){duration+=s.ms;measured++;if(s.estimated)estimatedScenes++}
    if(s.open&&(s.ms||t>=from))openScenes++;
+   const left=Math.max(sc.startedAt,from),right=Math.min(next??Infinity,to,s.end||sc.lastLiveAt||sc.startedAt+1);
+   if(right>left)intervals.push([left,right]);
  }
- return {duration,starts,avgDuration:ratio(duration,measured),measured,estimatedScenes,openScenes,weekdays,hours};
+ return {duration,starts,avgDuration:ratio(duration,measured),measured,estimatedScenes,openScenes,weekdays,hours,intervals};
 }
-function stream(a,room,from,to,annual,cutoff=to){
+function stream(a,room,from,to,kind,cutoff=to){
+ const daily=kind==='day',annual=kind==='year';
  const people=new Map(),payers=new Map(),guards=new Set(),seen=new Set(),out=totals();
- const timing=timeStats(a,room,from,cutoff);
+ const {intervals,...timing}=timeStats(a,room,from,cutoff);
  const buckets=values=>values.map(starts=>({starts,chats:0,yuan:0}));
  const weekdays=buckets(timing.weekdays),hours=buckets(timing.hours);
- const trend=[],days=[];
- for(let t=from;t<to;t+=day){
-   const label=dateKey(t).slice(0,annual?7:10);
-   if(trend.at(-1)?.label!==label)trend.push({label,...totals()});
-   days.push(trend.at(-1));
+ const trend=[],slots=[],ranges=[];
+ if(daily){
+   for(let i=0;i<24;i++){
+     const t=from+i*hour;
+     const b={label:String(i).padStart(2,'0')+':00',live:false,...totals()};
+     trend.push(b);slots.push(b);ranges.push([t,t+hour]);
+   }
+ }else{
+   for(let t=from;t<to;t+=day){
+     const label=dateKey(t).slice(0,annual?7:10);
+     if(trend.at(-1)?.label!==label){
+       trend.push({label,live:false,...totals()});
+       ranges.push([t,t+day]);
+     }else ranges.at(-1)[1]=t+day;
+     slots.push(trend.at(-1));
+   }
  }
+ for(let i=0;i<trend.length;i++){
+   const [l,r]=ranges[i];
+   if(intervals.some(([a0,b0])=>a0<r&&b0>l))trend[i].live=true;
+ }
+ const step=daily?hour:day;
  const where=" WHERE room=? AND time>=? AND time<? AND sceneId!='unassigned'";
  let anonymousChats=0;
  // Narrow ranges use the time index. For wide periods, scan only the covering
@@ -63,11 +84,13 @@ function stream(a,room,from,to,annual,cutoff=to){
  stmt.setReturnArrays(true);
  for(const [time,sceneId,uid,user] of stmt.iterate(room,from,cutoff)){
    if(!addViewer(people,{room,uid,user,time}))anonymousChats++;
-   seen.add(sceneId);out.chats++;days[Math.floor((time-from)/day)].chats++;
+   seen.add(sceneId);out.chats++;
+   const slot=slots[Math.floor((time-from)/step)];if(slot)slot.chats++;
    weekdays[weekday(time)].chats++;hours[clock(time)].chats++;
  }
  for(const row of a.sql('SELECT room,time,sceneId,uid,user,kind,price,guardLevel FROM records'+where).iterate(room,from,cutoff)){
-   seen.add(row.sceneId);record(row,out);record(row,days[Math.floor((row.time-from)/day)]);
+   seen.add(row.sceneId);record(row,out);
+   const slot=slots[Math.floor((row.time-from)/step)];if(slot)record(row,slot);
    weekdays[weekday(row.time)].yuan+=row.price||0;hours[clock(row.time)].yuan+=row.price||0;
    if(row.price>0)addViewer(payers,row,row.price);
    if(row.kind==='guard'&&identity(row)?.startsWith('uid:'))guards.add(row.uid);
@@ -79,13 +102,14 @@ function stream(a,room,from,to,annual,cutoff=to){
    estimatedPayers:[...payers.values()].filter(x=>!x.uid).length,trend:trend.map(finish)},timing.duration);
  return {summary,uids,speakerRank:top(people.values()),payerRank:top(payers.values()).map(x=>({...x,yuan:rounded(x.count)}))};
 }
-function windowData(q,room,from,to,annual,version,cutoff=to){
- return memo(q,['window',room,from,to,cutoff,annual],version,()=>stream(q.archive,room,from,to,annual,cutoff));
+function windowData(q,room,from,to,kind,version,cutoff=to){
+ return memo(q,['window',room,from,to,cutoff,kind],version,()=>stream(q.archive,room,from,to,kind,cutoff));
 }
 function previousBounds(from,to,period,mode,now){
  const d=new Date(from+zone);
  if(period==='year')d.setUTCFullYear(d.getUTCFullYear()-1);
  else if(period==='week')d.setUTCDate(d.getUTCDate()-7);
+ else if(period==='day')d.setUTCDate(d.getUTCDate()-1);
  else d.setUTCMonth(d.getUTCMonth()-1);
  const prev=d.getTime()-zone;
  if(mode==='elapsed'&&now>=from&&now<to){
@@ -101,7 +125,7 @@ function previousBounds(from,to,period,mode,now){
  return [prev,from];
 }
 function period(q,p,hydrate=false){
- const room=roomFor(q.archive,p),kind=p.get('period')||'month',annual=kind==='year';
+ const room=roomFor(q.archive,p),kind=p.get('period')||'month';
  const part=p.get('part')??'full',mode=p.get('comparison')??'natural';
  if(!['summary','audience','content','full'].includes(part)||!['natural','elapsed'].includes(mode))throw badInput('报告选项无效');
  const [from,to]=bounds(p),version=snapshot(q,[room]);
@@ -117,11 +141,11 @@ function period(q,p,hydrate=false){
  }
  const current=now>=from&&now<to;
  const effectiveTo=mode==='elapsed'&&current?now:to;
- const result={room,from,to,effectiveTo,version,part,current,asOf:now,comparison:mode};
+ const result={room,period:kind,from,to,effectiveTo,version,part,current,asOf:now,comparison:mode};
  if(part!=='content'){
    const [prev,stop]=previousBounds(from,to,kind,mode,now);
-   const cur=windowData(q,room,from,to,annual,version,effectiveTo);
-   const old=windowData(q,room,prev,stop,annual,version);
+   const cur=windowData(q,room,from,to,kind,version,effectiveTo);
+   const old=windowData(q,room,prev,stop,kind,version);
    if(part!=='audience'){
      Object.assign(result,cur.summary,{previous:old.summary,changes:{}});
      for(const k of ['chats','speakers','yuan','orders','duration']){
@@ -206,9 +230,9 @@ function compareRooms(q,p){
  if(raw.length<2||raw.length>8||raw.some(x=>!roomId(x)))throw badInput('请选择 2 至 8 个房间');
  const rooms=raw.map(x=>a.canonical(x));
  if(new Set(rooms).size!==rooms.length)throw badInput('不能重复选择同一房间');
- const [from,to]=bounds(p),sets=[],rows=[];
+ const [from,to]=bounds(p),kind=p.get('period')||'month',sets=[],rows=[];
  for(const room of rooms){
-   const {summary:s,uids}=windowData(q,room,from,to,p.get('period')==='year',snapshot(q,[room]));
+   const {summary:s,uids}=windowData(q,room,from,to,kind,snapshot(q,[room]));
    const {trend,weekdays,hours,...metrics}=s;
    rows.push({...metrics,known:uids.length,chatsPerScene:ratio(s.chats,s.starts),chatsPerHour:ratio(s.chats*hour,s.duration)});
    sets.push(new Set(uids));

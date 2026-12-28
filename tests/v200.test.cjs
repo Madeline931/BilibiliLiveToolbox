@@ -307,10 +307,36 @@ check('203 guardHighlights never crowded out by 35 newer SCs and trend tracks sc
  const d=view();
  assert.equal(d.highlights.length,30);
  assert.equal(d.guardHighlights.length,3);
- assert.equal(d.scHighlights.length,30);
+ assert.equal(d.scHighlights.length,35);
  assert.ok(d.guardHighlights.some(h=>h.kind==='guard'&&h.price===138));
  const rep=period({part:'summary'});
  const scDay=rep.trend.find(b=>b.scOrders>0);
  assert.equal(scDay.scOrders,35);
  assert.equal(scDay.sc,1050);
+});
+check('204 daily period returns 24 hourly buckets, marks live slots, and compares previous day',({period})=>{
+ const d=period({period:'day',date:'2026-12-07',part:'summary'});
+ assert.equal(d.period,'day');
+ assert.equal(d.trend.length,24);
+ assert.equal(d.chats,1);
+ assert.equal(d.previous.chats,1);
+ assert.equal(d.changes.chats.delta,0);
+ assert.ok(d.trend.some(b=>b.live));
+ assert.ok(d.trend.some(b=>!b.live&&b.chats===0));
+});
+check('204 viewer supports custom from/to time range and returns full guard/sc highlights without 30 cap',({run,add,room,start})=>{
+ for(let i=0;i<40;i++)add({uid:'701',key:room+'|sc|full'+i,kind:'sc',price:30,text:'长列表'+i,time:start+200+i});
+ const day1=run('viewer',{uid:'701',scope:'room',from:String(start-60000),to:String(start+600000)}).people[0];
+ assert.equal(day1.chats,1);
+ assert.equal(day1.participated,1);
+ assert.equal(day1.totalScenes,1);
+ assert.equal(day1.scHighlights.length,40);
+ assert.equal(day1.guardHighlights.length,1);
+ assert.equal(day1.highlights.length,30);
+ const day2=run('viewer',{uid:'701',scope:'room',from:String(start+86400000-60000),to:String(start+86400000+600000)}).people[0];
+ assert.equal(day2.chats,1);
+ assert.equal(day2.scHighlights.length,0);
+ assert.equal(day2.guardHighlights.length,1);
+ assert.throws(()=>run('viewer',{uid:'701',from:'200',to:'100'}),{status:400});
+ assert.throws(()=>run('viewer',{uid:'701',from:'abc',to:'200'}),{status:400});
 });

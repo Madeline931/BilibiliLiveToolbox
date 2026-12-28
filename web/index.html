@@ -148,7 +148,7 @@
         <div class="toolbar">
           <label>房间 <select id="report-room"></select></label>
           <div id="period-controls" class="toolbar">
-            <label>周期 <select id="report-period"><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
+            <label>周期 <select id="report-period"><option value="day">日报</option><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
             <label>日期 <input type="date" id="report-date" autocomplete="off"></label>
             <label id="comparison-control">环比 <select id="report-comparison"><option value="natural">上个自然周期</option><option value="elapsed">同期进度</option></select></label>
             <button id="report-go" class="primary">生成报告</button>
@@ -182,6 +182,11 @@
         <div id="compare-result" aria-live="polite"></div>
       </section>
       <section id="viewer-panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
+        <div id="viewer-context" class="analysis-refresh-bar viewer-context-bar" hidden>
+          <button id="viewer-back" type="button" class="subtle">← 返回榜单</button>
+          <span id="viewer-context-text" class="muted"></span>
+          <button id="viewer-all-time" type="button" class="subtle">切换为全部历史</button>
+        </div>
         <article class="glass report viewer-search">
           <div class="toolbar">
             <select aria-label="查找方式" id="viewer-mode"><option value="uid">UID</option><option value="name">完整昵称</option></select>
@@ -191,6 +196,10 @@
             </div>
             <select aria-label="查询范围" id="viewer-scope"><option value="room">当前房间</option><option value="all">全部房间</option></select>
             <button id="viewer-go" class="primary">查询画像</button>
+          </div>
+          <div class="toolbar viewer-range-bar">
+            <label>时间范围 <select id="viewer-range" aria-label="画像时间范围"><option value="all">全部历史</option><option value="custom">指定日期</option></select></label>
+            <span id="viewer-dates" class="viewer-dates" hidden><input type="date" id="viewer-from" autocomplete="off" aria-label="开始日期"> 至 <input type="date" id="viewer-to" autocomplete="off" aria-label="结束日期"></span>
           </div>
           <small class="muted">联想限当前房间。跨房间仅按 UID 关联，缺失 UID 的同名记录逐场展示。</small>
         </article>

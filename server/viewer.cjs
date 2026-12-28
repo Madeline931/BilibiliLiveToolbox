@@ -64,10 +64,11 @@ function labels(x,emotes){
  if(rooms>=3)add('跨房活跃',rooms+' 个房间发过言');
  return tags;
 }
-function profile(q,room,uid,name,all){
+function profile(q,room,uid,name,all,from=null,to=null){
  const a=q.archive,groups=new Map();
- const where=(all?'':'room=? AND ')+(uid?'uid':'user')+"=? AND sceneId!='unassigned'";
- const args=all?[uid]:[room,uid||name];
+ const rangeSQL=from!=null?' AND time>=? AND time<?':'';
+ const where=(all?'':'room=? AND ')+(uid?'uid':'user')+"=? AND sceneId!='unassigned'"+rangeSQL;
+ const args=[...(all?[uid]:[room,uid||name]),...(from!=null?[from,to]:[])];
  // Newest chats first across the entire scope, with a stable tie-breaker. Only
  // content analysis is capped. The remaining rows still contribute all metrics.
  for(const table of ['chats','records']){
@@ -108,13 +109,14 @@ function profile(q,room,uid,name,all){
        }else if(row.kind==='guard'||row.kind==='sc'){
          const item={room:row.room,sceneId:row.sceneId,time:row.time,kind:row.kind,text:row.text,price:row.price,guardLevel:row.guardLevel};
          if(x.highlights.length<30)x.highlights.push(item);
-         if(row.kind==='guard'&&x.guardHighlights.length<30)x.guardHighlights.push(item);
-         if(row.kind==='sc'&&x.scHighlights.length<30)x.scHighlights.push(item);
+         if(row.kind==='guard')x.guardHighlights.push(item);
+         if(row.kind==='sc')x.scHighlights.push(item);
        }
      }
    }
  }
- const scenes=all?a.rows('SELECT id,startedAt FROM scenes'):a.rows('SELECT id,startedAt FROM scenes WHERE room=?',room);
+ const scenes=all?a.rows('SELECT id,startedAt,endedAt,lastLiveAt FROM scenes'):a.rows('SELECT id,startedAt,endedAt,lastLiveAt FROM scenes WHERE room=?',room);
+ const rangeScenes=from!=null?scenes.filter(s=>s.startedAt<to&&(s.endedAt||s.lastLiveAt||s.startedAt)>=from):null;
  const people=[];
  for(const x of groups.values()){
    const {sample,names,rooms,gifts,emotes,...out}=x;
@@ -127,8 +129,12 @@ function profile(q,room,uid,name,all){
    out.names=out.nameHistory.map(v=>v.name);
    out.user=[...names.values()].sort((a,b)=>b.last-a.last)[0]?.name||'';
    out.scenes=[...x.scenes];out.participated=x.scenes.size;
-   const start=Math.min(x.first,...scenes.filter(s=>x.scenes.has(s.id)).map(s=>s.startedAt));
-   out.totalScenes=out.participated+scenes.filter(s=>s.startedAt>=start&&!x.scenes.has(s.id)).length;
+   if(rangeScenes){
+     out.totalScenes=out.participated+rangeScenes.filter(s=>!x.scenes.has(s.id)).length;
+   }else{
+     const start=Math.min(x.first,...scenes.filter(s=>x.scenes.has(s.id)).map(s=>s.startedAt));
+     out.totalScenes=out.participated+scenes.filter(s=>s.startedAt>=start&&!x.scenes.has(s.id)).length;
+   }
    out.attendanceRate=ratio(out.participated,out.totalScenes);out.chatsPerScene=ratio(x.chats,out.participated);
    out.days=Math.floor((x.last+zone)/day)-Math.floor((x.first+zone)/day)+1;
    out.footprints=all?[...rooms.values()].map(v=>({...v,yuan:rounded(v.yuan),share:ratio(v.chats,x.chats)})).sort((a,b)=>b.chats-a.chats):[];
@@ -140,8 +146,15 @@ function profile(q,room,uid,name,all){
 function viewer(q,p){
  const room=roomFor(q.archive,p),uid=p.get('uid'),name=(p.get('name')||'').trim(),scope=p.get('scope')??'room';
  if(!['all','room'].includes(scope)||(!uid&&!name)||uid&&(!known(uid)||name)||name.length>200||scope==='all'&&!uid)throw badInput('跨房间查询需要有效 UID，房间内请指定 UID 或完整昵称');
+ let from=null,to=null;
+ if(p.has('from')||p.has('to')){
+   const rf=p.get('from')||'',rt=p.get('to')||'';
+   if(!/^\d{1,16}$/.test(rf)||!/^\d{1,16}$/.test(rt))throw badInput('时间范围无效');
+   from=Number(rf);to=Number(rt);
+   if(!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||from>=to)throw badInput('时间范围无效');
+ }
  const all=scope==='all',version=snapshot(q,all?null:[room]);
- const people=memo(q,['viewer',room,uid,name,scope],version,()=>profile(q,room,uid,name,all));
- return {room,scope,version,matchedOnly:!uid,people};
+ const people=memo(q,['viewer',room,uid,name,scope,from,to],version,()=>profile(q,room,uid,name,all,from,to));
+ return {room,scope,from,to,version,matchedOnly:!uid,people};
 }
 module.exports={viewer,suggest,directory};

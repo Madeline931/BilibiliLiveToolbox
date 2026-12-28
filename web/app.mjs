@@ -825,12 +825,12 @@ function deltaBadge(prevText,delta,rate,format=metric){
     const diff=delta?'（'+(delta>0?'+':'−')+format(Math.abs(delta))+'）':'';
     return node('span',{class:'delta-wrap'},node('span',{class:'delta-prev'},'上期 '+prevText),node('span',{class:'delta-pill '+cls},tag+diff));
 }
-function rankCard(title,rows,kind='word'){
+function rankCard(title,rows,kind='word',origin=null){
     const max=rows[0]?.count||1;
     return analysisCard(title,rows.length?node('ol',{class:'rank-list'},...rows.map((r,i)=>{
         const speaker=kind==='speaker'||kind==='payer';
         let label=r.word||r.name||r.user||r.uid||'未命名';
-        if(speaker)label=node('button',{class:'user',onClick:()=>showViewer(r)},label+(r.uid?'':' · 昵称估计'));
+        if(speaker)label=node('button',{class:'user',onClick:()=>showViewer(r,origin)},label+(r.uid?'':' · 昵称估计'));
         const img=kind==='emoji'?image(r,'rank-thumbnail'):null;
         if(img)img.addEventListener('error',()=>img.hidden=true);
         return node('li',{},node('small',{class:'rank-medal'},i+1),img,
@@ -858,7 +858,7 @@ function reportTable(headers,rows,cls=''){
         node('thead',{},node('tr',{},...headers.map(x=>node('th',{scope:'col'},x)))),
         node('tbody',{},...rows.map(row=>node('tr',{},...row.map(x=>node('td',{},x)))))));
 }
-let trendMode='table',trendMetric='chats';
+let trendMode='table',trendMetric='chats',trendShowValues=true,trendHideEmpty=true;
 function svgEl(tag,attrs={},...kids){
     if(typeof document==='undefined'||!document.createElementNS)return node(tag,attrs,...kids);
     const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
@@ -866,8 +866,7 @@ function svgEl(tag,attrs={},...kids){
     for(const k of kids)if(k!=null)el.append(k);
     return el;
 }
-function trendChart(d,selected){
-    const rows=d.trend||[];
+function trendChart(rows,selected,showValues=true){
     if(!rows.length)return blank('暂无趋势数据');
     const seriesMap={
         chats:[{key:'chats',label:'弹幕',cls:'s-pink',fmt:metric}],
@@ -882,12 +881,14 @@ function trendChart(d,selected){
     };
     const list=seriesMap[selected]||seriesMap.chats;
     const isMoney=selected!=='chats';
-    const W=760,H=236,padL=58,padR=18,padT=18,padB=34,pw=W-padL-padR,ph=H-padT-padB;
+    const W=840,H=250,padL=60,padR=22,padT=24,padB=34,pw=W-padL-padR,ph=H-padT-padB;
     const rawMax=Math.max(0,...rows.flatMap(r=>list.map(s=>Number(r[s.key])||0)));
     const maxV=rawMax>0?rawMax:1;
     const xAt=i=>rows.length<=1?padL+pw/2:padL+i/(rows.length-1)*pw;
     const yAt=v=>padT+ph-(Math.max(0,Number(v)||0)/maxV)*ph;
     const shortY=v=>isMoney?(v>=10000?'¥'+(v/10000).toFixed(1)+'万':'¥'+Math.round(v)):(v>=10000?(v/10000).toFixed(1)+'万':String(Math.round(v)));
+    const shortVal=v=>isMoney?(v>=10000?'¥'+(v/10000).toFixed(1)+'万':v>=1000?'¥'+(v/1000).toFixed(1)+'k':'¥'+Math.round(v))
+        :(v>=10000?(v/10000).toFixed(1)+'万':String(Math.round(v)));
     const shortX=lbl=>lbl.length===10?lbl.slice(5):lbl;
     const svg=svgEl('svg',{class:'trend-svg',viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':'互动与营收折线图'});
     for(let i=0;i<=4;i++){
@@ -895,17 +896,19 @@ function trendChart(d,selected){
         svg.append(svgEl('line',{class:'chart-grid',x1:padL,y1:y.toFixed(1),x2:W-padR,y2:y.toFixed(1)}));
         svg.append(svgEl('text',{class:'chart-axis',x:padL-8,y:(y+4).toFixed(1),'text-anchor':'end'},shortY(val)));
     }
-    const step=Math.max(1,Math.ceil(rows.length/8));
+    const step=Math.max(1,Math.ceil(rows.length/10));
     rows.forEach((r,i)=>{
         if(i%step!==0&&i!==rows.length-1)return;
         svg.append(svgEl('text',{class:'chart-axis',x:xAt(i).toFixed(1),y:H-10,'text-anchor':'middle'},shortX(r.label)));
     });
-    const detail=node('div',{class:'trend-readout'},'悬停或点击数据点查看每日完整明细');
+    const detail=node('div',{class:'trend-readout'},'悬停或点击数据点查看完整明细');
     const describe=r=>`${r.label} · 弹幕 ${metric(r.chats)} · 大航海 ${r.orders} 笔 / ${money.format(r.guard)} · SC ${r.scOrders||0} 笔 / ${money.format(r.sc)} · 总营收 ${money.format(r.yuan)}`;
     const activeIndex=rows.reduce((best,r,i)=>(Number(r[list[0].key])||0)>=(Number(rows[best][list[0].key])||0)?i:best,0);
     detail.textContent=describe(rows[activeIndex]);
-    for(const s of list){
-        const pts=rows.map((r,i)=>[xAt(i),yAt(r[s.key])]);
+    let primaryPts=null;
+    for(const [si,s] of list.entries()){
+        const pts=rows.map((r,i)=>[xAt(i),yAt(r[s.key]),Number(r[s.key])||0]);
+        if(si===0)primaryPts=pts;
         const lineD=pts.map(([x,y],i)=>(i?'L':'M')+x.toFixed(1)+','+y.toFixed(1)).join(' ');
         if(list.length===1){
             const areaD=lineD+` L${pts.at(-1)[0].toFixed(1)},${(padT+ph).toFixed(1)} L${pts[0][0].toFixed(1)},${(padT+ph).toFixed(1)} Z`;
@@ -914,41 +917,67 @@ function trendChart(d,selected){
         svg.append(svgEl('path',{class:'chart-line '+s.cls,d:lineD}));
         pts.forEach(([x,y],i)=>{
             const r=rows[i],info=describe(r);
-            const dot=svgEl('circle',{class:'chart-dot '+s.cls,cx:x.toFixed(1),cy:y.toFixed(1),r:rows.length>20?'3.2':'4.2',tabindex:'0','aria-label':info},svgEl('title',{},info));
+            const dot=svgEl('circle',{class:'chart-dot '+s.cls,cx:x.toFixed(1),cy:y.toFixed(1),r:rows.length>20?'3.4':'4.3',tabindex:'0','aria-label':info},svgEl('title',{},info));
             dot.addEventListener?.('mouseenter',()=>{detail.textContent=info});
             dot.addEventListener?.('focus',()=>{detail.textContent=info});
             dot.addEventListener?.('click',()=>{detail.textContent=info});
             svg.append(dot);
         });
     }
+    if(showValues&&primaryPts){
+        const s=list[0],placed=[];
+        const cands=primaryPts.map(([x,y,val],i)=>{
+            const prev=i>0?primaryPts[i-1][2]:-1,next=i<primaryPts.length-1?primaryPts[i+1][2]:-1;
+            const prio=val===rawMax&&val>0?4:(val>prev&&val>=next&&val>0)?3:(i===0||i===primaryPts.length-1)?2:1;
+            return {i,x,y,val,prio};
+        }).filter(c=>c.val>0||rawMax===0).sort((a,b)=>b.prio-a.prio||b.val-a.val||a.i-b.i);
+        for(const c of cands){
+            const txt=shortVal(c.val),w=txt.length*6.6+10;
+            const lx=Math.max(padL+w/2,Math.min(W-padR-w/2,c.x));
+            const ly=Math.max(14,c.y-9);
+            const box=[lx-w/2,lx+w/2,ly-11,ly+3];
+            if(placed.some(([x1,x2,y1,y2])=>box[0]<x2&&box[1]>x1&&box[2]<y2&&box[3]>y1))continue;
+            placed.push(box);
+            svg.append(svgEl('text',{class:'chart-val '+s.cls,x:lx.toFixed(1),y:ly.toFixed(1),'text-anchor':'middle'},txt));
+        }
+    }
     const legend=node('div',{class:'chart-legend'},...list.map(s=>node('span',{class:'legend-item '+s.cls},node('i',{}),s.label)));
     return node('div',{class:'trend-chart-wrap'},svg,node('div',{class:'trend-chart-foot'},legend,detail));
 }
 function trendSection(d){
-    const peak=Math.max(1,...d.trend.map(b=>b.chats)),high=Math.max(.01,...d.trend.map(b=>b.yuan)),
-        orders=Math.max(1,...d.trend.map(b=>b.orders)),scOrders=Math.max(1,...d.trend.map(b=>b.scOrders||0)),
-        scPeak=Math.max(.01,...d.trend.map(b=>b.sc||0));
+    const unit=d.period==='day'?'时段':d.period==='year'?'月':'日';
+    const activeRows=d.trend.filter(v=>v.live||v.chats>0||v.records>0);
+    const hiddenCount=d.trend.length-activeRows.length;
     const bar=(text,f)=>node('div',{class:'trend-value'},text,analysisMeter(f));
     const body=node('div',{class:'trend-body'});
     const metricsBar=node('div',{class:'trend-metrics'});
+    const headRight=node('div',{class:'trend-head-actions'});
+    const headBadge=node('small',{class:'muted trend-hidden-note'});
     const metricDefs=[['chats','弹幕'],['yuan','总营收'],['guard','大航海'],['sc','SC'],['rev','营收对比']];
     const modeBtns=[['table','表格'],['chart','折线图']];
-    const modeBar=node('div',{class:'segmented-mini',role:'group','aria-label':'趋势展示方式'});
     const draw=()=>{
-        modeBar.replaceChildren(...modeBtns.map(([m,lbl])=>node('button',{type:'button',class:trendMode===m?'active':'',onClick:()=>{trendMode=m;draw()}},lbl)));
+        const rows=(trendHideEmpty&&activeRows.length)?activeRows:d.trend;
+        headBadge.textContent=trendHideEmpty&&hiddenCount>0&&activeRows.length?`已隐藏 ${hiddenCount} 个未开播${unit}`:'';
+        const hideBtn=node('button',{type:'button',class:'metric-pill'+(trendHideEmpty?' active':''),'aria-pressed':String(trendHideEmpty),onClick:()=>{trendHideEmpty=!trendHideEmpty;draw()}},'剔除未开播'+unit);
+        const valBtn=trendMode==='chart'?node('button',{type:'button',class:'metric-pill'+(trendShowValues?' active':''),'aria-pressed':String(trendShowValues),onClick:()=>{trendShowValues=!trendShowValues;draw()}},'显示数值'):null;
+        const modeBar=node('div',{class:'segmented-mini',role:'group','aria-label':'趋势展示方式'},...modeBtns.map(([m,lbl])=>node('button',{type:'button',class:trendMode===m?'active':'',onClick:()=>{trendMode=m;draw()}},lbl)));
+        headRight.replaceChildren(...[hideBtn,valBtn,modeBar].filter(Boolean));
         metricsBar.hidden=trendMode!=='chart';
         if(trendMode==='chart'){
             metricsBar.replaceChildren(...metricDefs.map(([k,lbl])=>node('button',{type:'button',class:'metric-pill'+(trendMetric===k?' active':''),onClick:()=>{trendMetric=k;draw()}},lbl)));
-            body.replaceChildren(trendChart(d,trendMetric));
+            body.replaceChildren(trendChart(rows,trendMetric,trendShowValues));
         }else{
-            body.replaceChildren(reportTable(['北京时间','弹幕','大航海笔数','大航海金额','SC 笔数','SC 金额','总营收'],d.trend.map(v=>[
+            const peak=Math.max(1,...rows.map(b=>b.chats)),high=Math.max(.01,...rows.map(b=>b.yuan)),
+                orders=Math.max(1,...rows.map(b=>b.orders)),scOrders=Math.max(1,...rows.map(b=>b.scOrders||0)),
+                scPeak=Math.max(.01,...rows.map(b=>b.sc||0));
+            body.replaceChildren(reportTable(['北京时间','弹幕','大航海笔数','大航海金额','SC 笔数','SC 金额','总营收'],rows.map(v=>[
                 v.label,bar(v.chats,v.chats/peak),bar(v.orders,v.orders/orders),money.format(v.guard),
                 bar(v.scOrders||0,(v.scOrders||0)/scOrders),bar(money.format(v.sc||0),(v.sc||0)/scPeak),bar(money.format(v.yuan),v.yuan/high)])));
         }
     };
     draw();
     return node('section',{class:'glass analysis-card'},
-        node('div',{class:'card-head-inline'},node('h3',{},'互动与营收趋势'),modeBar),
+        node('div',{class:'card-head-inline'},node('div',{class:'trend-title-wrap'},node('h3',{},'互动与营收趋势'),headBadge),headRight),
         metricsBar,body);
 }
 function highlightsSection(x){
@@ -959,22 +988,27 @@ function highlightsSection(x){
         const k=[r.kind,r.room,r.time,r.price,r.text].join('|');
         if(seen.has(k))return false;seen.add(k);return true;
     }).sort((a,b)=>b.time-a.time);
-    let filter='all';
+    let filter='all',expanded=false;
+    const PAGE=50;
     const bar=node('div',{class:'segmented-mini',role:'group','aria-label':'记录筛选'});
     const body=node('div',{});
     const note=x.orders===0&&x.observedGuardLevel>0
-        ?node('p',{class:'muted highlight-note'},'近期弹幕显示当前为'+['','总督','提督','舰长'][x.observedGuardLevel]+'，开通记录不在当前归档范围内。'):null;
+        ?node('p',{class:'muted highlight-note'},'近期弹幕显示当前为'+['','总督','提督','舰长'][x.observedGuardLevel]+'，开通记录不在当前统计范围内。'):null;
     const draw=()=>{
         const tabs=[['all','全部 ('+all.length+')'],['guard','大航海 ('+guards.length+')'],['sc','SC ('+scs.length+')']];
-        bar.replaceChildren(...tabs.map(([k,lbl])=>node('button',{type:'button',class:filter===k?'active':'',onClick:()=>{filter=k;draw()}},lbl)));
+        bar.replaceChildren(...tabs.map(([k,lbl])=>node('button',{type:'button',class:filter===k?'active':'',onClick:()=>{filter=k;expanded=false;draw()}},lbl)));
         const list=filter==='guard'?guards:filter==='sc'?scs:all;
-        body.replaceChildren(list.length?reportTable(['北京时间','房间','类型','内容','金额'],list.map(r=>[
+        const shown=expanded?list:list.slice(0,PAGE);
+        const table=shown.length?reportTable(['北京时间','房间','类型','内容','金额'],shown.map(r=>[
             beijing(r.time),r.room,node('span',{class:'kind-pill '+(r.kind==='sc'?'kind-sc':'kind-guard')},r.kind==='sc'?'SC':'大航海'),
-            node('span',{class:'highlight-message'},r.text),r.price==null?'—':money.format(r.price)]),'highlights-table'):blank('暂无记录'));
+            node('span',{class:'highlight-message'},r.text),r.price==null?'—':money.format(r.price)]),'highlights-table'):blank('暂无记录');
+        const more=list.length>PAGE?node('div',{class:'highlight-more'},node('button',{type:'button',class:'subtle',onClick:()=>{expanded=!expanded;draw()}},
+            expanded?'收起至前 '+PAGE+' 条':'展开全部（共 '+list.length+' 条，当前显示前 '+PAGE+' 条）')):null;
+        body.replaceChildren(...[table,more].filter(Boolean));
     };
     draw();
     return node('section',{class:'glass analysis-card'},
-        node('div',{class:'card-head-inline'},node('h3',{},'最近大航海与 SC'),bar),
+        node('div',{class:'card-head-inline'},node('h3',{},'大航海与 SC 记录'),bar),
         note,body);
 }
 function summaryView(d){
@@ -1001,30 +1035,32 @@ function summaryView(d){
 }
 function audienceView(d){
     const x=d.retention;
+    const origin={period:d.period||'month',from:d.from,to:d.to,effectiveTo:d.effectiveTo||d.to,comparison:d.comparison||'natural'};
     return [analysisCard('观众留存 · 已知 UID',analysisKpis([['首次发言',x.newViewers],['历史观众',x.oldViewers],
         ['上期回访',x.returning,'上期 '+x.previousKnown+' 人'],['上期留存率',percent(x.rate)],['昵称估计',x.estimated,'不计入留存']],3)),
-        analysisGrid(rankCard('发言榜 · Top 10',d.speakerRank,'speaker'),rankCard('贡献榜 · Top 10',d.payerRank,'payer'))];
+        analysisGrid(rankCard('发言榜 · Top 10',d.speakerRank,'speaker',origin),rankCard('贡献榜 · Top 10',d.payerRank,'payer',origin))];
 }
 function contentView(d){
     return [node('div',{class:'analysis-meta-bar'},node('span',{class:'muted'},d.partial?'已统计 '+metric(d.coveredChats)+' 条弹幕，另有 '+d.pendingScenes+' 场在后台计算，榜单将自动更新。':'本期内容统计 · '+metric(d.coveredChats)+' 条弹幕')),
         analysisGrid(rankCard('热词 · Top 10',d.wordRank),rankCard('表情 · Top 10',d.emojiRank,'emoji'))];
 }
-function viewerCard(x,matched){
+function viewerCard(x,matched,range=null){
     const id=x.uid?'UID '+x.uid:'仅同场昵称 · 低可信';
     const more=matched&&x.uid?node('button',{class:'subtle',onClick:()=>showViewer(x)},'查看完整 UID 画像'):null;
     const names=x.nameHistory.map(n=>analysisLine(n.name,reportStamp(n.first)+' 至 '+reportStamp(n.last)));
     const note=x.contentSampled?'词频与表情仅统计最近 '+metric(x.contentSampleSize)+' 条弹幕，其余指标为全量。':'内容统计覆盖 '+metric(x.contentSampleSize)+' 条弹幕。';
+    const rangeTag=range?.from!=null?node('span',{class:'meta-pill'},'统计范围 '+reportStamp(range.from)+' 至 '+reportStamp(range.to-1)):null;
     const hero=node('section',{class:'glass analysis-card viewer-hero'},
         node('div',{class:'viewer-hero-head'},
             node('div',{class:'viewer-hero-title'},
-                node('h3',{},(x.user||'未记录昵称')+' · '+id),
+                node('h3',{},(x.user||'未记录昵称')+' · '+id,rangeTag),
                 node('small',{class:'muted'},beijing(x.first)+' 至 '+beijing(x.last)+' · 陪伴跨度 '+x.days+' 天')),
             more),
         x.tags.length?node('div',{class:'viewer-tags'},...x.tags.map(tag=>node('span',{class:'viewer-tag',title:tag.reason},
             node('strong',{},tag.label),node('small',{},' · '+tag.reason)))):null);
     return node('article',{class:'viewer-profile'},
         hero,
-        analysisKpis([['弹幕',metric(x.chats)],['参与场次',x.participated+' / '+x.totalScenes,'从首次参与起'],['出勤率',percent(x.attendanceRate)],
+        analysisKpis([['弹幕',metric(x.chats)],['参与场次',x.participated+' / '+x.totalScenes,range?.from!=null?'所选范围场次':'从首次参与起'],['出勤率',percent(x.attendanceRate)],
             ['场均发言',metric(x.chatsPerScene)],['消费总额',money.format(x.yuan),x.orders+' 笔大航海']],4),
         analysisGrid(
             analysisCard('消费构成',...['gift','sc','guard'].map((k,i)=>analysisLine(['礼物','SC','大航海'][i],money.format(x[k]),x[k]/(x.yuan||1)))),
@@ -1263,28 +1299,59 @@ function closeSuggestions(){
     $('viewer-suggestions').hidden=true;
     $('viewer-key').setAttribute('aria-expanded','false');$('viewer-key').removeAttribute('aria-activedescendant');
 }
-function showViewer(person){
+let viewerReturn=null,viewerExact=null;
+function syncViewerContext(){
+    const box=$('viewer-context');
+    if(!viewerReturn){box.hidden=true;return}
+    box.hidden=false;
+    const custom=$('viewer-range').value==='custom';
+    const names={day:'日报',week:'周报',month:'月报',year:'年报'};
+    const span=reportStamp(viewerReturn.from)+' 至 '+reportStamp(viewerReturn.to-1);
+    t('viewer-context-text',custom?'已按'+(names[viewerReturn.period]||'周期')+'范围（'+span+'）筛选':'已切换为全部历史（来自'+(names[viewerReturn.period]||'周期')+'榜单）');
+    $('viewer-all-time').hidden=!custom;
+}
+function showViewer(person,origin=null){
+    if(origin){
+        viewerReturn={...origin,scrollY:typeof window!=='undefined'?window.scrollY:0};
+        const fd=reportStamp(origin.from),td=reportStamp(origin.to-1);
+        $('viewer-range').value='custom';
+        $('viewer-dates').hidden=false;
+        $('viewer-from').value=fd;$('viewer-to').value=td;
+        viewerExact={from:origin.from,to:origin.effectiveTo||origin.to,fromDate:fd,toDate:td};
+    }
     selectReportTab('viewer');
+    syncViewerContext();
     $('viewer-mode').value=person.uid?'uid':'name';
     $('viewer-key').value=person.uid||person.user;
     $('viewer-scope').value='room';
     void queryViewer().catch(fail);
+}
+function viewerRangeParams(){
+    if($('viewer-range').value!=='custom')return {};
+    const fd=$('viewer-from').value,td=$('viewer-to').value;
+    if(!fd||!td)throw Error('请选择完整的起止日期');
+    if(viewerExact&&viewerExact.fromDate===fd&&viewerExact.toDate===td)return {from:String(viewerExact.from),to:String(viewerExact.to)};
+    const from=Date.parse(fd+'T00:00:00Z')-28800000,to=Date.parse(td+'T00:00:00Z')-28800000+86400000;
+    if(!Number.isFinite(from)||!Number.isFinite(to)||from>=to)throw Error('结束日期不能早于开始日期');
+    return {from:String(from),to:String(to)};
 }
 function queryViewer(){
     closeSuggestions();
     const key=$('viewer-key').value.trim();
     if(!key)throw Error('请输入 UID 或完整昵称');
     const mode=$('viewer-mode').value,scope=$('viewer-scope').value||'room';
+    const range=viewerRangeParams();
     cancelPanel('viewer-result');$('viewer-result').replaceChildren();
     if(mode==='name'&&scope==='all')throw Error('跨房间画像需要先选择 UID');
-    return panelRequest('viewer-result',url('/api/viewer',{room:reportScope(),scope,[mode]:key}),d=>{
-        if(!d.people.length)return [blank('未找到已归场记录。')];
+    return panelRequest('viewer-result',url('/api/viewer',{room:reportScope(),scope,[mode]:key,...range}),d=>{
+        const bounds=d.from!=null?{from:d.from,to:d.to}:null;
+        if(!d.people.length)return [blank(bounds?'所选时间范围内未找到已归场记录。':'未找到已归场记录。')];
         if(d.matchedOnly&&d.people.length>1)return [analysisCard('同名匹配 · 分开显示',...d.people.map(x=>{
             const item=node('details',{},node('summary',{},x.user+' · '+(x.uid?'UID '+x.uid:'同场昵称 · '+beijing(x.first))+' · '+x.chats+' 条'));
-            item.addEventListener('toggle',()=>{if(item.open&&item.childElementCount===1)item.append(viewerCard(x,true))});
+            item.addEventListener('toggle',()=>{if(item.open&&item.childElementCount===1)item.append(viewerCard(x,true,bounds))});
             return item;
         }))];
-        return d.people.map(x=>viewerCard(x,d.matchedOnly));
+        return d.people.map(x=>viewerCard(x,d.matchedOnly,bounds));
     });
 }
 action('viewer-go',queryViewer);
@@ -1293,6 +1360,32 @@ action('viewer-mode',()=>{
     closeSuggestions();cancelPanel('viewer-result');$('viewer-result').replaceChildren();
     if($('viewer-mode').value==='name')$('viewer-scope').value='room';
 },'change');
+action('viewer-range',()=>{
+    const custom=$('viewer-range').value==='custom';
+    $('viewer-dates').hidden=!custom;
+    if(!custom)viewerExact=null;
+    else if(!$('viewer-from').value||!$('viewer-to').value){
+        const today=reportStamp(Date.now());
+        $('viewer-from').value=today.slice(0,8)+'01';$('viewer-to').value=today;
+    }
+    syncViewerContext();
+    if($('viewer-key').value.trim())return queryViewer();
+},'change');
+for(const id of ['viewer-from','viewer-to'])action(id,()=>{
+    viewerExact=null;
+    if($('viewer-range').value==='custom'&&$('viewer-from').value&&$('viewer-to').value&&$('viewer-key').value.trim())return queryViewer();
+},'change');
+action('viewer-back',()=>{
+    const y=viewerReturn?.scrollY||0;
+    viewerReturn=null;syncViewerContext();
+    selectReportTab('period');
+    if(typeof window!=='undefined'&&typeof requestAnimationFrame==='function')requestAnimationFrame(()=>window.scrollTo({top:y,behavior:'smooth'}));
+});
+action('viewer-all-time',()=>{
+    $('viewer-range').value='all';$('viewer-dates').hidden=true;viewerExact=null;
+    syncViewerContext();
+    if($('viewer-key').value.trim())return queryViewer();
+});
 function searchViewer(e){
     cancelPanel('viewer-result');$('viewer-result').replaceChildren();
     closeSuggestions();
