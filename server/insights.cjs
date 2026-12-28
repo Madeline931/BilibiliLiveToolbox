@@ -25,15 +25,10 @@ function audit(a,sampleRoom){
 }
 
 function bump(map,k,n=1){if(k)map.set(k,(map.get(k)||0)+n)}
-function rollup(q,scene){
- const a=q.archive,{id,room,revision}=scene;
- const cacheKey=JSON.stringify(['rollup-v1',room,id]),dictHash=q.dictRevision;
- const dataRev=a.sceneDataVersion(room,id);
- const hit=a.one('SELECT payload FROM scene_cache WHERE cacheKey=? AND dictHash=? AND sceneRev=? AND dataRev=? AND cacheVer=?',cacheKey,dictHash,revision,dataRev,STATS_CACHE_VERSION);
- if(hit)return {...JSON.parse(hit.payload),cached:true};
+function collect(q,rows){
  const words=new Map(),emotes=new Map(),people=new Set();
  let messages=0;
- for(const r of a.sql('SELECT uid,user,room,payload FROM chats WHERE room=? AND sceneId=?').iterate(room,id)){
+ for(const r of rows){
    messages++;const who=identity(r);if(who)people.add(who);
    const row=JSON.parse(r.payload);
    for(const word of q.tokens(row))bump(words,word);
@@ -44,7 +39,15 @@ function rollup(q,scene){
      emotes.get(k).count++;
    }
  }
- const data={messages,words:[...words],emotes:[...emotes.values()],people:[...people]};
+ return {messages,words:[...words],emotes:[...emotes.values()],people:[...people]};
+}
+function rollup(q,scene){
+ const a=q.archive,{id,room,revision}=scene;
+ const cacheKey=JSON.stringify(['rollup-v1',room,id]),dictHash=q.dictRevision;
+ const dataRev=a.sceneDataVersion(room,id);
+ const hit=a.one('SELECT payload FROM scene_cache WHERE cacheKey=? AND dictHash=? AND sceneRev=? AND dataRev=? AND cacheVer=?',cacheKey,dictHash,revision,dataRev,STATS_CACHE_VERSION);
+ if(hit)return {...JSON.parse(hit.payload),cached:true};
+ const data=collect(q,a.sql('SELECT uid,user,room,payload FROM chats WHERE room=? AND sceneId=?').iterate(room,id));
  if(scene.endedAt>0)a.writeSceneCacheIfCurrent({cacheKey,dictHash,room,sceneId:id,sceneRev:revision,dataRev,mutationVersion:a.mutationVersion,payload:JSON.stringify(data)});
  return data;
 }
@@ -83,4 +86,4 @@ function aggregate(q,p){
  }
  return result;
 }
-module.exports={aggregate,audit,identity};
+module.exports={aggregate,audit,identity,collect,rollup};

@@ -1,22 +1,21 @@
 'use strict';
 // Dedicated, compile-time preview. Ignore the machine's live profile and configuration.
 const fs=require('fs'),path=require('path');
-function seed(a){
- const room='900001';
+function seed(a,room='900001',offset=0){
  const today=Math.floor((Date.now()+28800000)/86400000)*86400000-28800000;
  for(let day=1;day<=8;day++){
    const start=today-day*86400000+72000000,id=room+':'+start,end=start+3600000;
    const chats=[],records=[];
    for(let m=0;m<60;m++){
      if(m===22||m===23)continue;
-     const n=(m===day+27?56:4+(m*day)%13);
+     const n=(m===day+27?56:4+(m*day+offset)%13);
      for(let i=0;i<n;i++){
        const u=i%7;
-       const base={room,sceneId:id,time:start+m*60000+i*940,user:'模拟观众'+u,uid:u===6?'':String(701+u)};
+       const base={room,sceneId:id,time:start+m*60000+i*940,user:'模拟观众'+u,uid:u===6?'':String(701+u+(u>=3?offset:0))};
        chats.push({...base,key:room+':dmid:'+day+'-'+m+'-'+i,text:['今天也好听','哈哈哈哈','蓝莓派','欢迎回来','晚安','喜欢这首歌'][i%6]});
        if(i===0&&m%9===0){
          const kind=m===18?'guard':m===45?'sc':'gift';
-         records.push({...base,key:room+'|'+kind+'|'+day+'-'+m,kind,price:kind==='guard'?138:kind==='sc'?30:day,quantity:1,text:kind==='guard'?'舰长':'演示记录'});
+         records.push({...base,key:room+'|'+kind+'|'+day+'-'+m,kind,price:kind==='guard'?138:kind==='sc'?30:day,quantity:1,guardLevel:kind==='guard'?3:0,text:kind==='guard'?'舰长':'演示记录'});
        }
      }
    }
@@ -39,7 +38,10 @@ async function preview(createApp){
  let closed=false;
  const stop=()=>{if(closed)return;closed=true;app.close();try{fs.rmSync(dir,{recursive:true,force:true,maxRetries:5})}catch{}};
  try{
-   if(!native)seed(app.archive);
+   if(!native){
+     seed(app.archive);
+     if(process.argv.includes('--multi-room')){seed(app.archive,'900002',10);seed(app.archive,'900003',20)}
+   }
    const url=await app.start(native?Number(process.env.TOOLBOX_PORT):0);
    if(native)console.log('TOOLBOX_READY');
    else {

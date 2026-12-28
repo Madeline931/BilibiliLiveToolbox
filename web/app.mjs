@@ -61,7 +61,7 @@ async function api(path, options = {}) {
     const { method = 'GET', body, binary = false } = options;
     const headers = { 'X-Toolbox-Token': token };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store' });
+    const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal:options.signal });
     if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 401 && !$('token-dialog').open) $('token-dialog').showModal();
@@ -401,8 +401,10 @@ async function loadReplay(){
         return node('button',{title:desc(b),onClick:()=>jumpBin(b,chat?'chats':'records').catch(fail)},beijing(b.at).split(' ').at(-1)+' · '+(chat?b.chats+' 条':money.format(b.yuan)));
     }));
     const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
-    const spans=(label,list)=>list.map(([a,b])=>label+'  '+beijing(a)+' — '+beijing(b));
-    t('recap-events',[...spans('采集空档',d.gaps),...spans('停播',d.offline),...d.events.map(e=>beijing(e.at)+(e.observed?'（观察时间）':' ')+(types[e.type]||e.type))].join('\n')||'无已记录事件');
+    const intervals=(name,list)=>analysisCard(name+' · '+list.length,
+        ...list.map(([a,b])=>analysisLine(beijing(a)+' — '+beijing(b),durationLabel(b-a), (b-a)/(d.stop-d.from))));
+    $('recap-events').replaceChildren(analysisGrid(intervals('采集空档',d.gaps),intervals('停播',d.offline)),
+        analysisCard('场次事件 · '+d.events.length,...d.events.map(e=>analysisLine(beijing(e.at)+(e.observed?'（观察时间）':''),types[e.type]||e.type))));
 }
 action('recap-month',loadCalendar,'change');
 action('recap-step',loadReplay,'change');
@@ -770,7 +772,10 @@ async function archivePanel(action){
         if(backups.some(f=>f.file===wanted)&&!(task.action==='backup'&&task.state==='done'))select.value=wanted;
         t('archive-location','保存目录  '+dir);
         const bar=$('archive-progress');bar.hidden=!busy;
-        if(typeof task.percent==='number'&&task.percent<100)bar.value=task.percent;else bar.removeAttribute('value');
+        const known=typeof task.percent==='number'&&task.percent<100;
+        bar.classList.toggle('indeterminate',!known);
+        bar.firstElementChild.style.width=(known?task.percent:35)+'%';
+        if(known)bar.setAttribute('aria-valuenow',task.percent);else bar.removeAttribute('aria-valuenow');
         const label={backup:'备份已保存，快速校验通过',check:'完整性检查通过',rehearse:'迁移演练通过'}[task.action];
         t('archive-status',busy?task.stage+(typeof task.percent==='number'&&task.percent<100?' '+task.percent+'%':''):
             task.state==='failed'?'任务失败 · '+task.error:task.state==='done'?label+' · '+(task.result.durationMs/1000).toFixed(1)+' 秒':
@@ -789,72 +794,419 @@ for(const action of ['backup','check','rehearse']){
 }
 
 const reportStamp=t=>new Date(t+28800000).toISOString().slice(0,10);
-const reportRequests=new Map();
-function reportTable(headers,rows){
-    return node('div',{class:'report-scroll'},node('table',{class:'data-report'},
+const percent=x=>x==null||!Number.isFinite(x)?'—':(x*100).toFixed(1)+'%';
+const metric=x=>x==null?'—':x.toLocaleString('zh-CN',{maximumFractionDigits:2});
+const durationLabel=ms=>{
+    if(ms==null)return '待确定';
+    const sec=Math.floor(ms/1000);
+    return (sec>=3600?Math.floor(sec/3600)+' 小时 ':'')+(sec>=60?Math.floor(sec%3600/60)+' 分 ':'')+(sec<60||sec%60?sec%60+' 秒':'');
+};
+function analysisMeter(fraction){
+    const fill=node('i');
+    fill.style.width=Math.max(0,Math.min(1,fraction||0))*100+'%';
+    return node('span',{class:'analysis-meter','aria-hidden':'true'},fill);
+}
+function analysisLine(label,value,fraction=null){
+    return node('div',{class:'analysis-line'},node('span',{},label),node('strong',{},value),
+        fraction==null?null:analysisMeter(fraction));
+}
+function analysisGrid(...cards){return node('div',{class:'analysis-grid'},...cards)}
+function analysisCard(title,...items){
+    return node('section',{class:'glass analysis-card'},node('h3',{},title),...items.filter(Boolean));
+}
+function analysisKpis(rows,accent=-1){
+    return node('div',{class:'kpis analysis-kpis'},...rows.map(([label,value,sub],i)=>node('article',
+        {class:'glass kpi'+(i===accent?' total-kpi':'')},node('small',{class:'kpi-label'},label),node('b',{},value),
+        sub?node('small',{class:'kpi-sub'},sub):null)));
+}
+function deltaBadge(prevText,delta,rate,format=metric){
+    const cls=rate==null?'new':delta===0?'flat':delta>0?'up':'down';
+    const tag=rate==null?'新增':delta===0?'持平':(delta>0?'↑ ':'↓ ')+percent(Math.abs(rate));
+    const diff=delta?'（'+(delta>0?'+':'−')+format(Math.abs(delta))+'）':'';
+    return node('span',{class:'delta-wrap'},node('span',{class:'delta-prev'},'上期 '+prevText),node('span',{class:'delta-pill '+cls},tag+diff));
+}
+function rankCard(title,rows,kind='word'){
+    const max=rows[0]?.count||1;
+    return analysisCard(title,rows.length?node('ol',{class:'rank-list'},...rows.map((r,i)=>{
+        const speaker=kind==='speaker'||kind==='payer';
+        let label=r.word||r.name||r.user||r.uid||'未命名';
+        if(speaker)label=node('button',{class:'user',onClick:()=>showViewer(r)},label+(r.uid?'':' · 昵称估计'));
+        const img=kind==='emoji'?image(r,'rank-thumbnail'):null;
+        if(img)img.addEventListener('error',()=>img.hidden=true);
+        return node('li',{},node('small',{class:'rank-medal'},i+1),img,
+            analysisLine(label,kind==='payer'?money.format(r.yuan):metric(r.count),r.count/max));
+    })):blank('暂无记录'));
+}
+function guardCard(d){
+    return analysisCard('大航海履历',...['1','2','3','unknown'].map((k,i)=>{
+        const x=d.guardBreakdown[k];
+        if(i===3&&!x.orders)return null;
+        return analysisLine(['总督','提督','舰长','未分级'][i],x.orders+' 笔 · '+money.format(x.yuan),x.orders/(d.orders||1));
+    }));
+}
+function distribution(title,rows,labels){
+    const peak=Math.max(1,...rows.map(x=>x.chats));
+    return analysisCard(title,node('div',{class:'activity-bars'},...rows.map((v,i)=>{
+        const desc=labels[i]+' · '+v.chats+' 条弹幕'+(v.starts==null?'':' · 开播 '+v.starts+' 场 · '+money.format(v.yuan));
+        const fill=node('i');fill.style.height=v.chats/peak*100+'%';
+        return node('span',{tabindex:'0',title:desc,'aria-label':desc},node('span',{class:'activity-track'},fill),node('small',{},labels[i]));
+    })),node('details',{},node('summary',{},'逐项数据'),...rows.map((v,i)=>analysisLine(labels[i],v.chats+' 条'+(v.starts==null?'':' · '+v.starts+' 场 · '+money.format(v.yuan))))));
+}
+const hourLabels=Array.from({length:24},(_,i)=>String(i).padStart(2,'0'));
+function reportTable(headers,rows,cls=''){
+    return node('div',{class:'report-scroll'},node('table',{class:'data-report'+(cls?' '+cls:'')},
         node('thead',{},node('tr',{},...headers.map(x=>node('th',{scope:'col'},x)))),
         node('tbody',{},...rows.map(row=>node('tr',{},...row.map(x=>node('td',{},x)))))));
 }
+function summaryView(d){
+    const change=(key,format=metric)=>{
+        const {delta,rate}=d.changes[key];
+        return deltaBadge(format(d.previous[key]),delta,rate,format);
+    };
+    const peak=Math.max(1,...d.trend.map(b=>b.chats)),high=Math.max(.01,...d.trend.map(b=>b.yuan)),orders=Math.max(1,...d.trend.map(b=>b.orders));
+    const bar=(text,f)=>node('div',{class:'trend-value'},text,analysisMeter(f));
+    return [
+        node('div',{class:'analysis-meta-bar'},
+            node('span',{class:'meta-range'},reportStamp(d.from)+' 至 '+reportStamp(d.to-1)+' · 北京时间'+(d.current?'，截至 '+beijing(d.asOf):'')),
+            node('span',{class:'meta-pill'},'开播 '+d.starts+' 场'),
+            node('span',{class:'muted'},'对比 '+reportStamp(d.previous.from)+' 至 '+beijing(d.previous.to-1))),
+        analysisKpis([['弹幕总数',metric(d.chats),change('chats')],['发言人数',metric(d.speakers),change('speakers')],
+            ['归档营收',money.format(d.yuan),change('yuan',money.format)],['大航海笔数',d.orders,change('orders')],['直播时长',durationLabel(d.duration),change('duration',durationLabel)]],2),
+        analysisGrid(analysisCard('经营效率',analysisLine('场均时长',durationLabel(d.avgDuration)),analysisLine('每分钟弹幕',metric(d.chatsPerMin)),
+            analysisLine('每小时营收',d.yuanPerHour==null?'—':money.format(d.yuanPerHour)),analysisLine('人均发言',metric(d.chatsPerSpeaker)),
+            analysisLine('付费人数',d.payers+'（昵称估计 '+d.estimatedPayers+'）'),analysisLine('付费人数 / 发言人数',percent(d.payRate)),
+            node('small',{class:'muted'},'含未发言的付费观众。时长含 '+d.estimatedScenes+' 场估算，'+d.openScenes+' 场未确定结束。')),
+            analysisCard('归档营收构成',...['gift','sc','guard'].map((k,i)=>analysisLine(['礼物','SC','大航海'][i],money.format(d[k]),d[k]/(d.yuan||1))),
+                analysisLine('大航海已知 UID',d.guardUids),guardCard(d))),
+        analysisCard('互动与营收趋势',reportTable(['北京时间','弹幕','大航海笔数','大航海金额','总营收'],d.trend.map(v=>[
+            v.label,bar(v.chats,v.chats/peak),bar(v.orders,v.orders/orders),money.format(v.guard),bar(money.format(v.yuan),v.yuan/high)]))),
+        analysisGrid(distribution('星期分布 · 弹幕',d.weekdays,[...'一二三四五六日'].map(x=>'周'+x)),distribution('时段分布 · 弹幕',d.hours,hourLabels))
+    ];
+}
+function audienceView(d){
+    const x=d.retention;
+    return [analysisCard('观众留存 · 已知 UID',analysisKpis([['首次发言',x.newViewers],['历史观众',x.oldViewers],
+        ['上期回访',x.returning,'上期 '+x.previousKnown+' 人'],['上期留存率',percent(x.rate)],['昵称估计',x.estimated,'不计入留存']],3)),
+        analysisGrid(rankCard('发言榜 · Top 10',d.speakerRank,'speaker'),rankCard('贡献榜 · Top 10',d.payerRank,'payer'))];
+}
+function contentView(d){
+    return [node('div',{class:'analysis-meta-bar'},node('span',{class:'muted'},d.partial?'已统计 '+metric(d.coveredChats)+' 条弹幕，另有 '+d.pendingScenes+' 场在后台计算，榜单将自动更新。':'本期内容统计 · '+metric(d.coveredChats)+' 条弹幕')),
+        analysisGrid(rankCard('热词 · Top 10',d.wordRank),rankCard('表情 · Top 10',d.emojiRank,'emoji'))];
+}
+function viewerCard(x,matched){
+    const id=x.uid?'UID '+x.uid:'仅同场昵称 · 低可信';
+    const more=matched&&x.uid?node('button',{class:'subtle',onClick:()=>showViewer(x)},'查看完整 UID 画像'):null;
+    const names=x.nameHistory.map(n=>analysisLine(n.name,reportStamp(n.first)+' 至 '+reportStamp(n.last)));
+    const note=x.contentSampled?'词频与表情仅统计最近 '+metric(x.contentSampleSize)+' 条弹幕，其余指标为全量。':'内容统计覆盖 '+metric(x.contentSampleSize)+' 条弹幕。';
+    const hero=node('section',{class:'glass analysis-card viewer-hero'},
+        node('div',{class:'viewer-hero-head'},
+            node('div',{class:'viewer-hero-title'},
+                node('h3',{},(x.user||'未记录昵称')+' · '+id),
+                node('small',{class:'muted'},beijing(x.first)+' 至 '+beijing(x.last)+' · 陪伴跨度 '+x.days+' 天')),
+            more),
+        x.tags.length?node('div',{class:'viewer-tags'},...x.tags.map(tag=>node('span',{class:'viewer-tag',title:tag.reason},
+            node('strong',{},tag.label),node('small',{},' · '+tag.reason)))):null);
+    return node('article',{class:'viewer-profile'},
+        hero,
+        analysisKpis([['弹幕',metric(x.chats)],['参与场次',x.participated+' / '+x.totalScenes,'从首次参与起'],['出勤率',percent(x.attendanceRate)],
+            ['场均发言',metric(x.chatsPerScene)],['消费总额',money.format(x.yuan),x.orders+' 笔大航海']],4),
+        analysisGrid(
+            analysisCard('消费构成',...['gift','sc','guard'].map((k,i)=>analysisLine(['礼物','SC','大航海'][i],money.format(x[k]),x[k]/(x.yuan||1)))),
+            guardCard(x)),
+        analysisCard('身份与荣誉',
+            analysisGrid(
+                analysisLine('最近粉丝勋章',x.medal?x.medal.name+' Lv.'+x.medal.level:'未记录'),
+                analysisLine('最高荣耀等级',x.wealthLevel?'Lv.'+x.wealthLevel:'未记录')),
+            node('details',{},node('summary',{},'昵称记录 · '+names.length),...names)),
+        x.footprints.length?analysisCard('跨房间足迹',reportTable(['房间','弹幕','消费','大航海笔数','弹幕占比'],x.footprints.map(r=>[
+            roomLabel(r.room),r.chats,money.format(r.yuan),r.orders,percent(r.share)]))):null,
+        analysisGrid(distribution('发言时段 · 北京时间',x.hours.map(chats=>({chats})),hourLabels),rankCard('常送礼物 · Top 5',x.giftRank)),
+        node('div',{class:'analysis-meta-bar'},node('small',{class:'muted'},note)),
+        analysisGrid(rankCard('个人热词 · Top 10',x.wordRank),rankCard('常用表情 · Top 10',x.emojiRank,'emoji')),
+        analysisCard('最近大航海与 SC',x.highlights.length?reportTable(['北京时间','房间','类型','内容','金额'],x.highlights.map(r=>[
+            beijing(r.time),r.room,node('span',{class:'kind-pill '+(r.kind==='sc'?'kind-sc':'kind-guard')},r.kind==='sc'?'SC':'大航海'),
+            node('span',{class:'highlight-message'},r.text),r.price==null?'—':money.format(r.price)]),'highlights-table'):blank('暂无记录')));
+}
+
+const reportRequests=new Map();
+let reportTab='period',compareData=null,sceneChoices=[],sortKey='',ascending=false;
+let suggestionTimer,suggestionIndex=-1,viewerMatches=[],pollContent;
+const roomComparison=()=>$('compare-mode').value==='rooms';
 function reportScope(){
     const room=$('report-room').value;
     if(!room)throw Error('请先选择房间');
     return room;
 }
-async function panelRequest(id,route,draw){
-    const marker=Symbol();reportRequests.set(id,marker);
-    t(id,'查询中…');
-    try{
-        const result=await api(route);
-        if(reportRequests.get(id)===marker)$(id).replaceChildren(...draw(result));
-    }catch(e){if(reportRequests.get(id)===marker)t(id,e.message)}
+function cancelPanel(id){
+    reportRequests.get(id)?.abort();
+    reportRequests.delete(id);
 }
-function openReports(){
-    const known=[...new Set([...state.rooms.map(r=>r.room),...state.archiveRooms])];
-    const prior=$('report-room').value;
-    $('report-room').replaceChildren(...known.map(room=>opt(room,roomLabel(room))));
-    $('report-room').value=[prior,state.historyRoom,state.room,...known].find(x=>known.includes(x))||'';
-    if(!$('report-date').value)$('report-date').value=reportStamp(Date.now());
-    return reportRoomChanged();
+function beginPanel(id){
+    cancelPanel(id);
+    const controller=new AbortController();
+    reportRequests.set(id,controller);
+    return controller.signal;
+}
+function stopReports(){
+    clearTimeout(pollContent);clearTimeout(suggestionTimer);
+    for(const id of reportRequests.keys())cancelPanel(id);
+}
+function loading(id,text='正在查询…'){
+    $(id).replaceChildren(node('p',{class:'analysis-loading',role:'status'},text));
+}
+async function panelRequest(id,route,draw){
+    const signal=beginPanel(id);loading(id);
+    try{
+        const result=await api(route,{signal});
+        if(!signal.aborted)$(id).replaceChildren(...draw(result));
+    }catch(e){if(!signal.aborted)t(id,e.message)}
+}
+function periodParams(){
+    return {period:$('report-period').value,date:$('report-date').value};
+}
+async function generateReport(){
+    const room=reportScope(),params={room,...periodParams(),comparison:$('report-comparison').value||'natural'};
+    const signal=beginPanel('report-result');
+    clearTimeout(pollContent);
+    for(const id of ['report-result','audience-result','content-result'])$(id).replaceChildren();
+    loading('report-result','正在汇总本期和上期…');
+    const fetchPart=part=>api(url('/api/period',{...params,part}),{signal});
+    let d;
+    try{
+        d=await fetchPart('summary');
+        if(signal.aborted)return;
+        $('report-result').replaceChildren(...summaryView(d));
+    }catch(e){if(!signal.aborted)t('report-result',e.message);return}
+    const load=async(part,draw)=>{
+        const id=part+'-result';
+        try{
+            const r=await fetchPart(part);
+            if(signal.aborted)return;
+            if(d.version!==r.version){
+                $(id).replaceChildren(node('button',{onClick:()=>generateReport().catch(fail)},'归档已更新，刷新本期报告'));
+                return;
+            }
+            $(id).replaceChildren(...draw(r));
+            if(r.partial)pollContent=setTimeout(()=>load('content',contentView),2200);
+        }catch(e){if(!signal.aborted)t(id,e.message)}
+    };
+    loading('audience-result','正在统计新老观众…');loading('content-result','正在合并内容榜单…');
+    await Promise.all([load('audience',audienceView),load('content',contentView)]);
+}
+function controls(){
+    const period=reportTab==='period';
+    $('period-controls').hidden=!period&&!(reportTab==='compare'&&roomComparison());
+    $('comparison-control').hidden=$('report-go').hidden=!period;
+}
+const reportTabs=['period','compare','viewer'];
+function selectReportTab(tab){
+    reportTab=tab;
+    for(const key of reportTabs){
+        const btn=$('tab-'+key);btn.setAttribute('aria-selected',String(tab===key));btn.tabIndex=tab===key?0:-1;
+        $(key+'-panel').hidden=tab!==key;
+    }
+    controls();closeSuggestions();
+    if(tab==='period'&&!$('report-result').children.length&&$('report-room').value)void generateReport().catch(fail);
+}
+for(const [i,key] of reportTabs.entries()){
+    action('tab-'+key,()=>selectReportTab(key));
+    $('tab-'+key).addEventListener('keydown',e=>{
+        if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+        e.preventDefault();
+        const index=e.key==='Home'?0:e.key==='End'?2:(i+(e.key==='ArrowLeft'?2:1))%3;
+        selectReportTab(reportTabs[index]);$('tab-'+reportTabs[index]).focus();
+    });
+}
+function knownRooms(){return [...new Set([...state.rooms.map(r=>r.room),...state.archiveRooms])]}
+function openReports(origin){
+    const known=knownRooms();
+    const room=[origin==='live'?state.room:state.historyRoom,state.room,state.historyRoom,$('report-room').value,...known].find(x=>known.includes(x))||'';
+    $('report-room').replaceChildren(...known.map(r=>opt(r,roomLabel(r))));
+    $('report-room').value=room;
+    $('report-date').value=reportStamp(Date.now());$('report-period').value='month';
+    reportTab='period';
+    const ready=reportRoomChanged();
+    selectReportTab('period');
+    return ready;
+}
+function choice(value,title,caption,checked=false){
+    const input=node('input',{type:'checkbox',autocomplete:'off',value});
+    input.checked=checked;input.addEventListener('change',()=>{clearComparison();updateCount()});
+    return node('label',{class:'analysis-choice'},input,node('span',{},node('strong',{},title),node('small',{},caption)));
+}
+function clearComparison(){
+    cancelPanel('compare-result');compareData=null;sortKey='';$('compare-result').replaceChildren();
 }
 async function reportRoomChanged(){
-    reportRequests.clear();
-    for(const id of ['viewer-result','compare-result','report-result','compare-list'])$(id).replaceChildren();
+    stopReports();clearComparison();closeSuggestions();sceneChoices=[];
+    for(const id of ['viewer-result','report-result','audience-result','content-result','compare-list'])$(id).replaceChildren();
+    $('viewer-key').value='';$('scene-filter').value='';
     const room=$('report-room').value;
     if(!room){t('report-result','当前没有可分析的房间。');return}
-    const d=await api(url('/api/scenes',{room}));
-    if(room!==$('report-room').value)return;
-    $('compare-list').replaceChildren(...d.scenes.map(s=>node('label',{},node('input',{type:'checkbox',value:s.id}),sceneLabel(s))));
+    $('compare-rooms').replaceChildren(...knownRooms().map(r=>choice(r,roomLabel(r),'房间 '+r,r===room)));
+    if(reportTab==='period')void generateReport().catch(fail);
+    const signal=beginPanel('scenes');
+    try{
+        const d=await api(url('/api/scenes',{room}),{signal});
+        if(signal.aborted)return;
+        sceneChoices=d.scenes;
+        $('compare-list').replaceChildren(...sceneChoices.map(s=>choice(s.id,s.title||'未记录标题',beijing(s.startedAt)+' · '+(s.endedAt?durationLabel(s.endedAt-s.startedAt):'结束待确定'))));
+        filterScenes();updateCount();
+    }catch(e){if(!signal.aborted)t('compare-list',e.message)}
 }
 action('report-room',reportRoomChanged,'change');
-action('report-go',()=>panelRequest('report-result',url('/api/period',{room:reportScope(),period:$('report-period').value,date:$('report-date').value}),d=>{
-    const max=Math.max(1,...d.trend.map(x=>x.orders));
-    const bar=x=>{const meter=node('progress',{max,value:x.orders,'aria-label':x.label+' 大航海 '+x.orders+' 笔'});return node('span',{},meter,' '+x.orders+' 笔')};
-    return [
-        node('h2',{},reportStamp(d.from)+' 至 '+reportStamp(d.to-1)+' · 开播 '+d.starts+' 场'),
-        node('p',{},d.chats+' 条弹幕 · 发言 '+d.speakers+' 人（昵称估计 '+d.estimated+'） · 归档营收 '+money.format(d.yuan)),
-        node('p',{},'礼物 '+money.format(d.gift)+' · SC '+money.format(d.sc)+' · 大航海 '+money.format(d.guard)+'（'+d.orders+' 笔，已知 UID '+d.guardUids+' 个）'),
-        reportTable(['北京时间','弹幕','大航海笔数','大航海金额','总营收'],d.trend.map(x=>[x.label,x.chats,bar(x),money.format(x.guard),money.format(x.yuan)]))
-    ];
-}));
+action('report-go',generateReport);
+for(const id of ['report-period','report-date','report-comparison'])action(id,()=>{
+    clearComparison();cancelPanel('report-result');clearTimeout(pollContent);
+    for(const key of ['report-result','audience-result','content-result'])$(key).replaceChildren();
+    if(reportTab==='period')void generateReport().catch(fail);
+},'change');
+function filterScenes(){
+    const needle=$('scene-filter').value.trim().toLowerCase();
+    selectAll('#compare-list label').forEach((label,i)=>{
+        const s=sceneChoices[i];
+        label.hidden=![s.id,s.title||'',reportStamp(s.startedAt)].join(' ').toLowerCase().includes(needle);
+    });
+}
+function selectedBoxes(){return selectAll((roomComparison()?'#compare-rooms':'#compare-list')+' input:checked')}
+function updateCount(){
+    const n=selectedBoxes().length,cap=roomComparison()?8:12;
+    t('pick-count','已选 '+n+' / '+cap+(roomComparison()?' 个房间':' 场')+(n<2?' · 至少选择 2 项':n>cap?' · 超出上限':''));
+    $('compare-go').disabled=n<2||n>cap;
+}
+function pickScenes(mode){
+    let eligible=sceneChoices;
+    if(mode==='month')eligible=eligible.filter(s=>reportStamp(s.startedAt).slice(0,7)===reportStamp(Date.now()).slice(0,7));
+    const ids=new Set(eligible.slice(0,mode==='recent'?5:mode==='month'?12:0).map(s=>s.id));
+    selectAll('#compare-list input').forEach(box=>box.checked=ids.has(box.value));
+    clearComparison();updateCount();
+    if(mode==='month'&&eligible.length>12)t('pick-count','本月共 '+eligible.length+' 场，已选最近 12 场');
+}
+action('scene-filter',filterScenes,'input');
+for(const mode of ['recent','month','none'])action('pick-'+mode,()=>pickScenes(mode));
+action('compare-mode',()=>{
+    $('scene-picker').hidden=roomComparison();$('room-picker').hidden=!roomComparison();
+    controls();clearComparison();updateCount();
+},'change');
+function overlapMatrix(d){
+    const rooms=d.rows.map(r=>r.room);
+    const grid=rooms.map((room,i)=>[roomLabel(room),...rooms.map((other,j)=>{
+        if(i===j)return node('span',{class:'overlap-diag'},d.rows[i].known+' 人');
+        const pair=d.pairs.find(p=>p.a===room&&p.b===other||p.a===other&&p.b===room);
+        const share=pair.a===room?pair.shareA:pair.shareB;
+        const cell=node('div',{class:'overlap-cell'},node('strong',{},pair.count+' 人 · '+percent(share)),
+            analysisMeter(share),node('small',{},'交并比 '+percent(pair.jaccard)));
+        if(share>0)cell.style.setProperty('--heat',Math.min(1,Math.max(0.12,share)).toFixed(3));
+        return cell;
+    })]);
+    return analysisCard('共同活跃观众 · 全部交集 '+d.intersection+' 人',node('p',{class:'muted'},'仅按已知 UID 统计。百分比以行内房间的发言人数为分母，对角线为该房间人数。'),
+        reportTable(['房间',...rooms.map(roomLabel)],grid));
+}
+function compareView(d){
+    compareData=d;
+    const cross=!!d.pairs,mode=$('compare-metric').value;
+    const columns=mode==='interaction'?
+        [['发言人数','speakers'],['人均弹幕','chatsPerSpeaker'],['付费人数','payers'],['付费转化率','payRate',percent],
+         ...(cross?[['场均弹幕','chatsPerScene'],['小时弹幕','chatsPerHour']]:[['每分钟弹幕','chatsPerMin'],['分钟峰值','peakMinChats'],['采集覆盖率','coverageRatio',percent]])]:
+        mode==='revenue'?[['归档营收','yuan',money.format],['小时营收','yuanPerHour',money.format],['礼物','gift',money.format],['SC','sc',money.format],
+        ['大航海','guard',money.format],['总督','tier1'],['提督','tier2'],['舰长','tier3']]:
+        [...(cross?[['开播场次','starts']]:[]),['直播时长','duration',durationLabel],['弹幕','chats'],['发言人数','speakers'],
+        ['归档营收','yuan',money.format],...(cross?[['小时弹幕','chatsPerHour']]:[['采集覆盖率','coverageRatio',percent]])];
+    const rows=d.rows.map(r=>({...r,...Object.fromEntries([1,2,3].map(i=>['tier'+i,r.guardBreakdown[i].orders]))}));
+    if(sortKey)rows.sort((a,b)=>a[sortKey]==null?1:b[sortKey]==null?-1:(ascending?1:-1)*(a[sortKey]-b[sortKey]));
+    const headers=columns.map(([label,k])=>node('button',{class:'sort-column',onClick:()=>{
+        ascending=k===sortKey?!ascending:false;sortKey=k;$('compare-result').replaceChildren(...compareView(d));
+    }},label+(k===sortKey?(ascending?' ↑':' ↓'):'')));
+    const table=reportTable([cross?'房间':'开播时间 · 标题',...headers],rows.map(r=>[
+        cross?roomLabel(r.room):beijing(r.startedAt)+' · '+(r.title||'未记录标题'),
+        ...columns.map(([,k,fmt=metric])=>{
+            const max=Math.max(0,...rows.map(v=>v[k]||0)),v=r[k];
+            const text=v==null?'—':(k==='duration'&&r.estimatedEnd?'约 ':'')+fmt(v);
+            return node('span',{class:'compare-value'+(max>0&&v===max?' column-best':'')},text,analysisMeter(max?v/max:0));
+        })]));
+    return [analysisCard(cross?'房间对比':'场次对比',table,node('small',{class:'muted'},'点击列标题排序。发言人数含昵称估计，未确定时长的速率显示为 —。')),cross?overlapMatrix(d):null].filter(Boolean);
+}
+action('compare-metric',()=>{sortKey='';if(compareData)$('compare-result').replaceChildren(...compareView(compareData))},'change');
 action('compare-go',()=>{
-    const p=new URLSearchParams({room:reportScope()});
-    for(const box of selectAll('#compare-list input:checked'))p.append('id',box.value);
-    return panelRequest('compare-result','/api/compare?'+p,d=>[
-        reportTable(['开播（北京）','时长','弹幕','发言人数¹','礼物','SC','大航海','总营收'],d.rows.map(r=>[
-          beijing(r.startedAt),r.duration?(r.estimatedEnd?'约 ':'')+(r.duration/60000).toFixed(1)+' 分':'未确定',r.chats,r.speakers,money.format(r.gift),money.format(r.sc),money.format(r.guard),money.format(r.yuan)])),
-        node('small',{},'¹ 无 UID 的发言按场内昵称估计。')]);
+    const ids=selectedBoxes().map(x=>x.value);
+    const p=new URLSearchParams({room:reportScope()});ids.forEach(id=>p.append('id',id));
+    return panelRequest('compare-result',roomComparison()?url('/api/compare-rooms',{rooms:ids.join(','),...periodParams()}):'/api/compare?'+p,compareView);
 });
-action('viewer-go',()=>{
+
+function closeSuggestions(){
+    clearTimeout(suggestionTimer);cancelPanel('suggest');
+    suggestionIndex=-1;viewerMatches=[];
+    $('viewer-suggestions').hidden=true;
+    $('viewer-key').setAttribute('aria-expanded','false');$('viewer-key').removeAttribute('aria-activedescendant');
+}
+function showViewer(person){
+    selectReportTab('viewer');
+    $('viewer-mode').value=person.uid?'uid':'name';
+    $('viewer-key').value=person.uid||person.user;
+    $('viewer-scope').value='room';
+    void queryViewer().catch(fail);
+}
+function queryViewer(){
+    closeSuggestions();
     const key=$('viewer-key').value.trim();
     if(!key)throw Error('请输入 UID 或完整昵称');
-    return panelRequest('viewer-result',url('/api/viewer',{room:reportScope(),[$('viewer-mode').value]:key}),d=>d.people.length?[
-        reportTable(['身份依据','出现过的昵称','场次','弹幕','大航海','消费总额','首次至最近（北京）'],d.people.map(x=>[
-            x.uid?'UID '+x.uid:'仅同场昵称 · 低可信',x.names.join('、'),x.scenes.length,x.chats,x.orders+' 笔',money.format(x.yuan),beijing(x.first)+' — '+beijing(x.last)]))
-    ]:[blank('未找到已归场记录。')]);
+    const mode=$('viewer-mode').value,scope=$('viewer-scope').value||'room';
+    cancelPanel('viewer-result');$('viewer-result').replaceChildren();
+    if(mode==='name'&&scope==='all')throw Error('跨房间画像需要先选择 UID');
+    return panelRequest('viewer-result',url('/api/viewer',{room:reportScope(),scope,[mode]:key}),d=>{
+        if(!d.people.length)return [blank('未找到已归场记录。')];
+        if(d.matchedOnly&&d.people.length>1)return [analysisCard('同名匹配 · 分开显示',...d.people.map(x=>{
+            const item=node('details',{},node('summary',{},x.user+' · '+(x.uid?'UID '+x.uid:'同场昵称 · '+beijing(x.first))+' · '+x.chats+' 条'));
+            item.addEventListener('toggle',()=>{if(item.open&&item.childElementCount===1)item.append(viewerCard(x,true))});
+            return item;
+        }))];
+        return d.people.map(x=>viewerCard(x,d.matchedOnly));
+    });
+}
+action('viewer-go',queryViewer);
+action('viewer-scope',()=>{if($('viewer-key').value.trim())return queryViewer()},'change');
+action('viewer-mode',()=>{
+    closeSuggestions();cancelPanel('viewer-result');$('viewer-result').replaceChildren();
+    if($('viewer-mode').value==='name')$('viewer-scope').value='room';
+},'change');
+function searchViewer(e){
+    cancelPanel('viewer-result');$('viewer-result').replaceChildren();
+    closeSuggestions();
+    const q=$('viewer-key').value.trim(),room=$('report-room').value;
+    if(!q||!room||e?.isComposing)return;
+    suggestionTimer=setTimeout(async()=>{
+        const signal=beginPanel('suggest');
+        try{
+            const d=await api(url('/api/viewer-suggest',{room,q}),{signal});
+            if(signal.aborted||!d.items.length)return;
+            viewerMatches=d.items;
+            $('viewer-suggestions').replaceChildren(...viewerMatches.map((x,i)=>node('button',{id:'suggest-'+i,role:'option',
+                tabindex:'-1','aria-selected':'false',onClick:()=>showViewer(x)},x.user+' · '+(x.uid?'UID '+x.uid:'仅昵称')+' · '+x.chats+' 条')));
+            $('viewer-suggestions').hidden=false;$('viewer-key').setAttribute('aria-expanded','true');
+        }catch(err){if(!signal.aborted)fail(err)}
+    },250);
+}
+$('viewer-key').addEventListener('input',searchViewer);
+$('viewer-key').addEventListener('compositionend',()=>searchViewer());
+$('viewer-suggestions').addEventListener('mousedown',e=>e.preventDefault());
+$('viewer-key').addEventListener('blur',closeSuggestions);
+$('viewer-key').addEventListener('keydown',e=>{
+    if(e.isComposing)return;
+    if(e.key==='Escape')closeSuggestions();
+    if(e.key==='Enter'){
+        e.preventDefault();
+        if(suggestionIndex>=0)showViewer(viewerMatches[suggestionIndex]);else void queryViewer().catch(fail);
+    }
+    if(!viewerMatches.length||!['ArrowUp','ArrowDown'].includes(e.key))return;
+    e.preventDefault();
+    suggestionIndex=(suggestionIndex+(e.key==='ArrowUp'?(suggestionIndex<0?0:-1):1)+viewerMatches.length)%viewerMatches.length;
+    [...$('viewer-suggestions').children].forEach((btn,i)=>btn.setAttribute('aria-selected',String(i===suggestionIndex)));
+    const btn=$('viewer-suggestions').children[suggestionIndex];
+    btn.scrollIntoView({block:'nearest'});$('viewer-key').setAttribute('aria-activedescendant',btn.id);
 });
 function chooseTab(tab) {
-    state.tab = tab;
-    if(tab==='reports')void openReports().catch(fail);
+    const origin=state.tab;state.tab = tab;
+    if(tab==='reports')void openReports(origin).catch(fail);else stopReports();
     clearTimeout(archiveTimer);
     if(tab==='settings'&&state.local){void archivePanel();void storagePanel().catch(fail)}
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
@@ -963,8 +1315,10 @@ async function storagePanel(body){
     const data=await api('/api/storage',body?{body,method:'POST'}:{});
     $('period').value=String(data.hours);
     for(const id of ['move-db','restore-db'])$(id).disabled=data.allowSwitch===false;
-    t('db-state',['当前归档目录  '+data.dir,data.previous&&'上次目录  '+data.previous,data.error,data.lastAutoError,
-      data.pending&&(data.pending.file?'待恢复 '+data.pending.file:'待迁移')+' → '+data.pending.target].filter(Boolean).join('\n'));
+    $('db-state').replaceChildren(analysisCard('归档目录',analysisLine('当前目录',data.dir),
+        data.previous&&analysisLine('上次目录',data.previous),data.error&&analysisLine('异常',data.error),
+        data.pending&&analysisLine(data.pending.file?'待恢复':'待迁移',data.pending.target),
+        data.lastAutoError&&analysisLine('自动备份异常',data.lastAutoError)));
 }
 action('save-period',()=>storagePanel({action:'schedule',hours:Number($('period').value)}));
 action('cancel-db',()=>storagePanel({action:'cancel'}));
@@ -978,8 +1332,12 @@ action('audit',async()=>{
     t('audit-output','正在核对索引和查询计划…');
     const d=await api('/api/audit');
     const size=x=>x==null?'未知':(x/1048576).toFixed(2)+' MiB';
-    t('audit-output',['总计 '+size(d.bytes)+' · 空闲 '+size(d.free)+' · '+d.method,
-      ...d.objects.map(x=>x.name+'   '+size(x.bytes)),...d.plans.map(x=>x.ms+' ms  '+x.plan.join(' / '))].join('\n'));
+    const objects=d.objects.slice().sort((a,b)=>(b.bytes||0)-(a.bytes||0));
+    $('audit-output').replaceChildren(analysisKpis([
+        ['数据库大小',size(d.bytes),d.method],['空闲空间',size(d.free)],['空间利用率',percent(d.bytes?1-d.free/d.bytes:null)]],2),
+        analysisCard('表与索引空间 · '+objects.length+' 项',node('div',{class:'audit-list'},...objects.map(x=>analysisLine(x.name,size(x.bytes),x.bytes==null?null:x.bytes/d.bytes)))),
+        analysisCard('查询计划',...d.plans.map((x,i)=>node('details',{},node('summary',{},'查询 '+(i+1)+' · '+x.ms+' ms · '+x.rows+' 行'),
+            ...x.plan.map(line=>node('code',{class:'plan-line'},line)),node('code',{class:'plan-line'},x.sql)))));
 });
 let rollupEpoch=0;
 function resetRollup(){
@@ -1000,9 +1358,8 @@ action('calculate-rollup',async()=>{
         return;
     }finally{if(epoch===rollupEpoch)$('calculate-rollup').disabled=false}
     if(epoch!==rollupEpoch||room!==state.historyRoom)return;
-    t('rollup-result',['房间 '+room+' · '+r.scenes+' 场 · '+r.total+' 条弹幕 · 发言身份 '+r.uniqueUsers+'（其中昵称估计 '+r.estimated+'）',
-      '全量词频前 20  '+r.wordRank.map(x=>x.word+' ×'+x.count).join('  '),
-      '全量表情前 20  '+r.emojiRank.map(x=>x.name+' ×'+x.count).join('  ')].join('\n'));
+    $('rollup-result').replaceChildren(analysisKpis([['场次',r.scenes,'房间 '+room],['弹幕总计',r.total+' 条弹幕'],
+      ['发言身份',r.uniqueUsers],['昵称估计',r.estimated]],1),analysisGrid(rankCard('全量热词 · Top 20',r.wordRank),rankCard('全量表情 · Top 20',r.emojiRank,'emoji')));
 });
 function resetRank() {
     state.rank = '';

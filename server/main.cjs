@@ -392,7 +392,7 @@ function createApp(options = {}) {
         const room = roomId(params.get('room'));
         if (room) params.set('room', archive.canonical(room));
         if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
-        if(method==='GET'&&['/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare'].includes(path))return reply(res,await reader.run(path.slice(5),params));
+        if(method==='GET'&&['/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await reader.run(path.slice(5),params));
         if(method==='GET'&&path==='/api/aggregate')return reply(res,await reader.run('aggregate',params));
         if(method==='GET'&&path==='/api/stats')return reply(res,await reader.run('stats',params));
         if (method === 'GET' && path === '/api/chats') return reply(res, await reader.run('chats',params));

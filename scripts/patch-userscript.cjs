@@ -15,7 +15,9 @@ function replace(before, after) {
     if (index === -1 || js.indexOf(before, index + 1) !== -1) throw Error('Userscript anchor not unique: ' + before.slice(0, 100));
     js = js.slice(0, index) + after + js.slice(index + before.length);
 }
-replace('// @version      1.5.3', '// @version      ' + require('../package.json').version);
+const version=require('../package.json').version;
+if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid userscript release version');
+replace('// @version      1.5.3', '// @version      ' + version);
 replace('// @grant        GM_addStyle', '// @grant        GM_addStyle\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// @connect      localhost');
 
 replace('    const LiveArchive = (() => {', guardBridge + '\n\n' + bridge + '\n\n' + evidenceBridge + '\n\n    const LiveArchive = (() => {');

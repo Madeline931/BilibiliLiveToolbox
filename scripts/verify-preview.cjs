@@ -3,7 +3,8 @@ const assert=require('node:assert/strict'),path=require('path');
 const native=process.argv.includes('--desktop');
 const binary=process.argv[2]||path.resolve('src-tauri/binaries/BiliPreview.exe');
 const js=binary.endsWith('.cjs');
-const args=native?['--parent-stdin','--storage-progress','--parent-pid',String(process.pid)]:['--check-preview'];
+const multi=process.argv.includes('--multi-room');
+const args=native?['--parent-stdin','--storage-progress','--parent-pid',String(process.pid)]:['--check-preview',...(multi?['--multi-room']:[])];
 (async()=>{
  const probe=require('node:net').createServer();
  await new Promise((resolve,reject)=>probe.once('error',reject).listen(0,'127.0.0.1',resolve));
@@ -30,7 +31,16 @@ const args=native?['--parent-stdin','--storage-progress','--parent-pid',String(p
    const get=async (route,method='GET')=>fetch(url+'/api/'+route,{method,headers:{'X-Toolbox-Token':token}});
    const boot=await (await get('bootstrap')).json();
    assert.equal(boot.preview,true);
-   assert.deepEqual(boot.archiveRooms,['900001']);
+   if(multi){
+     assert.deepEqual(boot.archiveRooms,['900001','900002','900003']);
+     const date=new Date(Date.now()+28800000-86400000).toISOString().slice(0,10);
+     const d=await (await get('compare-rooms?rooms=900001,900002,900003&period=month&date='+date)).json();
+     assert.equal(d.intersection,3);assert.equal(d.pairs.length,3);
+     const profile=await (await get('viewer?room=900001&scope=all&uid=701')).json();
+     assert.equal(profile.people[0].footprints.length,3);
+     assert.equal(profile.people[0].participated,24);
+     console.log('PASS three-room intersection and 24-scene profile');
+   }else assert.deepEqual(boot.archiveRooms,['900001']);
    const scenes=(await (await get('scenes?room=900001')).json()).scenes;
    assert.equal(scenes.length,8);
    assert.equal((await get('storage','POST')).status,403);

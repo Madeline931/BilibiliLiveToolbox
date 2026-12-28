@@ -21,7 +21,7 @@ async function exercise(){
    await wait(()=>el('history-window').value==='custom','bucket filter');
    tab('reports');choose('report-date','2026-12-01');el('report-go').click();
    await wait(()=>el('report-result').textContent.includes('归档营收'),'period');
-   el('viewer-key').value='701';el('viewer-go').click();
+   el('tab-viewer').click();el('viewer-key').value='701';el('viewer-go').click();
    await wait(()=>el('viewer-result').textContent.includes('UID 701'),'viewer');
    await fetch('/__verdict?ok');
  }catch(e){await fetch('/__verdict?'+encodeURIComponent(e.message))}

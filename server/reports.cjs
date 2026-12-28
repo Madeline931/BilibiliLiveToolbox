@@ -1,5 +1,5 @@
 'use strict';
-const {badInput,roomFor,endpoint,identity,viewerSQL}=require('./analysis-common.cjs');
+const {badInput,roomFor,endpoint,identity,rounded,ratio,totals,finish,record,efficiency,addViewer,top}=require('./analysis-common.cjs');
 
 const {dateKey,day,zone,monthBounds}=require('./replay.cjs');
 
@@ -13,70 +13,201 @@ function bounds(p){
  if(period==='year'){const y=Number(date.slice(0,4));return [Date.UTC(y,0,1)-zone,Date.UTC(y+1,0,1)-zone]}
  throw badInput('周期无效');
 }
-const rounded=n=>+Number(n||0).toFixed(4);
-function totals(){return {chats:0,records:0,guard:0,gift:0,sc:0,yuan:0,orders:0}}
-function record(row,part){
- const price=Number(row.price)||0;
- part.records++;part.yuan+=price;
- if(['guard','gift','sc'].includes(row.kind))part[row.kind]+=price;
- if(row.kind==='guard')part.orders++;
+
+const {roomId,rangesUnion,STATS_CACHE_VERSION}=require('./db.cjs');
+const {snapshot,memo}=require('./analysis-cache.cjs');
+const {directory}=require('./viewer.cjs');
+const {rollup,collect}=require('./insights.cjs');
+const hour=3600000;
+const weekday=t=>(Math.floor((t+zone)/day)+3)%7;
+const clock=t=>Math.floor((t+zone)/hour)%24;
+function span(sc,next=Infinity,from=0,to=Infinity){
+ const {end,estimated}=endpoint(sc);
+ const left=Math.max(sc.startedAt,from),right=Math.min(next,to,end||sc.lastLiveAt||0);
+ const offline=rangesUnion(sc.offlineIntervals||[]).reduce((sum,[l,r])=>sum+Math.max(0,Math.min(r,right)-Math.max(l,left)),0);
+ return {ms:Math.max(0,right-left-offline),estimated,open:!end,end};
 }
-function finish(part){
- for(const k of ['guard','gift','sc','yuan'])part[k]=rounded(part[k]);
- return part;
-}
-function period(a,p){
- const room=roomFor(a,p);if(!room)throw badInput('请先选择房间');
- const [from,to]=bounds(p),annual=p.get('period')==='year';
- const key=t=>dateKey(t).slice(0,annual?7:10);
- const groups=new Map();
- for(let t=from;t<to;t+=day)groups.set(key(t),{label:key(t),...totals()});
- const out=totals(),people=new Set(),seen=new Set(),guards=new Set();
- const where=" WHERE room=? AND time>=? AND time<? AND sceneId!='unassigned'";
- for(const row of a.sql('SELECT room,time,sceneId,uid,user FROM chats'+where).iterate(room,from,to)){
-   const who=identity(row);if(who)people.add(who);
-   seen.add(row.sceneId);out.chats++;groups.get(key(row.time)).chats++;
+function timeStats(a,room,from,to){
+ const scenes=a.rows('SELECT startedAt,payload FROM scenes WHERE room=? ORDER BY startedAt',room);
+ const weekdays=Array(7).fill(0),hours=Array(24).fill(0);
+ let duration=0,starts=0,measured=0,estimatedScenes=0,openScenes=0;
+ for(const [i,row] of scenes.entries()){
+   const t=row.startedAt;
+   if(t>=to)break;
+   if(t>=from){starts++;weekdays[weekday(t)]++;hours[clock(t)]++}
+   const s=span(JSON.parse(row.payload),scenes[i+1]?.startedAt,from,to);
+   if(s.ms){duration+=s.ms;measured++;if(s.estimated)estimatedScenes++}
+   if(s.open&&(s.ms||t>=from))openScenes++;
  }
- for(const row of a.sql('SELECT room,time,sceneId,uid,user,kind,price FROM records'+where).iterate(room,from,to)){
-   seen.add(row.sceneId);
-   record(row,out);record(row,groups.get(key(row.time)));
+ return {duration,starts,avgDuration:ratio(duration,measured),measured,estimatedScenes,openScenes,weekdays,hours};
+}
+function stream(a,room,from,to,annual){
+ const people=new Map(),payers=new Map(),guards=new Set(),seen=new Set(),out=totals();
+ const timing=timeStats(a,room,from,to);
+ const buckets=values=>values.map(starts=>({starts,chats:0,yuan:0}));
+ const weekdays=buckets(timing.weekdays),hours=buckets(timing.hours);
+ const trend=[],days=[];
+ for(let t=from;t<to;t+=day){
+   const label=dateKey(t).slice(0,annual?7:10);
+   if(trend.at(-1)?.label!==label)trend.push({label,...totals()});
+   days.push(trend.at(-1));
+ }
+ const where=" WHERE room=? AND time>=? AND time<? AND sceneId!='unassigned'";
+ let anonymousChats=0;
+ // Narrow ranges use the time index. For wide periods, scan only the covering
+ // index once per room, avoiding random reads of the full chat payload.
+ const firstChat=a.one("SELECT time FROM chats WHERE room=? ORDER BY time LIMIT 1",room)?.time;
+ const lastChat=a.one("SELECT time FROM chats WHERE room=? ORDER BY time DESC LIMIT 1",room)?.time;
+ const wide=firstChat>=from&&lastChat<to;
+ const stmt=a.db.prepare('SELECT time,sceneId,uid,user FROM chats'+(wide?' INDEXED BY chats_stats_idx':'')+where);
+ stmt.setReturnArrays(true);
+ for(const [time,sceneId,uid,user] of stmt.iterate(room,from,to)){
+   if(!addViewer(people,{room,uid,user,time}))anonymousChats++;
+   seen.add(sceneId);out.chats++;days[Math.floor((time-from)/day)].chats++;
+   weekdays[weekday(time)].chats++;hours[clock(time)].chats++;
+ }
+ for(const row of a.sql('SELECT room,time,sceneId,uid,user,kind,price,guardLevel FROM records'+where).iterate(room,from,to)){
+   seen.add(row.sceneId);record(row,out);record(row,days[Math.floor((row.time-from)/day)]);
+   weekdays[weekday(row.time)].yuan+=row.price||0;hours[clock(row.time)].yuan+=row.price||0;
+   if(row.price>0)addViewer(payers,row,row.price);
    if(row.kind==='guard'&&identity(row)?.startsWith('uid:'))guards.add(row.uid);
  }
- const starts=a.one('SELECT count(*) n FROM scenes WHERE room=? AND startedAt>=? AND startedAt<?',room,from,to).n;
- return {...finish(out),from,to,starts,activeScenes:seen.size,speakers:people.size,estimated:[...people].filter(x=>x.startsWith('name:')).length,guardUids:guards.size,trend:[...groups.values()].map(finish)};
+ for(const b of [...hours,...weekdays])b.yuan=rounded(b.yuan);
+ const uids=[...people.values()].filter(x=>x.uid).map(x=>x.uid);
+ const summary=efficiency({...out,...timing,room,from,to,hours,weekdays,activeScenes:seen.size,anonymousChats,
+   speakers:people.size,estimated:people.size-uids.length,guardUids:guards.size,payers:payers.size,
+   estimatedPayers:[...payers.values()].filter(x=>!x.uid).length,trend:trend.map(finish)},timing.duration);
+ return {summary,uids,speakerRank:top(people.values()),payerRank:top(payers.values()).map(x=>({...x,yuan:rounded(x.count)}))};
 }
-function viewer(a,p){
- const room=roomFor(a,p),uid=p.get('uid'),name=(p.get('name')||'').trim();
- if(!room||(!uid&&!name)||uid&&(!/^[1-9]\d{0,23}$/.test(uid)||name)||name.length>200)throw badInput('请指定房间及有效 UID 或完整昵称');
- const groups=new Map();
- for(const table of ['chats','records']){
-   const sql=viewerSQL(table,!!uid);
-   for(const row of a.sql(sql).iterate(room,uid||name)){
-     const known=/^[1-9]\d*$/.test(row.uid||'');
-     // Missing UID is only a local group of messages in one scene.
-     const id=known?'uid:'+row.uid:'scene:'+row.sceneId;
-     if(!groups.has(id))groups.set(id,{...totals(),uid:known?row.uid:'',confidence:known?'uid':'scene-name',names:new Set(),scenes:new Set(),first:row.time,last:row.time});
-     const x=groups.get(id);x.names.add(row.user);x.scenes.add(row.sceneId);
-     x.first=Math.min(x.first,row.time);x.last=Math.max(x.last,row.time);
-     if(table==='chats')x.chats++;else record(row,x);
+function windowData(q,room,from,to,annual,version){
+ return memo(q,['window',room,from,to,annual],version,()=>stream(q.archive,room,from,to,annual));
+}
+function previousBounds(from,to,period,mode,now){
+ const d=new Date(from+zone);
+ if(period==='year')d.setUTCFullYear(d.getUTCFullYear()-1);
+ else if(period==='week')d.setUTCDate(d.getUTCDate()-7);
+ else d.setUTCMonth(d.getUTCMonth()-1);
+ const prev=d.getTime()-zone;
+ if(mode==='elapsed'&&now>=from&&now<to){
+   const current=new Date(now+zone);
+   if(period==='year'){
+     const m=current.getUTCMonth(),y=d.getUTCFullYear();
+     const last=new Date(Date.UTC(y,m+1,0)).getUTCDate();
+     current.setUTCFullYear(y,m,Math.min(current.getUTCDate(),last));
+     return [prev,current.getTime()-zone];
+   }
+   return [prev,Math.min(from,prev+now-from)];
+ }
+ return [prev,from];
+}
+function period(q,p,hydrate=false){
+ const room=roomFor(q.archive,p),kind=p.get('period')||'month',annual=kind==='year';
+ const part=p.get('part')??'full',mode=p.get('comparison')??'natural';
+ if(!['summary','audience','content','full'].includes(part)||!['natural','elapsed'].includes(mode))throw badInput('报告选项无效');
+ const [from,to]=bounds(p),version=snapshot(q,[room]);
+ const now=Date.now(),current=now>=from&&now<to;
+ const result={room,from,to,version,part,current,asOf:now,comparison:mode};
+ if(part!=='content'){
+   const elapsedNow=mode==='elapsed'?Math.floor(now/60000)*60000:now;
+   const [prev,stop]=previousBounds(from,to,kind,mode,elapsedNow);
+   const cur=windowData(q,room,from,to,annual,version);
+   const old=windowData(q,room,prev,stop,annual,version);
+   if(part!=='audience'){
+     Object.assign(result,cur.summary,{previous:old.summary,changes:{}});
+     for(const k of ['chats','speakers','yuan','orders','duration']){
+       const delta=rounded(cur.summary[k]-old.summary[k]);
+       result.changes[k]={delta,rate:ratio(delta,old.summary[k])??(delta?null:0)};
+     }
+   }
+   if(part!=='summary'){
+     const active=new Set(cur.uids),returning=old.uids.filter(uid=>active.has(uid)).length;
+     const fresh=active.size?directory(q,room,version).filter(x=>active.has(x.uid)&&x.firstSeen>=from).length:0;
+     result.retention={newViewers:fresh,oldViewers:active.size-fresh,known:active.size,estimated:cur.summary.estimated,
+       previousKnown:old.uids.length,returning,rate:ratio(returning,old.uids.length)};
+     result.speakerRank=cur.speakerRank;result.payerRank=cur.payerRank;
    }
  }
- return {room,matchedOnly:!uid,people:[...groups.values()].map(x=>({...finish(x),names:[...x.names],scenes:[...x.scenes]})).sort((a,b)=>b.last-a.last)};
+ if(part==='content'||part==='full')Object.assign(result,content(q,room,from,to,version,hydrate));
+ return result;
 }
-function compare(a,p){
- const room=roomFor(a,p),ids=[...new Set(p.getAll('id'))];
- if(!room||ids.length<2||ids.length>12)throw badInput('请选择同一房间的 2 至 12 场');
- const rows=ids.map(id=>{
-    const s=a.one('SELECT startedAt,endedAt,payload FROM scenes WHERE room=? AND id=?',room,id);
-    if(!s)throw badInput('场次不属于当前房间');
-    const sc=JSON.parse(s.payload),out=totals(),users=new Set();
-    for(const row of a.sql('SELECT uid,user,room FROM chats WHERE room=? AND sceneId=?').iterate(room,id)){
-      const who=identity(row);if(who)users.add(who);out.chats++;
-    }
-    for(const row of a.sql('SELECT price,kind FROM records WHERE room=? AND sceneId=?').iterate(room,id))record(row,out);
-    const {end,estimated}=endpoint(sc);
-    return {...finish(out),id,title:sc.title,startedAt:s.startedAt,estimatedEnd:estimated,duration:end>s.startedAt?end-s.startedAt:null,speakers:users.size};
- });
- return {rows};
+
+// A complete scene is safe to reuse only if actual message bounds fit the
+// period, including late messages outside the nominal broadcast interval.
+function content(q,room,from,to,version,hydrate){
+ const a=q.archive,words=new Map(),emotes=new Map();
+ let budget=hydrate?Infinity:2000,pendingScenes=0,coveredChats=0;
+ const scenes=a.rows('SELECT room,id,revision,endedAt FROM scenes WHERE room=?',room);
+ const start=performance.now();
+ for(const s of scenes){
+   const sql='SELECT time FROM chats WHERE room=? AND sceneId=? ORDER BY time ';
+   const first=a.one(sql+'ASC LIMIT 1',room,s.id)?.time;
+   if(first==null||first>=to)continue;
+   const last=a.one(sql+'DESC LIMIT 1',room,s.id).time;
+   if(last<from)continue;
+   const complete=first>=from&&last<to&&s.endedAt>0;
+   const hit=complete&&a.one('SELECT 1 FROM scene_cache WHERE cacheKey=? AND cacheVer=? AND dictHash=? AND sceneRev=? AND dataRev=?',
+     JSON.stringify(['rollup-v1',room,s.id]),STATS_CACHE_VERSION,q.dictRevision,s.revision,a.sceneDataVersion(room,s.id));
+   if(!hydrate&&performance.now()-start>120){pendingScenes++;continue}
+   if(!hit&&!hydrate){
+     const n=a.one('SELECT count(*) n FROM (SELECT 1 FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<? LIMIT ?)',room,s.id,from,to,budget+1).n;
+     if(n>budget){pendingScenes++;continue}
+     budget-=n;
+   }
+   const data=complete?rollup(q,s):collect(q,a.sql('SELECT room,uid,user,payload FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<?').iterate(room,s.id,from,to));
+   coveredChats+=data.messages;
+   for(const [w,n] of data.words)words.set(w,(words.get(w)||0)+n);
+   for(const e of data.emotes){
+     const prev=emotes.get(e.key);
+     if(prev)prev.count+=e.count;else emotes.set(e.key,{...e});
+   }
+ }
+ return {contentKey:version+'-'+from+'-'+to,coveredChats,pendingScenes,partial:pendingScenes>0,
+   wordRank:top([...words].map(([word,count])=>({word,count}))),emojiRank:top(emotes.values())};
 }
-module.exports={period,viewer,compare,bounds};
+
+function compare(q,p){
+ const a=q.archive,room=roomFor(a,p),ids=[...new Set(p.getAll('id'))];
+ if(ids.length<2||ids.length>12)throw badInput('请选择同一房间的 2 至 12 场');
+ const version=snapshot(q,[room]);
+ const rows=ids.map(id=>memo(q,['scene',room,id],version,()=>{
+   const s=a.one('SELECT startedAt,payload FROM scenes WHERE room=? AND id=?',room,id);
+   if(!s)throw badInput('场次不属于当前房间');
+   const sc=JSON.parse(s.payload),out=totals(),users=new Set(),payers=new Set(),bins=new Map();
+   const next=a.one('SELECT startedAt FROM scenes WHERE room=? AND startedAt>? ORDER BY startedAt LIMIT 1',room,s.startedAt)?.startedAt;
+   const spanInfo=span(sc,next),duration=spanInfo.end&&spanInfo.ms?spanInfo.ms:null;
+   const coverage=q.coverage(sc,spanInfo.end||sc.lastLiveAt||s.startedAt,next);
+   let peakMinChats=0;
+   for(const row of a.sql('SELECT uid,user,room,time FROM chats WHERE room=? AND sceneId=?').iterate(room,id)){
+     const who=identity(row);if(who)users.add(who);out.chats++;
+     if(row.time<s.startedAt)continue;
+     const i=Math.floor((row.time-s.startedAt)/60000),n=(bins.get(i)||0)+1;
+     bins.set(i,n);peakMinChats=Math.max(peakMinChats,n);
+   }
+   for(const row of a.sql('SELECT room,uid,user,price,kind,guardLevel FROM records WHERE room=? AND sceneId=?').iterate(room,id)){
+     record(row,out);const who=identity(row);if(who&&row.price>0)payers.add(who);
+   }
+   return efficiency({...out,id,title:sc.title,startedAt:s.startedAt,estimatedEnd:spanInfo.estimated,duration,
+     speakers:users.size,payers:payers.size,peakMinChats,coverageRatio:coverage.durationMs?coverage.ratio:null},duration);
+ }));
+ return {rows,version};
+}
+function compareRooms(q,p){
+ const a=q.archive,raw=p.getAll('rooms').flatMap(s=>s.split(','));
+ if(raw.length<2||raw.length>8||raw.some(x=>!roomId(x)))throw badInput('请选择 2 至 8 个房间');
+ const rooms=raw.map(x=>a.canonical(x));
+ if(new Set(rooms).size!==rooms.length)throw badInput('不能重复选择同一房间');
+ const [from,to]=bounds(p),sets=[],rows=[];
+ for(const room of rooms){
+   const {summary:s,uids}=windowData(q,room,from,to,p.get('period')==='year',snapshot(q,[room]));
+   const {trend,weekdays,hours,...metrics}=s;
+   rows.push({...metrics,known:uids.length,chatsPerScene:ratio(s.chats,s.starts),chatsPerHour:ratio(s.chats*hour,s.duration)});
+   sets.push(new Set(uids));
+ }
+ const pairs=[];
+ for(let i=0;i<rooms.length;i++)for(let j=i+1;j<rooms.length;j++){
+   const n=[...sets[i]].filter(x=>sets[j].has(x)).length;
+   pairs.push({a:rooms[i],b:rooms[j],count:n,jaccard:ratio(n,sets[i].size+sets[j].size-n),shareA:ratio(n,sets[i].size),shareB:ratio(n,sets[j].size)});
+ }
+ return {from,to,rows,pairs,intersection:[...sets[0]].filter(uid=>sets.every(s=>s.has(uid))).length};
+}
+module.exports={period,compare,compareRooms,bounds,previousBounds};

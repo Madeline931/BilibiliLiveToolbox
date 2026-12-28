@@ -11,7 +11,7 @@ function session(filename){
    a.db.exec('BEGIN');
    try{
    a.mutationVersion=mutationVersion;
-   a.writeSceneCacheIfCurrent=entry=>{send(entry);return true};
+   a.writeSceneCacheIfCurrent=entry=>{send?.(entry);return true};
    const p=new URLSearchParams(query);
    switch(kind){
     case 'stats':return q.stats(p);
@@ -19,7 +19,11 @@ function session(filename){
     case 'records':case 'chats':return p.get('liveWindow')==='1'&&p.get('room')&&p.get('scene')&&!p.has('rank')?require('./live-window.cjs').liveWindow(q,kind,p):q.page(kind,p);
     case 'aggregate':return insights.aggregate(q,p);
     case 'replay':case 'calendar':return require('./replay.cjs')[kind](a,p);
-    case 'period':case 'viewer':case 'compare':return require('./reports.cjs')[kind](a,p);
+    case 'period':case 'period-fill':return require('./reports.cjs').period(q,p,kind==='period-fill');
+    case 'compare':return require('./reports.cjs').compare(q,p);
+    case 'compare-rooms':return require('./reports.cjs').compareRooms(q,p);
+    case 'viewer':return require('./viewer.cjs').viewer(q,p);
+    case 'viewer-suggest':return require('./viewer.cjs').suggest(q,p);
     case 'audit':return insights.audit(a);
     default:throw Error('未知查询');
    }
@@ -48,6 +52,11 @@ function worker(){
      process.send({error:status===400?err.message:'归档查询失败',status});
    }
  });
+}
+function priority(kind,p){
+ if(kind==='viewer'||kind==='viewer-suggest'||kind==='period'&&p.get('part')==='summary')return 0;
+ if(kind==='period'&&p.get('part')==='content')return 2;
+ return 1;
 }
 function lane(a,file,lowPriority=false){
  let proc,active,closed=false;
@@ -87,7 +96,9 @@ function lane(a,file,lowPriority=false){
  }
  function run(kind,p){
    if(closed||queue.length>48)return Promise.reject(Object.assign(Error('查询队列繁忙'),{status:503}));
-   return new Promise((resolve,reject)=>{queue.push({kind,args:p.toString(),resolve,reject});pump()});
+   return new Promise((resolve,reject)=>{const rank=priority(kind,p);
+     const index=queue.findIndex(x=>x.rank>rank);
+     queue.splice(index<0?queue.length:index,0,{kind,rank,args:p.toString(),resolve,reject});pump()});
  }
  return {run,busy:()=>!!active||!!queue.length,close(){
    closed=true;
@@ -96,12 +107,31 @@ function lane(a,file,lowPriority=false){
  }};
 }
 function reader(a,file,{autoWarm=true}={}){
+ // Retain only final Top 10 results. A foreground snapshot validates the key
+ // on every poll. Background work never occupies the live or interactive lane.
+ const ready=new Map(),pending=new Set();
  const live=lane(a,file),interactive=lane(a,file),background=lane(a,file,true);
  let closed=false;
  function run(kind,p){
    const fast=(kind==='stats'&&p.get('summary')==='1')||
      (['chats','records'].includes(kind)&&p.get('liveWindow')==='1');
-   return (fast?live:interactive).run(kind,p);
+   const job=(fast?live:interactive).run(kind,p);
+   if(kind!=='period')return job;
+   return job.then(result=>{
+     const key=result.contentKey;
+     if(!result.partial)return result;
+     if(ready.has(key))return {...result,...ready.get(key)};
+     if(!closed&&!pending.has(key)&&pending.size<8){
+       pending.add(key);
+       const args=new URLSearchParams(p);args.set('part','content');
+       background.run('period-fill',args).then(data=>{
+         if(ready.size>=16)ready.delete(ready.keys().next().value);
+         const {coveredChats,pendingScenes,partial,wordRank,emojiRank}=data;
+         ready.set(data.contentKey,{coveredChats,pendingScenes,partial,wordRank,emojiRank});
+       }).catch(e=>{if(!closed)console.warn('内容预计算失败',e.message)}).finally(()=>pending.delete(key));
+     }
+     return result;
+   });
  }
  let warming=false;
  async function warm(){
@@ -121,4 +151,4 @@ function reader(a,file,{autoWarm=true}={}){
     for(const channel of [background,live,interactive])channel.close();
  }};
 }
-module.exports={reader,worker,execute,session};
+module.exports={reader,worker,execute,session,priority};

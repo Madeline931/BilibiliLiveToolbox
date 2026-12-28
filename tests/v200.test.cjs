@@ -1,0 +1,202 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const {fixture}=require('./next-fixture.cjs');
+const {priority,session}=require('../server/reader.cjs');
+const {previousBounds,bounds}=require('../server/reports.cjs');
+const {AnalysisCache}=require('../server/analysis-cache.cjs');
+const {createApp}=require('../server/main.cjs');
+const when={date:'2026-12-07',period:'month'};
+function setup(t){
+ let release;const ctx=fixture({after:fn=>release=fn}),{a,file,p,room,start,ids}=ctx;
+ const s=session(file);t.after(()=>{s.close();release()});
+ function run(k,x={}){return s.request(k,(x instanceof URLSearchParams?x:p(x)).toString(),a.mutationVersion,e=>a.writeSceneCacheIfCurrent(e))}
+ const period=(x={})=>run('period',{...when,...x});
+ const view=(uid='701',scope='room')=>run('viewer',{uid,scope}).people[0];
+ function add(opts={}){
+   const row={room,sceneId:ids[0],key:room+':dmid:sample',uid:'703',user:'明月',time:start+1500,text:'蓝莓派',...opts};
+   const table=row.kind?'records':'chats';
+   const res=a.push({[table]:[row]});assert.deepEqual(res.rejected,[]);return row;
+ }
+ function extra(){
+   const other='99001',id=other+':'+start;
+   const sc={room:other,id,startedAt:start,lastLiveAt:start+10000,endedAt:start+20000};
+   a.push({scenes:[sc]});
+   for(const uid of ['701','888','889'])add({uid,room:other,sceneId:id,key:other+':dmid:'+uid,user:'另一房间'+uid});
+   return other;
+ }
+ return {...ctx,run,period,view,add,extra};
+}
+const check=(name,fn)=>test('200 '+name,t=>fn(setup(t)));
+check('summary preserves legacy fields and totals',({period})=>{
+ const d=period({part:'summary'});assert.equal(d.orders,2);assert.equal(d.guard,24.68);
+ assert.equal(d.starts,2);assert.equal(d.trend.length,31);assert.equal(d.wordRank,undefined);
+ assert.equal(d.previous.chats,0);assert.equal(d.changes.chats.rate,null);assert.equal(d.changes.orders.delta,2);
+});
+check('natural weekly previous, active and returning',({period})=>{
+ const d=period({period:'week'});assert.equal(d.previous.chats,1);assert.equal(d.retention.returning,1);
+ assert.equal(d.retention.rate,1);assert.equal(d.retention.oldViewers,1);assert.equal(d.retention.newViewers,0);
+ assert.equal(d.changes.yuan.rate,0);assert.equal(d.changes.duration.delta,480000-120000);
+});
+check('duration and exact interval efficiency',({period})=>{
+ const d=period();assert.equal(d.duration,600000);assert.equal(d.avgDuration,300000);
+ assert.equal(d.chatsPerMin,.2);assert.equal(d.chatsPerSpeaker,2);assert.equal(d.payRate,1);
+ assert.equal(d.yuanPerHour,148.08);assert.equal(d.guardBreakdown.unknown.orders,2);
+});
+check('true downtime only, gaps do not reduce airtime',({a,ids,start,period})=>{
+ a.run("UPDATE scenes SET payload=json_set(payload,'$.offlineIntervals',json(?)) WHERE id=?",JSON.stringify([[start+30000,start+75000]]),ids[0]);
+ assert.equal(period().duration,555000);
+});
+check('no double counting across a Monday boundary',({period})=>{
+ assert.equal(period({period:'week'}).duration,480000);
+ assert.equal(period({period:'week',date:'2026-12-06'}).duration,120000);
+});
+check('distribution sums match all events',({period})=>{
+ const d=period();assert.equal(d.weekdays.length,7);assert.equal(d.hours.length,24);
+ for(const b of [d.weekdays,d.hours])for(const k of ['starts','chats','yuan'])assert.equal(b.reduce((n,v)=>n+v[k],0),d[k]);
+});
+check('known payers, free gift, no second multiplication by quantity',({period,add,room})=>{
+ add({key:room+'|gift|free',kind:'gift',price:0,quantity:3});
+ add({key:room+'|guard|gift',kind:'guard',price:10,quantity:3,guardLevel:1,uid:'755'});
+ const d=period();assert.equal(d.guardBreakdown['1'].orders,1);assert.equal(d.guardBreakdown['1'].yuan,10);
+ assert.equal(d.payers,2);assert.equal(d.payRate,2);assert.equal(d.yuan,34.68);
+});
+check('anonymous and estimated identities are separate',({period,add,room})=>{
+ add({uid:''});add({uid:'',user:'a***b',key:room+':dmid:hidden'});
+ const d=period();assert.equal(d.retention.newViewers,1);assert.equal(d.retention.estimated,1);
+ assert.equal(d.anonymousChats,1);assert.equal(d.speakers,2);
+});
+check('empty period, zero denominators',({period})=>{
+ const d=period({date:'2020-01-02'});assert.equal(d.changes.chats.rate,0);
+ assert.equal(d.payRate,null);assert.equal(d.retention.rate,null);assert.equal(d.chatsPerMin,null);
+});
+check('content includes canonical image and same-row dedup',({period,add})=>{
+ const e={name:'[蓝莓甜心]',id:'bb',image:'https://i0.hdslb.com/test.png'};
+ add({emojis:[e,e]});const x=period({part:'content'}).emojiRank.find(v=>v.image);
+ assert.equal(x.image,e.image);assert.equal(x.count,1);assert.equal(x.key,'image:hdslb.com/test.png');
+});
+check('boundary rollup uses actual chat timestamps',({period,add,start})=>{
+ add({time:start+130000});period();
+ const d=period({period:'week'});assert.equal(d.chats,2);assert.equal(d.coveredChats,2);
+});
+check('new viewer cache rebuilt after earlier message and deletion',({period,add,a,room,ids,start})=>{
+ const get=()=>period({period:'week'});
+ add({uid:'991',sceneId:ids[1],time:start+86400000+10});assert.equal(get().retention.newViewers,1);
+ const row=add({uid:'991',key:room+':dmid:old'});assert.equal(get().retention.newViewers,0);
+ const spec={scope:'chat',room,targetKey:row.key};a.deleteHistory(spec,a.previewDeletion(spec).counts);
+ assert.equal(get().retention.newViewers,1);
+});
+check('dictionary and alias changes invalidate the directory',({period,a,room})=>{
+ const d=period();a.push({custom_dict:[{key:'toolbox.customWords',value:'蓝莓派',updatedAt:Date.now()}]});
+ const b=period();assert.notEqual(d.version,b.version);assert.equal(b.wordRank[0].word,'蓝莓派');
+ a.run("INSERT INTO room_aliases VALUES('199',?)",room);assert.notEqual(period().version,b.version);
+});
+check('different parts share a data snapshot',({period})=>{
+ const d=period({part:'summary'});assert.equal(d.version,period({part:'content'}).version);
+ assert.equal(d.version,period({part:'audience'}).version);
+});
+check('compare uses actual coverage and minute peak',({p,run,ids,add})=>{
+ add();const req=p();ids.forEach(id=>req.append('id',id));
+ const d=run('compare',req).rows[0];assert.equal(d.coverageRatio,.85);
+ assert.equal(d.peakMinChats,2);assert.equal(d.payers,1);assert.equal(d.payRate,.5);
+});
+check('cross-room directional shares, union and intersection',({run,extra,room,add})=>{
+ const other=extra();add();const d=run('compare-rooms',{...when,rooms:room+','+other});
+ assert.equal(d.intersection,1);assert.equal(d.pairs[0].jaccard,.25);
+ assert.equal(d.pairs[0].shareA,.5);assert.equal(d.pairs[0].shareB,1/3);
+ assert.equal(d.rows[1].chatsPerScene,3);
+});
+check('cross-room comparison validates aliases and duplicate canonical rooms',({run,room,a})=>{
+ a.run("INSERT INTO room_aliases VALUES('199',?)",room);
+ assert.throws(()=>run('compare-rooms',{rooms:'199,'+room}),{status:400});
+});
+check('empty room overlap rates use null',({run,room})=>{
+ const x=run('compare-rooms',{...when,rooms:room+',555'});assert.equal(x.pairs[0].shareB,null);
+ assert.equal(x.rows[1].chats,0);assert.equal(x.intersection,0);
+});
+check('suggestion matches renamed viewers and exact UID',({run,add,start,ids})=>{
+ add({uid:'701',user:'云朵',time:start+86400000+440,sceneId:ids[1]});
+ const x=run('viewer-suggest',{q:'同名'}).items[0];
+ assert.equal(x.uid,'701');assert.equal(x.user,'云朵');assert.equal(x.chats,3);
+ assert.equal(run('viewer-suggest',{q:'70'}).items[0].uid,'701');
+});
+check('suggestion caps results, excludes placeholders',({add,room,run})=>{
+ for(let i=0;i<22;i++)add({uid:String(400+i),user:'月亮'+i,key:room+':dmid:suggest'+i});
+ add({uid:'',user:'月亮***'});assert.equal(run('viewer-suggest',{q:'月亮'}).items.length,15);
+ assert.equal(run('viewer-suggest',{q:'***'}).items.length,0);
+});
+check('viewer full attendance, tags, chronological names and badges',({add,view})=>{
+ add({uid:'701',user:'蓝莓',medalName:'粉丝',medalLevel:9,wealthLevel:88});
+ const d=view();assert.deepEqual(d.names,['同名','蓝莓']);assert.equal(d.medal.level,9);
+ assert.equal(d.wealthLevel,88);assert.equal(d.attendanceRate,1);assert.equal(d.chatsPerScene,1.5);
+ assert.equal(d.contentSampleSize,3);assert.equal(d.contentSampled,false);
+ assert.ok(d.tags.some(x=>x.label==='大航海守护'&&x.reason));
+});
+check('all-scope profile and independent room profile',({extra,view})=>{
+ extra();const x=view('701','all');assert.equal(x.chats,3);assert.equal(x.footprints.length,2);
+ assert.equal(x.footprints[0].share,2/3);assert.equal(view().chats,2);
+});
+check('gift quantities and top 5',({view,add,room})=>{
+ for(let i=0;i<6;i++)add({uid:'701',key:room+'|gift|'+i,kind:'gift',price:2,text:'礼物'+i,quantity:i+1});
+ const d=view();assert.equal(d.giftRank.length,5);assert.equal(d.giftRank[0].count,6);assert.equal(d.yuan,36.68);
+});
+check('latest 30 highlights preserve full spending',({view,add,room,start})=>{
+ for(let i=0;i<34;i++)add({uid:'701',key:room+'|sc|'+i,kind:'sc',price:3,text:'留言'+i,time:start+i+500});
+ const d=view();assert.equal(d.highlights.length,30);assert.equal(d.scOrders,34);assert.equal(d.sc,102);
+ assert.ok(d.highlights[0].time>d.highlights[1].time);
+});
+check('50000 chats keep all base metrics and only sample the last 20000 contents',({a,room,ids,start,view})=>{
+ a.run(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<49999)
+ INSERT INTO chats SELECT 'many'||i,?,?,?+i,'887','活跃用户','弹幕',0,
+ json_object('wealthLevel',CASE WHEN i=0 THEN 90 ELSE 2 END,'text',CASE WHEN i<30000 THEN '历史词' ELSE '蓝莓派' END,
+ 'emojis',json(CASE WHEN i<30000 THEN '[{"id":"old"}]' ELSE '[{"id":"new"}]' END)) FROM seq`,room,ids[0],start);
+ const x=view('887');assert.equal(x.chats,50000);assert.equal(x.first,start);assert.equal(x.wealthLevel,90);
+ assert.equal(x.hours.reduce((n,v)=>n+v,0),50000);assert.equal(x.attendanceRate,.5);
+ assert.equal(x.contentSampled,true);assert.equal(x.contentSampleSize,20000);
+ assert.equal(x.emojiRank.length,1);assert.equal(x.emojiRank[0].id,'new');assert.equal(x.emojiRank[0].count,20000);
+});
+check('bounded cold content completes through background',async({a,room,ids,start,r,p})=>{
+ a.run(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<3000)
+ INSERT INTO chats SELECT 'cold'||i,?,?,?+i,'887','用户','弹幕',0,'{"text":"弹幕"}' FROM seq`,room,ids[0],start);
+ const get=()=>r.run('period',p({...when,part:'content'}));
+ let d=await get();assert.ok(d.partial);assert.equal(d.pendingScenes,1);
+ for(let i=0;i<80&&d.partial;i++){await new Promise(resolve=>setTimeout(resolve,80));d=await get()}
+ assert.equal(d.partial,false);assert.equal(d.coveredChats,3003);
+});
+test('200 priority order and bounded cache',()=>{
+ const low=priority('period',new URLSearchParams({part:'content'}));
+ for(const kind of ['viewer','viewer-suggest','period'])assert.ok(priority(kind,new URLSearchParams({part:'summary'}))<low);
+ const cache=new AnalysisCache(650);cache.read('a','1',()=>1);cache.read('b','1',()=>2);
+ assert.equal(cache.entries.size,1);assert.equal(cache.read('b','2',()=>3),3);
+});
+test('200 elapsed month and leap-year progress clamp',()=>{
+ const p=new URLSearchParams({date:'2024-03-31',period:'month'}),[from,to]=bounds(p);
+ assert.equal(previousBounds(from,to,'month','elapsed',from+30*86400000)[1],from);
+ const y=bounds(new URLSearchParams({date:'2024-02-29',period:'year'}));
+ assert.equal(previousBounds(...y,'year','elapsed',Date.parse('2024-02-29T01:00Z'))[1],Date.parse('2023-02-28T01:00Z'));
+});
+for(const [kind,arg] of [['period',{part:'x'}],['period',{comparison:'x'}],['viewer',{uid:'701',scope:'x'}],
+ ['viewer',{scope:'all',name:'同名'}],['viewer-suggest',{q:' '}],['compare-rooms',{rooms:'1'}],
+ ['compare-rooms',{rooms:'1,2,3,4,5,6,7,8,9'}],['compare-rooms',{rooms:'abc,2'}]]){
+ check('reject invalid '+kind+' '+JSON.stringify(arg),({run})=>assert.throws(()=>run(kind,arg),{status:400}));
+}
+test('200 HTTP preview authenticates and validates new routes',async t=>{
+ let release;const {dir,room}=fixture({after:fn=>release=fn});
+ const app=createApp({directory:dir,preview:true,autostart:{status:async()=>({}),reconcile:async()=>{}},bilibili:{initialize:async()=>{},status:()=>({})}});
+ t.after(()=>{app.close();release()});const base=await app.start(0);
+ const send=(route,method='GET',token=app.token)=>fetch(base+'/api/'+route,{method,headers:{'X-Toolbox-Token':token}});
+ for(const route of ['viewer-suggest?room='+room+'&q=70','compare-rooms?rooms='+room+',3']){
+   assert.equal((await send(route)).status,200);
+   assert.equal((await send(route,'GET','')).status,401);
+   assert.equal((await send(route,'POST')).status,403);
+ }
+ assert.equal((await send('compare-rooms?rooms=1')).status,400);
+ assert.equal((await send('viewer-suggest?room='+room)).status,400);
+});
+test('200 semantic controls and strict CSP contract',()=>{
+ const html=fs.readFileSync(path.resolve(__dirname,'../web/index.html'),'utf8');
+ const js=fs.readFileSync(path.resolve(__dirname,'../web/app.mjs'),'utf8');
+ assert.doesNotMatch(html,/<progress\b|\sstyle=|<script(?![^>]*\bsrc=)/i);
+ assert.doesNotMatch(js,/node\(['"]progress['"]/);
+ for(const id of ['report-room','viewer-key','report-go','compare-list','archive-progress','rollup-result','recap-events','audit-output'])assert.ok(html.includes('id="'+id+'"'));
+ assert.equal((html.match(/role="tab"/g)||[]).length,3);
+});

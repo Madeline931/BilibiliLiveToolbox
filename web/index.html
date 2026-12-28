@@ -97,7 +97,7 @@
           <label>开始 <input id="history-from" type="datetime-local" autocomplete="off"></label>
           <label>结束 <input id="history-to" type="datetime-local" autocomplete="off"></label>
         </div>
-        <details id="rollup"><summary>全房间跨场合计</summary><button type="button" id="calculate-rollup">统计所选房间全部场次</button><p id="rollup-result" class="analysis-text" aria-live="polite"></p></details>
+        <details id="rollup"><summary>全房间跨场合计</summary><button type="button" id="calculate-rollup">统计所选房间全部场次</button><div id="rollup-result" class="analysis-region" aria-live="polite"></div></details>
         <p id="coverage" class="muted">选择单场直播可查看采集覆盖率与标题历史。</p>
         <details id="scene-details" hidden><summary>标题记录与采集时段</summary><h3>标题记录</h3><ul id="title-history"></ul><h3>采集时段</h3><ul id="coverage-gaps"></ul></details>
       </section>
@@ -111,7 +111,7 @@
 <div class="replay-strip" id="replay-strip"></div>
 <p id="bin-focus" class="analysis-text" aria-live="polite"></p>
 <div id="highlights" class="toolbar"></div>
-<details><summary>采集空档、停播区间和场次事件</summary><p class="analysis-text" id="recap-events"></p></details></div></article>
+<details><summary>采集空档、停播区间和场次事件</summary><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
       <section id="kpis" class="kpis" aria-label="弹幕指标"></section>
       <article class="glass chart-card"><div class="section-head"><h2>近 10 分钟弹幕</h2><span id="chart-meta" class="muted"></span></div><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div></article>
       <div class="streams ranks">
@@ -144,22 +144,58 @@
     </section>
 
     <section id="reports" class="view" hidden>
-      <article class="glass report">
-        <div class="toolbar"><label>房间 <select id="report-room"></select></label>
-        <label>周期 <select id="report-period"><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
-        <label>周期内日期 <input type="date" id="report-date" autocomplete="off"></label><button id="report-go" class="primary">生成报告</button></div>
-        <p class="muted">北京时间，周一开始。按事件时间统计已归场数据。缺失 UID 时用本房间昵称估计发言人数。</p>
+      <header class="glass analysis-controls">
+        <div class="toolbar">
+          <label>房间 <select id="report-room"></select></label>
+          <div id="period-controls" class="toolbar">
+            <label>周期 <select id="report-period"><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
+            <label>日期 <input type="date" id="report-date" autocomplete="off"></label>
+            <label id="comparison-control">环比 <select id="report-comparison"><option value="natural">上个自然周期</option><option value="elapsed">同期进度</option></select></label>
+            <button id="report-go" class="primary">生成报告</button>
+          </div>
+        </div>
+        <div class="analysis-tabs" role="tablist" aria-label="长期分析">
+          <button id="tab-period" role="tab" aria-controls="period-panel" aria-selected="true">周期报告</button>
+          <button id="tab-compare" role="tab" aria-controls="compare-panel" aria-selected="false" tabindex="-1">多场与跨房对比</button>
+          <button id="tab-viewer" role="tab" aria-controls="viewer-panel" aria-selected="false" tabindex="-1">观众画像</button>
+        </div>
+      </header>
+      <section id="period-panel" role="tabpanel" aria-labelledby="tab-period">
         <div id="report-result" aria-live="polite"></div>
-      </article>
-      <article class="glass report"><h2>多场对比</h2>
-        <p class="muted">勾选同一房间的 2 至 12 场。各场使用全部已归场数据。</p>
-        <div id="compare-list"></div><button id="compare-go">对比所选场次</button><div id="compare-result" aria-live="polite"></div>
-      </article>
-      <article class="glass report"><h2>观众档案</h2>
-        <div class="toolbar"><select aria-label="查找方式" id="viewer-mode"><option value="uid">UID</option><option value="name">完整昵称</option></select><input id="viewer-key" autocomplete="off" placeholder="输入 UID 或完整昵称" maxlength="200"><button id="viewer-go">查询本房间</button></div>
-        <p class="muted">查询范围为当前房间的全部场次。昵称查询仅列出同名记录，缺失 UID 时各场单列，不能确认是同一个人。</p>
+        <div id="audience-result" aria-live="polite"></div>
+        <div id="content-result" aria-live="polite"></div>
+      </section>
+      <section id="compare-panel" role="tabpanel" aria-labelledby="tab-compare" hidden>
+        <article class="glass report">
+          <div class="toolbar"><label>对比方式 <select id="compare-mode"><option value="scenes">同房间多场</option><option value="rooms">跨房间同周期</option></select></label>
+            <label>指标 <select id="compare-metric"><option value="basic">基础指标</option><option value="interaction">互动效率</option><option value="revenue">营收表现</option></select></label>
+          </div>
+          <div id="scene-picker">
+            <div class="toolbar"><input type="search" id="scene-filter" autocomplete="off" aria-label="搜索场次" placeholder="标题、日期或场次号">
+              <button id="pick-recent">选最近 5 场</button><button id="pick-month">选本月</button><button id="pick-none">清空</button>
+            </div>
+            <div id="compare-list" class="analysis-picker"></div>
+          </div>
+          <div id="room-picker" hidden><div id="compare-rooms" class="analysis-picker"></div></div>
+          <div class="toolbar"><button id="compare-go" class="primary">开始对比</button><span id="pick-count" aria-live="polite"></span></div>
+        </article>
+        <div id="compare-result" aria-live="polite"></div>
+      </section>
+      <section id="viewer-panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
+        <article class="glass report viewer-search">
+          <div class="toolbar">
+            <select aria-label="查找方式" id="viewer-mode"><option value="uid">UID</option><option value="name">完整昵称</option></select>
+            <div class="viewer-combobox">
+              <input id="viewer-key" autocomplete="off" placeholder="输入昵称或 UID，可选择联想结果" maxlength="200" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="viewer-suggestions" aria-label="观众昵称或 UID">
+              <div id="viewer-suggestions" role="listbox" hidden></div>
+            </div>
+            <select aria-label="查询范围" id="viewer-scope"><option value="room">当前房间</option><option value="all">全部房间</option></select>
+            <button id="viewer-go" class="primary">查询画像</button>
+          </div>
+          <small class="muted">联想限当前房间。跨房间仅按 UID 关联，缺失 UID 的同名记录逐场展示。</small>
+        </article>
         <div id="viewer-result" aria-live="polite"></div>
-      </article>
+      </section>
     </section>
     <section id="dictionary" class="view" hidden>
       <section class="glass">
@@ -239,14 +275,14 @@
         </div>
         <div class="archive-feedback" role="status" aria-live="polite">
           <strong id="archive-status">正在读取备份列表…</strong>
-          <progress id="archive-progress" max="100" hidden></progress>
+          <div id="archive-progress" role="progressbar" aria-label="归档进度" class="analysis-meter" hidden><i></i></div>
           <div id="archive-result"></div>
         </div>
         <details id="storage-options"><summary>自动备份、存储审计与数据目录</summary>
 <div class="toolbar"><label>运行期间自动备份 <select id="period"><option value="0">关闭</option><option value="1">每小时</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="48">每两天</option><option value="168">每周</option></select></label><button id="save-period">保存周期</button><button id="audit">存储审计</button></div>
 <p class="muted">自动备份保留全部快照，请定期检查剩余空间。迁移或恢复只切换归档库，保留原目录及其备份。请先停止其他写入端，重启时执行。</p>
 <div class="toolbar"><input id="new-dir" autocomplete="off" aria-label="新目录" placeholder="尚不存在的新目录绝对路径"><button id="move-db">迁移到新目录</button><button id="restore-db">将所选备份恢复到新目录</button><button id="cancel-db">取消待执行操作</button></div>
-<p id="db-state" class="analysis-text"></p><p id="audit-output" class="analysis-text"></p></details>
+<div id="db-state" class="analysis-region" aria-live="polite"></div><div id="audit-output" class="analysis-region" aria-live="polite"></div></details>
 <small class="muted" id="archive-location"></small>
         <small class="muted">备份含弹幕和消费记录，不含登录凭据、配对令牌及尚未入库的消息。演练需额外预留约一份数据库的空间。</small>
       </article>

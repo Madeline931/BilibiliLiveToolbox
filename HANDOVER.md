@@ -1,32 +1,45 @@
-# v1.9.5 交接
+# v2.0.0 开发交接
 
-Windows 本机源码以 v1.9.4 为基线，保留旧版目录。服务端归档、前端分析及脚本猫同步业务逻辑保持原有口径。功能调整集中在 src-tauri/src。
+## 代码入口
 
-## 启动顺序
+| 文件 | 职责 |
+|---|---|
+| server/main.cjs | 沿用 Token、Origin、LAN、Preview 检查，注册 GET 路由 |
+| server/reader.cjs | live、interactive、background 三条通道，每个请求在 SQLite 只读事务中读取 |
+| server/analysis-common.cjs | UID 和昵称估算、指标、分级大航海、金额舍入 |
+| server/analysis-cache.cjs | 以房间数据版本、场次修订、词典、别名和缓存版本构造快照，按估算容量限制 LRU |
+| server/reports.cjs | 周期边界、环比、双向重叠、内容分批和场次对比 |
+| server/viewer.cjs | 观众汇总、联想、个人档案、标签和个人内容采样 |
+| server/insights.cjs | 场次聚合、表情规范化、完整词频、存储审计 |
+| web/app.mjs | 长期分析控制器、请求取消、通用 KPI、分布、排名、表格和画像组件 |
+| web/style.css | 双主题、容器断点、复选卡片、胶囊进度条以及分析组件 |
 
-1. main.rs 正式模式在托盘初始化结束后、尝试创建 WebView2 之前派发 spawn_backend。工作线程完成健康检查、启动后端、握手和子进程登记。退出与启动用同一把锁保护登记过程，等进度时不持锁。仅对本进程启动的子进程按既有退出协议关管道。
-2. 启动进度和最终结果通过 Notice 队列交给窗口层。窗口尚未创建时后端照常处理进度和 READY，阻塞的窗口调用不会占用握手线程。窗口完成后接收已排队的消息。窗口层可恢复时仍可打开原生界面。
-3. launch.rs 使用同一把状态锁处理后端已就绪、窗口成功、失败、超时、退出。前台启动时若窗口创建失败或等待满 45 秒，且服务就绪并通过健康检查，尝试打开本机浏览器一次。静默启动且托盘可用时不自动弹页。超时并不杀死正式采集或中断归档工作。主线程卡死时托盘事件仍可能无响应，此次没有证明托盘可用。
-4. 隔离预览仍先建窗口，成功后才启动预览服务，避免父进程回退后同时启动两份演示服务。预览绑定回环端口若超出 1024–65534，最多尝试 16 次。未能取得端口时退出码为 73，交给预览父进程处理。释放探测套接字至服务实际绑定之间仍可能有端口竞争。
-5. startup.rs 拒绝阶段乱序、倒退和越级，重复的同一阶段不扩展期限。没有切换时可直接 READY。迁移中按 prepare、copy、verify、done 前进。准备或复制失败后，允许恢复旧目录再报告 done。窗口的 45 秒与服务启动的 30 秒、迁移阶段的 3600 秒分别计时。
+## API 与兼容
 
-## 复现
+以下接口均为已鉴权的只读 GET。请求参数错误返回 HTTP 400。时间以毫秒表示，比率为原始小数，分母为零时返回 null。表结构与同步协议不变。
 
-在源码独立目录使用 Windows x64 Node 26 与 npm ci。此轮用已有依赖副本。运行 npm test，以及 node tests/audit/extra.cjs . 和同目录 multi、recovery、ws 脚本。执行以下命令只在新建临时目录中测试。不要从正式工具箱目录操作。
+- `/api/period?room=10201&period=month&date=2026-12-07&part=summary&comparison=natural`。周期支持 week、month、year。comparison 可取 natural、elapsed。默认 part=full，也可分别请求 summary、audience、content。旧字段保留，新增 previous、changes、retention、weekdays、hours、guardBreakdown 和四类榜单。前端检查 version，避免合并不同快照。
+- `/api/compare?room=10201&id=…&id=…`。按场次 ID 去重，限制 2～12 场。真实采集覆盖率使用精确区间，未确认结束的场次时长保留 null。分钟峰值从开播时刻开始分桶。
+- `/api/compare-rooms?rooms=10201,10202&period=month&date=2026-12-07`。房间规范化后须唯一。pairs 包含 count、jaccard、shareA、shareB。intersection 为全部选中房间的共同发言 UID 数。
+- `/api/viewer-suggest?room=10201&q=70`。返回 items，最多 15 条，昵称可匹配曾用名。输入联想防抖 250 ms。
+- `/api/viewer?room=10201&uid=701&scope=all`。scope 默认为 room。name 与 uid 互斥，精确昵称仅可查当前房间。people 逐项给出 contentSampled 和 contentSampleSize。个人内容按 time、key 倒序取最近 20,000 条。高光按时间倒序保留 30 条。基础指标、勋章、最高荣耀等级与足迹不受内容采样限制。
 
-~~~powershell
-node scripts/build-sidecar.cjs
-node scripts/sidecar-no-window.cjs
-node scripts/build-sidecar.cjs --preview
-node scripts/verify-preview.cjs src-tauri/binaries/BiliPreview.exe --desktop
-node scripts/verify-preview.cjs src-tauri/binaries/BiliPreview.exe
-node scripts/build-sidecar.cjs --frozen
-~~~
+## 查询与缓存
 
-独立后端测试把本轮生成的后端复制到新的临时目录，使用随机回环端口。它不带桌面程序路径、真实授权令牌或用户账号，不启用监测。父测试进程 46 秒不消费标准输出，通过本机 sync/push 写入两房间的模拟弹幕，核对就绪、总数、首次切换和重启。测试完成后只清理本次临时目录。
+1. live 保留给实时窗口和轻量统计。interactive 优先调度 viewer、viewer-suggest 和 period(summary)，同优先级先到先服务。已执行的同步 SQL 不抢占。
+2. foreground 内容冷算最多 2,000 条，按场次检查约 120 ms 时间预算。超限返回 partial、coveredChats、pendingScenes。background 使用独立查询进程补算，按内容键去重。单个正在处理的场次可能超过时间预算。
+3. 仅当已结束且所有实际弹幕时间均落在本期内，才复用完整 rollup-v1。边界场次按事件时间筛选。条件回写核对词典、缓存版本、场次和数据修订。前端在收到部分结果时轮询，切房或新查询取消旧结果。
+4. 观众目录按整房失效。删除、补录、别名、词典、场次或数据修订发生变化后，下一次请求重建。内存 LRU 的 64 MiB 为估算权重，独立于 SQLite 页缓存和进程堆。
+5. 标签阈值在 viewer.cjs 的 labels() 中。全勤至少 5 场，稳定至少 10 场且出勤 80%，深夜或表情标签至少 30 条、占比分别达到 50% 或 40%，高频互动至少 5 场且场均 30 条。大航海与 SC 以实际记录为准，跨房活跃要求 3 个发言房间。
 
-## Rust 验收入口
+## 复验顺序
 
-在具备 Windows MSVC、Rust 和预取依赖的离线工作站，从源码根目录运行 scripts/check-shell.ps1，分别测试 launch.rs 和 startup.rs、延迟 31 秒的进度握手，再对正式版和预览版执行 cargo check。scripts/build-lab-release.ps1 用于独立构建预览外壳。执行过语法解析不代表运行过 Rust 命令。
+使用独立工作副本，PowerShell 每步检查退出码。所有数据库均由测试生成。不要从正式安装目录执行。
 
-后续需在 Windows 受控环境复测 WebView2 正常、挂起、恢复、创建失败和提前关闭，确认浏览器回退次数、静默行为、托盘可用性、子进程寿命及临时目录清理。正式单实例锁与正式托盘不可在现用程序上试验。实库验证仅在已授权冻结备份的工作副本进行。
+1. 执行 `node scripts/patch-userscript.cjs original-v1.5.3.user.js` 和 `node --check bilibili-live-toolbox.user.js`。生成两次比对 SHA-256。版本取自 package.json。
+2. 执行 `npm test`，再逐个执行 `node tests/audit/extra.cjs .`、`node tests/audit/multi.cjs .`、`node tests/audit/recovery.cjs .`、`node tests/audit/ws.cjs .`。
+3. 在独立测试依赖目录安装 Playwright。将 NODE_PATH 指向其 node_modules，TEST_BROWSER 指向本地 Edge 或 Chromium，执行 `node scripts/ui-regression.cjs`。
+4. 在新的临时目录中指定文件 synthetic-200.sqlite，先以该路径为参数运行 scripts/seed-v200.cjs，再以同一路径运行 scripts/benchmark-v200.cjs。仅在模拟库使用 --cold 清空目标房间的场次缓存。生成器在全新模拟库装载期间暂缓索引构建，结束时恢复原 DDL。
+5. 使用 `node scripts/build-sidecar.cjs --preview`，分别带和不带 --desktop 执行 `node scripts/verify-preview.cjs src-tauri/binaries/BiliPreview.exe`。正式构建与隔离预览不能混用。
+
+前端精修需保留历史 DOM ID、.history-suggestions 的单行契约、输入框 autocomplete、严格 CSP 和真实复选框键盘操作。保留 tests/views-next.test.cjs 的源码切片入口及已有行为断言。历史文档原样归档在 docs/v1.9.5-*.md。
