@@ -57,3 +57,30 @@ test('190 report, comparison and viewer controls render Chinese labels',async t=
  assert.match($('content-result').textContent,/蓝莓/);
  assert.match($('viewer-result').textContent,/出勤率/);
 });
+
+test('205 repeated SC values retain distinct rows and combined view expands past 50',t=>{
+ const {highlightsSection}=mount(fixture(t),'const reportStamp','function chooseTab','highlightsSection');
+ const row={room:'10201',time:1000,price:30,text:'加油',kind:'sc'};
+ const scHighlights=Array.from({length:55},()=>({...row}));
+ const section=highlightsSection({scHighlights,guardHighlights:[{...row,kind:'guard'}],highlights:scHighlights.slice(0,30)});
+ assert.match(section.textContent,/全部 \(56\)/);
+ assert.match(section.textContent,/展开全部（共 56 条/);
+ const body=section.children.at(-1);
+ assert.equal(body.textContent.split('加油').length-1,50);
+ body.children[1].children[0].onClick();
+ assert.equal(body.textContent.split('加油').length-1,56);
+ assert.match(highlightsSection({highlights:[row,row]}).textContent,/全部 \(2\)/);
+});
+test('205 viewer context follows edited dates and resets on room change',async t=>{
+ const {$,events,syncViewerContext,reportRoomChanged,setOrigin}=mount(fixture(t),'const reportStamp','function chooseTab',
+   'syncViewerContext,reportRoomChanged,setOrigin:()=>{viewerReturn={period:"day"};viewerExact={to:1}}');
+ $('viewer-key').value='';setOrigin();$('viewer-range').value='custom';$('viewer-from').value='2026-12-06';$('viewer-to').value='2026-12-07';
+ await events['viewer-to']();
+ assert.match($('viewer-context-text').textContent,/自定义范围（2026-12-06 至 2026-12-07）/);
+ $('viewer-to').value='2026-12-01';await events['viewer-to']();
+ assert.match($('viewer-result').textContent,/结束日期不能早于开始日期/);
+ $('report-room').value='';await reportRoomChanged();syncViewerContext();
+ assert.equal($('viewer-context').hidden,true);
+ assert.equal($('viewer-range').value,'all');
+ assert.equal($('viewer-from').value,'');assert.equal($('viewer-to').value,'');
+});

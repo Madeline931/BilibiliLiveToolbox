@@ -116,7 +116,8 @@ function profile(q,room,uid,name,all,from=null,to=null){
    }
  }
  const scenes=all?a.rows('SELECT id,startedAt,endedAt,lastLiveAt FROM scenes'):a.rows('SELECT id,startedAt,endedAt,lastLiveAt FROM scenes WHERE room=?',room);
- const rangeScenes=from!=null?scenes.filter(s=>s.startedAt<to&&(s.endedAt||s.lastLiveAt||s.startedAt)>=from):null;
+ const rangeScenes=from!=null?scenes.filter(s=>s.startedAt<to&&
+   (s.endedAt?s.endedAt>from:(s.lastLiveAt||s.startedAt)>=from)):null;
  const people=[];
  for(const x of groups.values()){
    const {sample,names,rooms,gifts,emotes,...out}=x;

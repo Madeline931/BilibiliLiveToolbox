@@ -983,11 +983,9 @@ function trendSection(d){
 function highlightsSection(x){
     const guards=Array.isArray(x.guardHighlights)?x.guardHighlights:(x.highlights||[]).filter(r=>r.kind==='guard');
     const scs=Array.isArray(x.scHighlights)?x.scHighlights:(x.highlights||[]).filter(r=>r.kind==='sc');
-    const seen=new Set();
-    const all=[...guards,...scs,...(x.highlights||[])].filter(r=>{
-        const k=[r.kind,r.room,r.time,r.price,r.text].join('|');
-        if(seen.has(k))return false;seen.add(k);return true;
-    }).sort((a,b)=>b.time-a.time);
+    // The two categories are disjoint. The legacy highlights list is only
+    // a fallback above, not a third source of purchases.
+    const all=[...guards,...scs].sort((a,b)=>b.time-a.time);
     let filter='all',expanded=false;
     const PAGE=50;
     const bar=node('div',{class:'segmented-mini',role:'group','aria-label':'记录筛选'});
@@ -1199,6 +1197,10 @@ function clearComparison(){
 }
 async function reportRoomChanged(){
     stopReports();clearComparison();closeSuggestions();sceneChoices=[];
+    viewerReturn=null;viewerExact=null;
+    $('viewer-range').value='all';$('viewer-dates').hidden=true;
+    $('viewer-from').value='';$('viewer-to').value='';
+    syncViewerContext();
     for(const id of ['viewer-result','report-result','audience-result','content-result','compare-list'])$(id).replaceChildren();
     $('viewer-key').value='';$('scene-filter').value='';
     const room=$('report-room').value;
@@ -1306,8 +1308,18 @@ function syncViewerContext(){
     box.hidden=false;
     const custom=$('viewer-range').value==='custom';
     const names={day:'日报',week:'周报',month:'月报',year:'年报'};
-    const span=reportStamp(viewerReturn.from)+' 至 '+reportStamp(viewerReturn.to-1);
-    t('viewer-context-text',custom?'已按'+(names[viewerReturn.period]||'周期')+'范围（'+span+'）筛选':'已切换为全部历史（来自'+(names[viewerReturn.period]||'周期')+'榜单）');
+    const source=names[viewerReturn.period]||'周期';
+    const fd=$('viewer-from').value,td=$('viewer-to').value;
+    let message='已切换为全部历史（来自'+source+'榜单）';
+    if(custom){
+        if(!fd||!td)message='请选择完整的起止日期';
+        else if(fd>td)message='结束日期不能早于开始日期';
+        else if(viewerExact){
+            const end=viewerExact.to<viewerReturn.to?beijing(viewerExact.to-1):td;
+            message='已按'+source+'范围（'+fd+' 至 '+end+'）筛选';
+        }else message='自定义范围（'+fd+' 至 '+td+'）';
+    }
+    t('viewer-context-text',message);
     $('viewer-all-time').hidden=!custom;
 }
 function showViewer(person,origin=null){
@@ -1373,7 +1385,15 @@ action('viewer-range',()=>{
 },'change');
 for(const id of ['viewer-from','viewer-to'])action(id,()=>{
     viewerExact=null;
-    if($('viewer-range').value==='custom'&&$('viewer-from').value&&$('viewer-to').value&&$('viewer-key').value.trim())return queryViewer();
+    syncViewerContext();
+    if($('viewer-range').value!=='custom')return;
+    cancelPanel('viewer-result');$('viewer-result').replaceChildren();
+    const fd=$('viewer-from').value,td=$('viewer-to').value;
+    if(!fd||!td||fd>td){
+        t('viewer-result',!fd||!td?'请选择完整的起止日期':'结束日期不能早于开始日期');
+        return;
+    }
+    if($('viewer-key').value.trim())return queryViewer();
 },'change');
 action('viewer-back',()=>{
     const y=viewerReturn?.scrollY||0;

@@ -25,8 +25,17 @@ const clock=t=>Math.floor((t+zone)/hour)%24;
 function span(sc,next=Infinity,from=0,to=Infinity){
  const {end,estimated}=endpoint(sc);
  const left=Math.max(sc.startedAt,from),right=Math.min(next,to,end||sc.lastLiveAt||0);
- const offline=rangesUnion(sc.offlineIntervals||[]).reduce((sum,[l,r])=>sum+Math.max(0,Math.min(r,right)-Math.max(l,left)),0);
- return {ms:Math.max(0,right-left-offline),estimated,open:!end,end};
+ // Use the same half-open on-air intervals for duration and trend buckets.
+ // Missing coverage alone is not evidence of downtime.
+ const intervals=[];
+ let cursor=left;
+ for(const [l,r] of rangesUnion(sc.offlineIntervals||[])){
+   if(l>=right)break;
+   if(cursor<l)intervals.push([cursor,l]);
+   cursor=Math.max(cursor,r);
+ }
+ if(cursor<right)intervals.push([cursor,right]);
+ return {ms:intervals.reduce((sum,[l,r])=>sum+r-l,0),intervals,estimated,open:!end,end};
 }
 function timeStats(a,room,from,to){
  const scenes=a.rows('SELECT startedAt,payload FROM scenes WHERE room=? ORDER BY startedAt',room);
@@ -40,8 +49,8 @@ function timeStats(a,room,from,to){
    const s=span(sc,next,from,to);
    if(s.ms){duration+=s.ms;measured++;if(s.estimated)estimatedScenes++}
    if(s.open&&(s.ms||t>=from))openScenes++;
-   const left=Math.max(sc.startedAt,from),right=Math.min(next??Infinity,to,s.end||sc.lastLiveAt||sc.startedAt+1);
-   if(right>left)intervals.push([left,right]);
+   for(const interval of s.intervals)intervals.push(interval);
+   if(s.open&&!sc.lastLiveAt&&t>=from)intervals.push([t,t+1]);
  }
  return {duration,starts,avgDuration:ratio(duration,measured),measured,estimatedScenes,openScenes,weekdays,hours,intervals};
 }

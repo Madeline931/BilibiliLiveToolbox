@@ -1,4 +1,10 @@
-# v2.0.4 开发交接
+# v2.0.5 开发交接
+
+- `web/app.mjs` 的全部记录由大航海和 SC 两个分类合并排序。旧版 highlights 只作回退，保留字段相同的独立交易。
+- `server/viewer.cjs` 判断已结束场次与日期区间是否相交时排除结束于起点的场次。仍在直播的场次保留起点上的在线证据。
+- `server/reports.cjs` 统一用扣除合并后停播区间的时间段计算时长和趋势。采集空档和明确停播分开处理。桶内有实际消费或发言记录时，前端仍展示该桶。
+- 榜单画像保留精确截止时间。用户手动改日期时更新提示并取消旧查询，切房时重置起止日期、全部历史选项和返回上下文。
+- 检查入口为 npm test、tests/audit、scripts/ui-regression.cjs 和 scripts/browser-check.cjs。后者可设置 TEST_PLAYWRIGHT=1，使用已安装的 Playwright 驱动 TEST_BROWSER 指定的 Edge。
 
 ## 代码入口
 

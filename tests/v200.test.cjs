@@ -340,3 +340,29 @@ check('204 viewer supports custom from/to time range and returns full guard/sc h
  assert.throws(()=>run('viewer',{uid:'701',from:'200',to:'100'}),{status:400});
  assert.throws(()=>run('viewer',{uid:'701',from:'abc',to:'200'}),{status:400});
 });
+
+for(const offset of [-1,0,1]){
+ check('205 midnight attendance end offset '+offset,({run,a})=>{
+   const room='61828',from=Date.parse('2026-12-07T00:00:00+08:00'),h=3600000;
+   const scene=(x,y)=>({room,id:room+':'+x,startedAt:x,lastLiveAt:y-100,endedAt:y});
+   const day=scene(from+h,from+4*h);
+   const ack=a.push({scenes:[scene(from-h,from+offset),day,scene(from+24*h,from+25*h)],
+     chats:[{room,sceneId:day.id,key:room+':dmid:gap',uid:'701',user:'甲',time:from+h+5000,text:'模拟'}]});
+   assert.deepEqual(ack.rejected,[]);
+   const v=run('viewer',{room,uid:'701',from,to:from+24*h}).people[0];
+   assert.equal(v.totalScenes,offset>0?2:1);
+   assert.equal(v.attendanceRate,offset>0?0.5:1);
+ });
+}
+check('205 merged offline hours excluded while coverage gaps remain live',({period,a})=>{
+ const room='61828',from=Date.parse('2026-12-07T00:00:00+08:00'),h=3600000;
+ const sc={room,id:room+':'+(from+h),startedAt:from+h,lastLiveAt:from+4*h-100,endedAt:from+4*h,
+    offlineIntervals:[[from+2*h,from+2.5*h],[from+2.2*h,from+3*h]],coverage:[[from+h,from+h+5000]]};
+ assert.deepEqual(a.push({scenes:[sc]}).rejected,[]);
+ const d=period({room,period:'day',date:'2026-12-07'});
+ assert.equal(d.duration,2*h);
+ assert.deepEqual(d.trend.filter(b=>b.live).map(b=>b.label),['01:00','03:00']);
+ const part=period({room,period:'day',date:'2026-12-07',comparison:'elapsed',asOf:from+2.5*h});
+ assert.equal(part.duration,h);
+ assert.deepEqual(part.trend.filter(b=>b.live).map(b=>b.label),['01:00']);
+});

@@ -27,6 +27,8 @@ async function exercise(){
  }catch(e){await fetch('/__verdict?'+encodeURIComponent(e.message))}
 }
 async function main(){
+ // Some managed Windows sessions close a standalone headless Edge at launch.
+ const driver=process.env.TEST_PLAYWRIGHT==='1'?require('playwright').chromium:null;
  const box=fs.mkdtempSync(path.join(os.tmpdir(),'blt-ui-'));
  let release,app,edge,timer;
  try{
@@ -43,12 +45,19 @@ async function main(){
        console.log(req.url.split('?')[0]);if(req.url.startsWith('/__verdict?'))req.url==='/__verdict?ok'?resolve():reject(Error(decodeURIComponent(req.url.slice(11))));
      });
    });
+   if(driver){
+     edge=await driver.launch({executablePath:process.env.TEST_BROWSER,headless:true,args:['--disable-gpu']});
+     const page=await edge.newPage();
+     await page.goto(addr+'/');
+   }else{
    edge=spawn(process.env.TEST_BROWSER||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     ['--headless=new','--no-first-run','--disable-extensions','--disable-background-networking','--disable-sync','--disable-gpu','--user-data-dir='+path.join(box,'profile'),addr+'/'],
     {windowsHide:true,stdio:'ignore'});
-   edge.once('exit',code=>console.log('test browser exit',code));await verdict;console.log('UI PASS',require('../package.json').version);
+   edge.once('exit',code=>console.log('test browser exit',code));
+   }
+   await verdict;console.log('UI PASS',require('../package.json').version);
  }finally{
-   clearTimeout(timer);if(edge)edge.kill();if(app)app.close();if(release)release();
+   clearTimeout(timer);if(edge){if(driver)await edge.close();else edge.kill()}if(app)app.close();if(release)release();
    try{fs.rmSync(box,{recursive:true,force:true,maxRetries:4,retryDelay:200})}catch{console.warn('Test profile cleanup pending')}
  }
 }

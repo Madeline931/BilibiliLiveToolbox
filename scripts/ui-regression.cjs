@@ -7,13 +7,18 @@ const assert=require('node:assert/strict'),path=require('node:path');
 async function test(){
  let release,app,b;
  try{
- const {dir,a,start}=fixture({after:f=>release=f});
+ const {dir,a,start,ids}=fixture({after:f=>release=f});
  const room='90202',id=room+':'+start;
  const scene={id,room,startedAt:start,lastLiveAt:start+100000,endedAt:start+120000};
  const pushed=a.push({scenes:[scene],chats:['701','999'].map((uid,i)=>({
    uid,room,sceneId:id,time:start+1500+i,key:room+':dmid:'+uid,user:'跨房观众'+i,text:'蓝莓派'
  }))});
  assert.deepEqual(pushed.rejected,[]);
+ // Two independent purchases share all display fields including timestamp.
+ const scs=Array.from({length:55},(_,i)=>({room:'10201',sceneId:ids[0],
+   key:'10201|sc|distinct'+i,uid:'701',user:'同名',kind:'sc',price:30,
+   time:start+500+Math.min(53,i),text:'测试'+Math.min(53,i)}));
+ assert.deepEqual(a.push({records:scs}).rejected,[]);
  app=createApp({directory:dir,autostart:{status:async()=>({}),reconcile:async()=>{}},bilibili:{initialize:async()=>{},status:()=>({})}});
  const addr=await app.start(0);
  b=await chromium.launch({executablePath:process.env.TEST_BROWSER||undefined,headless:true,args:['--disable-gpu','--disable-dev-shm-usage']});
@@ -114,6 +119,29 @@ async function test(){
      }
    }
  }
+ await el('tab-period').click();
+ await el('report-period').selectOption('day');await wait('audience-result','贡献榜');
+ const rank=page.locator('#audience-result button.user').first();
+ await rank.scrollIntoViewIfNeeded();
+ const y=await page.evaluate(()=>window.scrollY);
+ await rank.click();await wait('viewer-result','UID 701');
+ await wait('viewer-result','全部 (56)');
+ const highlightRows=page.locator('.highlights-table tbody tr');
+ assert.equal(await highlightRows.count(),50);
+ await page.locator('.highlight-more button').click();
+ assert.equal(await highlightRows.count(),56);
+ await el('viewer-to').fill('2026-12-07');
+ await wait('viewer-result','统计范围 2026-12-06 至 2026-12-07');
+ assert.match(await el('viewer-context-text').innerText(),/自定义范围（2026-12-06 至 2026-12-07）/);
+ await el('viewer-back').click();
+ await page.waitForFunction(old=>Math.abs(window.scrollY-old)<2,y);
+ await page.locator('#audience-result button.user').last().click();
+ await wait('viewer-result','UID 701');
+ await el('report-room').selectOption('90202');
+ assert.equal(await el('viewer-context').isVisible(),false);
+ assert.equal(await el('viewer-range').inputValue(),'all');
+ assert.equal(await el('viewer-key').inputValue(),'');
+ console.log('PASS 205 day ranking, 50/56 records, date edit, return scroll and room reset');
  console.log('PASS search, scope, shortcuts, filter, sort, matrix, rank navigation, sidebar, 24 theme/width/tab layouts');
  assert.deepEqual(errors,[]);
  }finally{await b?.close();app?.close();release?.()}
