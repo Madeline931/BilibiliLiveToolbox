@@ -200,3 +200,41 @@ test('200 semantic controls and strict CSP contract',()=>{
  for(const id of ['report-room','viewer-key','report-go','compare-list','archive-progress','rollup-result','recap-events','audit-output'])assert.ok(html.includes('id="'+id+'"'));
  assert.equal((html.match(/role="tab"/g)||[]).length,3);
 });
+check('201 elapsed snapshot stays consistent across a minute boundary when reusing asOf',({a,room,period})=>{
+ const curDate='2026-12-10';
+ const [from]=bounds(new URLSearchParams({date:curDate,period:'week'}));
+ const prev=from-7*86400000;
+ const tBefore=prev+2*86400000+23*3600000+58*60000+50000; // prev week 23:58:50
+ const tAfter=prev+2*86400000+23*3600000+59*60000;        // prev week 23:59:00
+ const prevStart=tBefore-60000, prevScene=room+':'+prevStart, curScene=room+':'+(from+10000);
+ const res=a.push({
+   scenes:[
+     {room,id:prevScene,startedAt:prevStart,lastLiveAt:tAfter+60000,endedAt:tAfter+60000},
+     {room,id:curScene,startedAt:from+10000,lastLiveAt:from+120000,endedAt:from+120000}
+   ],
+   chats:[
+     {room,sceneId:prevScene,key:room+':dmid:p1',uid:'811',user:'观众甲',time:tBefore,text:'hi'},
+     {room,sceneId:prevScene,key:room+':dmid:p2',uid:'812',user:'观众乙',time:tAfter,text:'hi'},
+     {room,sceneId:curScene,key:room+':dmid:c1',uid:'811',user:'观众甲',time:from+20000,text:'hi'},
+     {room,sceneId:curScene,key:room+':dmid:c2',uid:'812',user:'观众乙',time:from+25000,text:'hi'}
+   ]
+ });
+ assert.deepEqual(res.rejected,[]);
+ const cut1=from+(tAfter-prev)-2; // 23:58:59.998
+ const cut2=from+(tAfter-prev)+1; // 23:59:00.001
+ const sum1=period({date:curDate,period:'week',comparison:'elapsed',part:'summary',asOf:String(cut1)});
+ const aud1=period({date:curDate,period:'week',comparison:'elapsed',part:'audience',asOf:String(sum1.asOf)});
+ assert.equal(sum1.asOf,cut1);
+ assert.equal(aud1.asOf,sum1.asOf);
+ assert.equal(sum1.previous.speakers,1);
+ assert.equal(aud1.retention.previousKnown,1);
+ assert.equal(aud1.retention.returning,1);
+ const sum2=period({date:curDate,period:'week',comparison:'elapsed',part:'summary',asOf:String(cut2)});
+ const aud2=period({date:curDate,period:'week',comparison:'elapsed',part:'audience',asOf:String(sum2.asOf)});
+ assert.equal(sum2.previous.speakers,2);
+ assert.equal(aud2.retention.previousKnown,2);
+ assert.equal(aud2.retention.returning,2);
+});
+for(const bad of ['','abc','-1','9999999999999999']){
+ check('201 reject invalid period asOf '+JSON.stringify(bad),({run})=>assert.throws(()=>run('period',{...when,comparison:'elapsed',asOf:bad}),{status:400}));
+}

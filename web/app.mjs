@@ -970,7 +970,7 @@ async function generateReport(){
     clearTimeout(pollContent);
     for(const id of ['report-result','audience-result','content-result'])$(id).replaceChildren();
     loading('report-result','正在汇总本期和上期…');
-    const fetchPart=part=>api(url('/api/period',{...params,part}),{signal});
+    const fetchPart=(part,asOf)=>api(url('/api/period',{...params,part,...(asOf==null?{}:{asOf:String(asOf)})}),{signal});
     let d;
     try{
         d=await fetchPart('summary');
@@ -980,9 +980,9 @@ async function generateReport(){
     const load=async(part,draw)=>{
         const id=part+'-result';
         try{
-            const r=await fetchPart(part);
+            const r=await fetchPart(part,d.asOf);
             if(signal.aborted)return;
-            if(d.version!==r.version){
+            if(d.version!==r.version||(r.asOf!=null&&d.asOf!==r.asOf)){
                 $(id).replaceChildren(node('button',{onClick:()=>generateReport().catch(fail)},'归档已更新，刷新本期报告'));
                 return;
             }

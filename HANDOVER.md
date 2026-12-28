@@ -1,4 +1,4 @@
-# v2.0.0 开发交接
+# v2.0.1 开发交接
 
 ## 代码入口
 
@@ -18,7 +18,7 @@
 
 以下接口均为已鉴权的只读 GET。请求参数错误返回 HTTP 400。时间以毫秒表示，比率为原始小数，分母为零时返回 null。表结构与同步协议不变。
 
-- `/api/period?room=10201&period=month&date=2026-12-07&part=summary&comparison=natural`。周期支持 week、month、year。comparison 可取 natural、elapsed。默认 part=full，也可分别请求 summary、audience、content。旧字段保留，新增 previous、changes、retention、weekdays、hours、guardBreakdown 和四类榜单。前端检查 version，避免合并不同快照。
+- `/api/period?room=10201&period=month&date=2026-12-07&part=summary&comparison=natural&asOf=...`。周期支持 week、month、year。comparison 可取 natural、elapsed。默认 part=full，也可分别请求 summary、audience、content。`comparison=elapsed` 首次请求未传 `asOf` 时对齐至分钟边界；前端由首次 `summary` 确定统一 `asOf` 并回传给 `audience` / `content`，同时校验 `version` 与 `asOf` 一致，防止跨分钟边界出现统计错位。旧字段保留，新增 previous、changes、retention、weekdays、hours、guardBreakdown 和四类榜单。
 - `/api/compare?room=10201&id=…&id=…`。按场次 ID 去重，限制 2～12 场。真实采集覆盖率使用精确区间，未确认结束的场次时长保留 null。分钟峰值从开播时刻开始分桶。
 - `/api/compare-rooms?rooms=10201,10202&period=month&date=2026-12-07`。房间规范化后须唯一。pairs 包含 count、jaccard、shareA、shareB。intersection 为全部选中房间的共同发言 UID 数。
 - `/api/viewer-suggest?room=10201&q=70`。返回 items，最多 15 条，昵称可匹配曾用名。输入联想防抖 250 ms。
@@ -42,4 +42,4 @@
 4. 在新的临时目录中指定文件 synthetic-200.sqlite，先以该路径为参数运行 scripts/seed-v200.cjs，再以同一路径运行 scripts/benchmark-v200.cjs。仅在模拟库使用 --cold 清空目标房间的场次缓存。生成器在全新模拟库装载期间暂缓索引构建，结束时恢复原 DDL。
 5. 使用 `node scripts/build-sidecar.cjs --preview`，分别带和不带 --desktop 执行 `node scripts/verify-preview.cjs src-tauri/binaries/BiliPreview.exe`。正式构建与隔离预览不能混用。
 
-前端精修需保留历史 DOM ID、.history-suggestions 的单行契约、输入框 autocomplete、严格 CSP 和真实复选框键盘操作。保留 tests/views-next.test.cjs 的源码切片入口及已有行为断言。历史文档原样归档在 docs/v1.9.5-*.md。
+前端精修需保留历史 DOM ID、.history-suggestions 的单行契约、输入框 autocomplete、严格 CSP 和真实复选框键盘操作。保留 tests/views-next.test.cjs 的源码切片入口及已有行为断言。历史文档原样归档在 docs/v2.0.0-*.md 与 docs/v1.9.5-*.md。

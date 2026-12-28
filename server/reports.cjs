@@ -105,11 +105,20 @@ function period(q,p,hydrate=false){
  const part=p.get('part')??'full',mode=p.get('comparison')??'natural';
  if(!['summary','audience','content','full'].includes(part)||!['natural','elapsed'].includes(mode))throw badInput('报告选项无效');
  const [from,to]=bounds(p),version=snapshot(q,[room]);
- const now=Date.now(),current=now>=from&&now<to;
+ const realNow=Date.now();
+ let now=realNow;
+ if(p.has('asOf')){
+   const raw=p.get('asOf')||'';
+   if(!/^\d{1,16}$/.test(raw))throw badInput('统计截止时间无效');
+   now=Number(raw);
+   if(!Number.isSafeInteger(now)||now>realNow+86400000)throw badInput('统计截止时间无效');
+ }else if(mode==='elapsed'){
+   now=Math.floor(now/60000)*60000;
+ }
+ const current=now>=from&&now<to;
  const result={room,from,to,version,part,current,asOf:now,comparison:mode};
  if(part!=='content'){
-   const elapsedNow=mode==='elapsed'?Math.floor(now/60000)*60000:now;
-   const [prev,stop]=previousBounds(from,to,kind,mode,elapsedNow);
+   const [prev,stop]=previousBounds(from,to,kind,mode,now);
    const cur=windowData(q,room,from,to,annual,version);
    const old=windowData(q,room,prev,stop,annual,version);
    if(part!=='audience'){

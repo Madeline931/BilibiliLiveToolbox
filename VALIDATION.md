@@ -1,8 +1,30 @@
-# Bilibili Live Toolbox v2.0.0 验收报告
+# Bilibili Live Toolbox v2.0.1 验收报告
 
-2026-12-28 · Windows x64 · Node.js 26.14.0 · SQLite 3.54.1 · Chromium 159.0.4402.78
+2026-12-28 · Windows x64 · Node.js 26.14.0 · SQLite 3.54.1 · Rust 1.101.0 (x86_64-pc-windows-msvc)
 
-## 结论
+## v2.0.1 收尾修复与实测汇总
+
+基于已通过独立审核的 v2.0.0 精修基线，本轮完成全部 3 项收尾修复并统一封装至 `v2.0.1`（历史 `docs/v2.0.0-*.md` 与 `docs/v1.9.5-*.md` 均原样归档；`schema.sql` 与 v1.9.5 逐字节一致；未触碰 E 盘运行中的 v1.9.5、真实 3.06 GB 数据库、凭据与自启注册表）：
+
+1. **同期进度跨分钟统计快照一致性修复**（`server/reports.cjs`、`web/app.mjs`）：
+   - `/api/period` 支持严格校验的可选 `asOf` 参数（拒绝空值、非整数、负数与明显未来时间戳，返回 HTTP 400）；未传 `asOf` 且 `comparison=elapsed` 时按分钟对齐并返回统一 `asOf`。
+   - 前端 `generateReport()` 由首次 `summary` 确定统一 `asOf` 并透传给后续 `audience` 与 `content` 请求，同时校验 `version` 与 `asOf` 一致，彻底消除 `23:58:59.998` → `23:59:00.001` 跨分钟边界的统计口径错位。
+2. **自动化回归与独立审计**：
+   - `npm test`：**203 / 203** 通过（新增跨分钟 `asOf` 一致性回归测试、4 项非法 `asOf` 400 校验、以及前端 `generateReport` 透传 `asOf` 断言）。
+   - 历史独立审计：**46 / 46** 通过（`extra 9` / `multi 13` / `recovery 8` / `ws 16`）。
+   - 前端交互与布局：`browser-check.cjs` 通过（`UI PASS 2.0.1`）；Edge CDP 深浅主题 × 4 宽度（1440/940/680/420）× 3 子页签 **24 / 24** 零溢出且 **0 条 CSP/控制台错误**。
+   - 脚本猫连续生成两次 SHA-256 完全一致（`B5F0BD48B7934BF07C83E9583009C32F722CF2588FADD7282BB410E6271CFDCD`），`node --check` 通过。
+   - 全项目版本号（`package.json`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`tauri.conf.json`、`installer.nsi`、`bilibili-live-toolbox.user.js`）统一为 `2.0.1`（NSIS `2.0.1.0`）。
+3. **本机原生 MSVC Release 编译与真实 WebView2 窗口实测**：
+   - Rust `cargo test --locked`：**10 / 10** 通过。
+   - 正式后端 `toolbox-server.exe`（100,783,944 B）独立端口实测：`/api/health` 返回 `version: "2.0.1"`，精修 CSS 与 `asOf` 前端逻辑均已逐字节内嵌。
+   - 预览后端 `BiliPreview.exe`（100,786,504 B）通过 `verify-preview.cjs` 普通模式及 `--desktop` 迁移握手模式（`prepare -> copy -> verify -> done -> TOOLBOX_READY`）。
+   - **真实原生 WebView2 窗口实测**（`BiliLab.exe` + `BiliLabServer.exe` + `x64 WebView2Loader.dll` [160,880 B]，使用隔离预览模式避开运行中 E 盘 v1.9.5 的单实例锁）：窗口成功启动并显示标题 `直播工具箱 · 隔离预览`，后端存活，稳定运行期间 **`CRASH_DUMPS=0`**，关闭窗口正常退出（`CLOSED_CLEAN=True`），临时 WebView2 目录自动彻底清理（`REMAINING_PROFILES=0`）。
+   - 正式桌面端 `bilibili-live-toolbox.exe` 的单实例切换 / 托盘驻留 / 托盘恢复路径已在 v1.9.5 同源壳上验证，待正式替换前退出 E 盘运行中的 v1.9.5 后即可一并完成切换验收。
+
+---
+
+## v2.0.0 基线验收摘要（参考）
 
 本轮在独立 v2.0.0 副本、临时数据目录及模拟账号环境完成。原有 160 项与新增 38 项测试全数通过，另有 46 项独立审计通过。未读取正式归档、登录凭据或生产备份，未替换正式安装，未修改 Windows 自启。预览程序未签名，桌面外壳验收覆盖 Rust 模块与编译检查，未在正式 WebView2 窗口或真实直播环境下验收。
 

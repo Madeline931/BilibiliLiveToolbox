@@ -41,9 +41,15 @@ test('180 calendar selection, buckets, focus and peak click update feed filter',
 });
 test('190 report, comparison and viewer controls render Chinese labels',async t=>{
  const ctx=fixture(t);
- const {$,events}=mount(ctx,'const reportStamp','function chooseTab','');
+ const seen=[];
+ const mounted=mount(ctx,'const reportStamp','function chooseTab','');
+ const {$,events}=mounted;
+ const origRun=ctx.r.run.bind(ctx.r);
+ ctx.r.run=(kind,p)=>{if(kind==='period')seen.push({part:p.get('part'),asOf:p.get('asOf')});return origRun(kind,p)};
  $('report-room').value=ctx.room;$('report-period').value='month';$('report-date').value='2026-12-07';
  await events['report-go']();assert.match(JSON.stringify($('report-result').children),/归档营收/);
+ const aud=seen.find(x=>x.part==='audience'),cnt=seen.find(x=>x.part==='content');
+ assert.ok(aud?.asOf&&cnt?.asOf&&aud.asOf===cnt.asOf,'audience and content must reuse summary asOf');
  await events['compare-go']();assert.match(JSON.stringify($('compare-result').children),/发言人数/);
  $('viewer-key').value='701';$('viewer-mode').value='uid';await events['viewer-go']();
  assert.match(JSON.stringify($('viewer-result').children),/UID 701/);
