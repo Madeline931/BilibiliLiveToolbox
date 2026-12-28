@@ -124,6 +124,7 @@ function reader(a,file,{autoWarm=true}={}){
      if(!closed&&!pending.has(key)&&pending.size<8){
        pending.add(key);
        const args=new URLSearchParams(p);args.set('part','content');
+       if(result.asOf!=null)args.set('asOf',String(result.asOf));
        background.run('period-fill',args).then(data=>{
          if(ready.size>=16)ready.delete(ready.keys().next().value);
          const {coveredChats,pendingScenes,partial,wordRank,emojiRank}=data;

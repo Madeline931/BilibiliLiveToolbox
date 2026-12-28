@@ -238,3 +238,56 @@ check('201 elapsed snapshot stays consistent across a minute boundary when reusi
 for(const bad of ['','abc','-1','9999999999999999']){
  check('201 reject invalid period asOf '+JSON.stringify(bad),({run})=>assert.throws(()=>run('period',{...when,comparison:'elapsed',asOf:bad}),{status:400}));
 }
+check('202 elapsed mode aligns current summary, audience, and content to asOf so identical months show 0% change',({a,room,period})=>{
+ const room2='10209';
+ const nov1=Date.parse('2026-11-27T23:57:25+08:00'), nov2=Date.parse('2026-11-27T23:58:20+08:00');
+ const dec1=Date.parse('2026-12-27T23:57:25+08:00'), dec2=Date.parse('2026-12-27T23:58:20+08:00');
+ const novStart=nov1-60000, decStart=dec1-60000;
+ const novId=room2+':'+novStart, decId=room2+':'+decStart;
+ const res=a.push({
+   scenes:[
+     {room:room2,id:novId,startedAt:novStart,lastLiveAt:nov2+30000,endedAt:nov2+30000},
+     {room:room2,id:decId,startedAt:decStart,lastLiveAt:dec2+30000,endedAt:dec2+30000}
+   ],
+   chats:[
+     {room:room2,sceneId:novId,key:room2+':dmid:n1',uid:'901',user:'甲',time:nov1,text:'蓝莓派'},
+     {room:room2,sceneId:novId,key:room2+':dmid:n2',uid:'902',user:'乙',time:nov2,text:'草莓派'},
+     {room:room2,sceneId:decId,key:room2+':dmid:d1',uid:'901',user:'甲',time:dec1,text:'蓝莓派'},
+     {room:room2,sceneId:decId,key:room2+':dmid:d2',uid:'902',user:'乙',time:dec2,text:'草莓派'}
+   ]
+ });
+ assert.deepEqual(res.rejected,[]);
+ const cut2358=Date.parse('2026-12-27T23:58:00+08:00');
+ const cut2359=Date.parse('2026-12-27T23:59:00+08:00');
+ const full=period({room:room2,date:'2026-12-27',period:'month',comparison:'elapsed',part:'full',asOf:String(cut2358)});
+ assert.equal(full.effectiveTo,cut2358);
+ assert.equal(full.chats,1);
+ assert.equal(full.previous.chats,1);
+ assert.equal(full.changes.chats.delta,0);
+ assert.equal(full.changes.chats.rate,0);
+ assert.equal(full.speakers,1);
+ assert.equal(full.previous.speakers,1);
+ assert.equal(full.retention.known,1);
+ assert.equal(full.retention.previousKnown,1);
+ assert.equal(full.retention.returning,1);
+ assert.equal(full.coveredChats,1);
+ assert.equal(full.wordRank.length,1);
+ assert.equal(full.wordRank[0].count,1);
+ const later=period({room:room2,date:'2026-12-27',period:'month',comparison:'elapsed',part:'full',asOf:String(cut2359)});
+ assert.equal(later.chats,2);
+ assert.equal(later.previous.chats,2);
+ assert.equal(later.changes.chats.delta,0);
+ assert.equal(later.changes.chats.rate,0);
+ assert.equal(later.coveredChats,2);
+ assert.notEqual(full.contentKey,later.contentKey);
+});
+check('202 elapsed mode background period-fill preserves effective cutoff',async({a,room,ids,start,r,p})=>{
+ const cut=start+1500;
+ a.run(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<2600)
+ INSERT INTO chats SELECT 'elap'||i,?,?,?+(CASE WHEN i<2100 THEN 100 ELSE 5000 END),'887','用户','弹幕',0,'{"text":"蓝莓"}' FROM seq`,room,ids[0],start);
+ const get=()=>r.run('period',p({...when,comparison:'elapsed',part:'content',asOf:String(cut)}));
+ let d=await get();assert.ok(d.partial);assert.equal(d.effectiveTo,cut);
+ for(let i=0;i<80&&d.partial;i++){await new Promise(resolve=>setTimeout(resolve,80));d=await get()}
+ assert.equal(d.partial,false);
+ assert.equal(d.coveredChats,2101);
+});

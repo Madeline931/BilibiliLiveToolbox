@@ -41,9 +41,9 @@ function timeStats(a,room,from,to){
  }
  return {duration,starts,avgDuration:ratio(duration,measured),measured,estimatedScenes,openScenes,weekdays,hours};
 }
-function stream(a,room,from,to,annual){
+function stream(a,room,from,to,annual,cutoff=to){
  const people=new Map(),payers=new Map(),guards=new Set(),seen=new Set(),out=totals();
- const timing=timeStats(a,room,from,to);
+ const timing=timeStats(a,room,from,cutoff);
  const buckets=values=>values.map(starts=>({starts,chats:0,yuan:0}));
  const weekdays=buckets(timing.weekdays),hours=buckets(timing.hours);
  const trend=[],days=[];
@@ -58,15 +58,15 @@ function stream(a,room,from,to,annual){
  // index once per room, avoiding random reads of the full chat payload.
  const firstChat=a.one("SELECT time FROM chats WHERE room=? ORDER BY time LIMIT 1",room)?.time;
  const lastChat=a.one("SELECT time FROM chats WHERE room=? ORDER BY time DESC LIMIT 1",room)?.time;
- const wide=firstChat>=from&&lastChat<to;
+ const wide=firstChat>=from&&lastChat<cutoff;
  const stmt=a.db.prepare('SELECT time,sceneId,uid,user FROM chats'+(wide?' INDEXED BY chats_stats_idx':'')+where);
  stmt.setReturnArrays(true);
- for(const [time,sceneId,uid,user] of stmt.iterate(room,from,to)){
+ for(const [time,sceneId,uid,user] of stmt.iterate(room,from,cutoff)){
    if(!addViewer(people,{room,uid,user,time}))anonymousChats++;
    seen.add(sceneId);out.chats++;days[Math.floor((time-from)/day)].chats++;
    weekdays[weekday(time)].chats++;hours[clock(time)].chats++;
  }
- for(const row of a.sql('SELECT room,time,sceneId,uid,user,kind,price,guardLevel FROM records'+where).iterate(room,from,to)){
+ for(const row of a.sql('SELECT room,time,sceneId,uid,user,kind,price,guardLevel FROM records'+where).iterate(room,from,cutoff)){
    seen.add(row.sceneId);record(row,out);record(row,days[Math.floor((row.time-from)/day)]);
    weekdays[weekday(row.time)].yuan+=row.price||0;hours[clock(row.time)].yuan+=row.price||0;
    if(row.price>0)addViewer(payers,row,row.price);
@@ -79,8 +79,8 @@ function stream(a,room,from,to,annual){
    estimatedPayers:[...payers.values()].filter(x=>!x.uid).length,trend:trend.map(finish)},timing.duration);
  return {summary,uids,speakerRank:top(people.values()),payerRank:top(payers.values()).map(x=>({...x,yuan:rounded(x.count)}))};
 }
-function windowData(q,room,from,to,annual,version){
- return memo(q,['window',room,from,to,annual],version,()=>stream(q.archive,room,from,to,annual));
+function windowData(q,room,from,to,annual,version,cutoff=to){
+ return memo(q,['window',room,from,to,cutoff,annual],version,()=>stream(q.archive,room,from,to,annual,cutoff));
 }
 function previousBounds(from,to,period,mode,now){
  const d=new Date(from+zone);
@@ -116,10 +116,11 @@ function period(q,p,hydrate=false){
    now=Math.floor(now/60000)*60000;
  }
  const current=now>=from&&now<to;
- const result={room,from,to,version,part,current,asOf:now,comparison:mode};
+ const effectiveTo=mode==='elapsed'&&current?now:to;
+ const result={room,from,to,effectiveTo,version,part,current,asOf:now,comparison:mode};
  if(part!=='content'){
    const [prev,stop]=previousBounds(from,to,kind,mode,now);
-   const cur=windowData(q,room,from,to,annual,version);
+   const cur=windowData(q,room,from,to,annual,version,effectiveTo);
    const old=windowData(q,room,prev,stop,annual,version);
    if(part!=='audience'){
      Object.assign(result,cur.summary,{previous:old.summary,changes:{}});
@@ -136,7 +137,7 @@ function period(q,p,hydrate=false){
      result.speakerRank=cur.speakerRank;result.payerRank=cur.payerRank;
    }
  }
- if(part==='content'||part==='full')Object.assign(result,content(q,room,from,to,version,hydrate));
+ if(part==='content'||part==='full')Object.assign(result,content(q,room,from,effectiveTo,version,hydrate));
  return result;
 }
 

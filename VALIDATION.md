@@ -1,8 +1,28 @@
-# Bilibili Live Toolbox v2.0.1 验收报告
+# Bilibili Live Toolbox v2.0.2 验收报告
 
 2026-12-28 · Windows x64 · Node.js 26.14.0 · SQLite 3.54.1 · Rust 1.101.0 (x86_64-pc-windows-msvc)
 
-## v2.0.1 收尾修复与实测汇总
+## v2.0.2 收尾修复与实测汇总
+
+基于已通过独立复验的 v2.0.1，本轮修复「同期进度（`comparison=elapsed`）」在活跃周期内本期未按 `asOf` 截断导致虚增环比的问题，并重新完成全量测试、原生 MSVC 编译、真实 WebView2 窗口实测与全套产物同步封装（历史 `docs/v2.0.1-*.md`、`docs/v2.0.0-*.md` 与 `docs/v1.9.5-*.md` 均原样归档；`schema.sql` 与 v1.9.5 逐字节一致；未触碰 E 盘运行中的 v1.9.5、真实 3.06 GB 数据库、凭据与自启注册表）：
+
+1. **同期进度双期严格对齐修复**（`server/reports.cjs`、`server/reader.cjs`）：
+   - `period()` 在活跃周期且 `comparison=elapsed` 时计算统一有效截止时间 `effectiveTo = now`（即 `asOf`），并将 `effectiveTo` 同步应用于本期 `stream()` / `windowData()`（汇总、趋势、效率、观众留存）、`content()`（热词/表情榜及 `contentKey`）以及后台预计算 `period-fill`（`reader.cjs` 显式透传 `result.asOf`）。
+   - `windowData` 缓存键包含 `(room, from, to, cutoff, annual)`，确保不同截止时间及自然模式/同期模式互不串用缓存。
+   - 新增 2 项回归测试：完全相同的双月发言（`23:57:25` 与 `23:58:20`）在 `23:58:00` 截断下验证本期=1、上期=1、环比 **0%**、内容榜 `coveredChats=1` 且不同截断时间 `contentKey` 独立；以及 `comparison=elapsed` 下后台 `period-fill` 严格排除截断时刻后的弹幕。
+2. **自动化测试、审计与浏览器验收**：
+   - `npm test`：**205 / 205** 通过（0 失败 / 0 跳过）。
+   - 历史独立审计：**46 / 46** 通过（`extra 9` / `multi 13` / `recovery 8` / `ws 16`）。
+   - 前端交互与布局：`browser-check.cjs` 通过（`UI PASS 2.0.2`）；Edge CDP 深浅主题 × 4 宽度（1440/940/680/420）× 3 子页签 **24 / 24** 零溢出且 **0 条 CSP/控制台错误**。
+   - 脚本猫连续生成两次 SHA-256 完全一致，`node --check` 通过；全项目版本号统一为 `2.0.2`（NSIS `2.0.2.0`）。
+3. **本机原生 MSVC Release 编译与真实 WebView2 窗口实测**：
+   - Rust `cargo test --locked`：**10 / 10** 通过。
+   - 正式后端 `toolbox-server.exe` 独立端口验证 `/api/health` 返回 `version: "2.0.2"`，精修前端与 `asOf`/`effectiveTo` 逻辑全部内嵌；预览后端 `BiliPreview.exe` 通过 `verify-preview.cjs` 普通及 `--desktop` 迁移握手模式。
+   - 隔离原生 WebView2 窗口实测（`BiliLab.exe` + `BiliLabServer.exe` + `x64 WebView2Loader.dll`）：窗口正常启动并显示标题 `直播工具箱 · 隔离预览`，`SRV_ALIVE=True`、`CRASH_DUMPS=0`、`CLOSED_CLEAN=True`、`REMAINING_PROFILES=0`。
+
+---
+
+## v2.0.1 验收摘要（参考）
 
 基于已通过独立审核的 v2.0.0 精修基线，本轮完成全部 3 项收尾修复并统一封装至 `v2.0.1`（历史 `docs/v2.0.0-*.md` 与 `docs/v1.9.5-*.md` 均原样归档；`schema.sql` 与 v1.9.5 逐字节一致；未触碰 E 盘运行中的 v1.9.5、真实 3.06 GB 数据库、凭据与自启注册表）：
 
