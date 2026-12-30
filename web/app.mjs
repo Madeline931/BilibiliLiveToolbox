@@ -373,8 +373,11 @@ async function jumpBin(b,kind){
 async function loadCalendar(){
     const room=state.historyRoom,month=$('recap-month').value,epoch=++monthEpoch;
     $('heatmap').replaceChildren();$('day-scenes').replaceChildren();
-    if(!room||!month)return;
-    const {days}=await api(url('/api/calendar',{room,month}));
+    if(!room||!month){historyProgress.clear('calendar');return;}
+    historyProgress.set('calendar','正在加载月度开播热力图…',null,'',epoch);
+    let days;
+    try{({days}=await api(url('/api/calendar',{room,month})));}
+    finally{historyProgress.clear('calendar',epoch);}
     if(epoch!==monthEpoch||room!==state.historyRoom)return;
     const max=Math.max(1,...days.map(x=>x.chats));
     const tiles=days.map((d,i)=>{
@@ -399,8 +402,11 @@ async function loadReplay(){
     $('replay-panel').hidden=!enabled;
     for(const id of ['bin-focus','highlights','recap-events','replay-strip','recap-meta'])$(id).replaceChildren();
     $('bookmark-add').disabled=$('cue-open').disabled=true;
-    if(!enabled)return;
-    const d=await api(url('/api/replay',{room,scene,minutes:$('recap-step').value}));
+    if(!enabled){historyProgress.clear('replay');return;}
+    historyProgress.set('replay','正在加载全场时间轴与场次事件…',null,'',epoch);
+    let d;
+    try{d=await api(url('/api/replay',{room,scene,minutes:$('recap-step').value}));}
+    finally{historyProgress.clear('replay',epoch);}
     if(epoch!==replayEpoch||state.scene!==scene||room!==state.historyRoom)return;
     const maxC=Math.max(1,...d.bins.map(x=>x.chats)),maxY=Math.max(.0001,...d.bins.map(x=>x.yuan));
     const desc=b=>beijing(b.at)+' — '+beijing(b.to)+' · '+b.chats+'条弹幕 · 发言'+b.speakers+'人（缺UID按昵称估计） · '+money.format(b.yuan)+' · 采集空档'+(b.gapMs/1000)+'秒';
@@ -411,19 +417,79 @@ async function loadReplay(){
  if(state.focusScene!==scene){state.focusScene=scene;state.focusAt=d.from}
  if(typeof notebook==='function')void notebook(room,scene,d).catch(fail);
  const axis=$('pulse-axis').value,peak=Math.max(1,...d.bins.map(b=>b[axis]||0));
+ const axisMeta={chats:['弹幕','条'],yuan:['营收','元'],online:['在线','人'],onlineRank:['高能','人'],watched:['看过','人'],likes:['点赞增量','次']};
+ const compactAxis=(v,isMoney)=>isMoney?(v>=10000?'¥'+(v/10000).toFixed(1)+'万':'¥'+Math.round(v)):(v>=10000?(v/10000).toFixed(1)+'万':String(Math.round(v)));
+ const hhmm=ms=>beijing(ms).split(' ').at(-1).slice(0,5);
  const line=$('pulse-line');line.replaceChildren();
  if(axis){
-   const svg=svgEl('svg',{class:'trend-svg',viewBox:'0 0 840 155',role:'img','aria-label':'分时曲线'});
-   let path='',start=true;
-   for(const [i,b] of d.bins.entries()){
-    if(b[axis]==null){start=true;continue}
-    const x=12+815*i/Math.max(1,d.bins.length-1),y=135-118*b[axis]/peak;
-    path+=(start?'M':'L')+x+','+y;start=false;
-    if(d.bins.length<=300)svg.append(svgEl('circle',{cx:x,cy:y,r:3,fill:'var(--blue)'},svgEl('title',{},beijing(b.at)+' · '+b[axis])));
+   const [axisName,axisUnit]=axisMeta[axis]||['数值',''];
+   const isMoney=axis==='yuan';
+   const W=840,H=222,padL=64,padR=22,padT=38,padB=38,pw=W-padL-padR,ph=H-padT-padB;
+   const svg=svgEl('svg',{class:'trend-svg',viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':'分时曲线'});
+   svg.append(svgEl('text',{class:'chart-unit',x:padL,y:15},`纵轴：${axisName}(${axisUnit})`));
+   svg.append(svgEl('text',{class:'chart-unit',x:W-padR,y:H-6,'text-anchor':'end'},'横轴：时间(北京时间)'));
+   for(let step=0;step<=4;step++){
+     const y=padT+ph*(1-step/4),val=peak*step/4;
+     svg.append(svgEl('line',{class:'chart-grid',x1:padL,y1:y.toFixed(1),x2:W-padR,y2:y.toFixed(1)}));
+     svg.append(svgEl('text',{class:'chart-axis',x:padL-8,y:(y+4).toFixed(1),'text-anchor':'end'},compactAxis(val,isMoney)));
    }
-   svg.append(svgEl('path',{d:path,fill:'none',stroke:'var(--blue)','stroke-width':2}));
+   svg.append(svgEl('line',{class:'chart-axis-line',x1:padL,y1:padT,x2:padL,y2:padT+ph}));
+   svg.append(svgEl('line',{class:'chart-axis-line',x1:padL,y1:padT+ph,x2:W-padR,y2:padT+ph}));
+   let path='',areaPath='',segStart=null,lastX=null,peakPt=null;
+   const xAt=i=>d.bins.length<=1?padL+pw/2:padL+pw*i/(d.bins.length-1);
+   const flushArea=()=>{if(segStart!=null&&lastX!=null&&lastX>segStart)areaPath+=` L${lastX.toFixed(1)},${(padT+ph).toFixed(1)} L${segStart.toFixed(1)},${(padT+ph).toFixed(1)} Z`;segStart=null;lastX=null;};
+   for(const [i,b] of d.bins.entries()){
+    if(b[axis]==null){flushArea();continue}
+    const x=xAt(i),y=padT+ph-(ph*b[axis]/peak);
+    if(segStart==null){segStart=x;path+=`M${x.toFixed(1)},${y.toFixed(1)}`;areaPath+=`M${x.toFixed(1)},${y.toFixed(1)}`;}
+    else{path+=`L${x.toFixed(1)},${y.toFixed(1)}`;areaPath+=`L${x.toFixed(1)},${y.toFixed(1)}`;}
+    lastX=x;
+    if(!peakPt||b[axis]>peakPt.v)peakPt={x,y,v:b[axis],at:b.at};
+    if(d.bins.length<=300)svg.append(svgEl('circle',{class:'chart-dot s-blue',cx:x.toFixed(1),cy:y.toFixed(1),r:3.2},svgEl('title',{},beijing(b.at)+' · '+axisName+(isMoney?money.format(b[axis]):formatter.format(b[axis])+axisUnit))));
+   }
+   flushArea();
+   if(areaPath)svg.append(svgEl('path',{class:'chart-area s-blue',d:areaPath}));
+   if(path)svg.append(svgEl('path',{class:'chart-line s-blue',d:path}));
+   if(peakPt&&peakPt.v>0){
+     svg.append(svgEl('circle',{cx:peakPt.x.toFixed(1),cy:peakPt.y.toFixed(1),r:4.8,fill:'var(--pink)',stroke:'var(--surface-solid)','stroke-width':1.8}));
+     const peakTxt='峰值'+(isMoney?money.format(peakPt.v):formatter.format(peakPt.v)+axisUnit);
+     const nearLeft=peakPt.x<padL+130;
+     const anchor=nearLeft?'start':peakPt.x>W-120?'end':'middle';
+     const tx=nearLeft?peakPt.x+10:peakPt.x;
+     const ty=nearLeft?Math.max(30,peakPt.y+4):Math.max(28,peakPt.y-10);
+     svg.append(svgEl('text',{class:'chart-val s-pink',x:tx.toFixed(1),y:ty.toFixed(1),'text-anchor':anchor},peakTxt));
+   }
+   const xCount=d.bins.length,lastTickX=xAt(xCount-1);
+   const xStep=Math.max(1,Math.ceil(xCount/8));
+   d.bins.forEach((b,i)=>{
+     const isLast=i===xCount-1;
+     if(!isLast&&(i%xStep!==0||lastTickX-xAt(i)<56))return;
+     const x=xAt(i),anchor=i===0?'start':isLast?'end':'middle';
+     svg.append(svgEl('text',{class:'chart-axis',x:x.toFixed(1),y:(padT+ph+16).toFixed(1),'text-anchor':anchor},hhmm(b.at)));
+   });
    if(path)line.replaceChildren(svg);
-   t('recap-meta',d.step/60000+'分钟一格 · '+(path?'峰值'+Math.max(...d.bins.map(b=>b[axis]||0)):'暂无快照')+' · 缺数据处断开');
+   t('recap-meta',d.step/60000+'分钟一格 · '+(path?'峰值'+(isMoney?money.format(peakPt?.v||0):formatter.format(peakPt?.v||0)+axisUnit):'暂无快照')+' · 缺数据处断开');
+ }
+ const barMax=axis?peak:maxC;
+ const [barName,barUnit]=axis?(axisMeta[axis]||['数值','']):['弹幕','条'];
+ const barIsMoney=axis==='yuan';
+ const yAxis=$('replay-yaxis'),xAxis=$('replay-xaxis');
+ if(yAxis)yAxis.replaceChildren(
+   node('span',{class:'axis-unit-top'},barName+'('+barUnit+')'),
+   node('div',{class:'axis-ticks'},
+     node('span',{},compactAxis(barMax,barIsMoney)),
+     node('span',{},compactAxis(barMax/2,barIsMoney)),
+     node('span',{},barIsMoney?'¥0':'0')
+   )
+ );
+ if(xAxis&&d.bins.length){
+   const ticks=[];
+   const count=Math.min(7,d.bins.length);
+   for(let k=0;k<count;k++){
+     const idx=count===1?0:Math.round(k*(d.bins.length-1)/(count-1));
+     ticks.push(node('span',{},hhmm(d.bins[idx].at)));
+   }
+   xAxis.replaceChildren(node('div',{class:'replay-xticks'},...ticks),node('span',{class:'axis-unit-right'},'时间(北京时间)'));
  }
  const pins=new Map();
  for(const e of [...d.events,...d.bookmarks.map(m=>({...m,title:m.label,group:'mark'}))]){
@@ -446,9 +512,39 @@ async function loadReplay(){
     }));
     const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
     const intervals=(name,list)=>analysisCard(name+' · '+list.length,
-        ...list.map(([a,b])=>analysisLine(beijing(a)+' — '+beijing(b),durationLabel(b-a), (b-a)/(d.stop-d.from))));
+        ...(list.length?list.map(([a,b])=>analysisLine(beijing(a)+' — '+beijing(b),durationLabel(b-a), (b-a)/(d.stop-d.from))):[blank('无记录')]));
+    const filteredEvents=d.events.filter(e=>!$('moment-filter').value||$('moment-filter').value===(e.group||'state'));
+    const renderEventCard=e=>{
+      const grp=e.group||'state';
+      const label=e.title||types[e.type]||e.type;
+      const clock=beijing(e.at).split(' ').at(-1);
+      const rawDetail=String(e.detail||'').trim();
+      let mainText=rawDetail,winners=[];
+      if(e.type==='ANCHOR_LOT_AWARD'&&rawDetail.includes(' · ')){
+        const parts=rawDetail.split(' · ').map(x=>x.trim()).filter(Boolean);
+        if(parts.length>=2&&/^\d+$/.test(parts[1])){
+          mainText=parts[0]+' · 共'+parts[1]+'份';
+          winners=parts.slice(2);
+        }else if(parts.length>=3&&/^\d+$/.test(parts[2])){
+          mainText=parts[0]+'（'+parts[1]+'） · 共'+parts[2]+'份';
+          winners=parts.slice(3);
+        }
+      }else if(e.type==='ANCHOR_LOT_START'&&rawDetail.includes(' · ')){
+        const parts=rawDetail.split(' · ').map(x=>x.trim()).filter(Boolean);
+        if(parts.length>=2&&/^\d+$/.test(parts.at(-1)))mainText=parts.slice(0,-1).join(' · ')+' · 共'+parts.at(-1)+'份';
+      }
+      const targetBin=d.bins[Math.max(0,Math.min(d.bins.length-1,Math.floor((e.at-d.from)/d.step)))];
+      return node('button',{type:'button',class:'event-card ev-'+grp,title:beijing(e.at)+(e.observed?'（观察时间）':'')+' · 点击定位该时段弹幕',onClick:()=>{if(targetBin)void jumpBin(targetBin,'chats').catch(fail)}},
+        node('div',{class:'event-time'},node('span',{class:'event-dot'}),node('time',{},clock),e.observed?node('small',{class:'event-obs'},'观察'):null),
+        node('div',{class:'event-body'},
+          node('div',{class:'event-head'},node('span',{class:'event-badge'},label),mainText?node('span',{class:'event-main'},mainText):null),
+          winners.length?node('div',{class:'winner-chips'},...winners.map(w=>node('span',{class:'winner-chip'},w))):null
+        )
+      );
+    };
     $('recap-events').replaceChildren(analysisGrid(intervals('采集空档',d.gaps),intervals('停播',d.offline)),
-        analysisCard('场次事件 · '+d.events.length,...d.events.filter(e=>!$('moment-filter').value||$('moment-filter').value===(e.group||'state')).map(e=>analysisLine(beijing(e.at)+(e.observed?'（观察时间）':''),(e.title||types[e.type]||e.type)+' '+(e.detail||'')))));
+        analysisCard('场次事件 · '+filteredEvents.length,
+          filteredEvents.length?node('div',{class:'event-timeline'},...filteredEvents.map(renderEventCard)):blank('当前筛选条件下暂无场次事件。')));
 }
 action('recap-month',loadCalendar,'change');
 action('moment-filter',loadReplay,'change');
@@ -465,11 +561,18 @@ function sceneLabel(scene){
         :active?'直播中':'结束时间未记录（待核实）';
     return fmt(scene.startedAt)+' ~ '+end+' · '+(scene.title||'直播场次');
 }
+let scenesEpoch=0;
 async function loadScenes() {
     const expectedRoom = state.historyRoom;
     const menu = $('history-scene');
-    const scenes = expectedRoom ? (await api(url('/api/scenes', { room: expectedRoom }))).scenes : [];
-    if (expectedRoom !== state.historyRoom) return;
+    const epoch = ++scenesEpoch;
+    let scenes = [];
+    if (expectedRoom) {
+        historyProgress.set('scenes', '正在读取房间场次列表…', 20, '', epoch);
+        try { scenes = (await api(url('/api/scenes', { room: expectedRoom }))).scenes; }
+        finally { historyProgress.clear('scenes', epoch); }
+    } else historyProgress.clear('scenes');
+    if (expectedRoom !== state.historyRoom || epoch !== scenesEpoch) return;
     state.historyScenes = scenes;
     if(!expectedRoom||state.scene&&state.scene!=='unassigned'&&!scenes.some(scene=>scene.id===state.scene))state.scene='';
     menu.replaceChildren(opt('', '跨场次'), ...scenes.map(scene => opt(scene.id,
@@ -523,6 +626,11 @@ function renderStats(data, scopeKey) {
     else if(data.cachedLive&&data.updatedAt)chips.push(node('span',{class:'meta-chip'},'更新于'+timeOnly(data.updatedAt)));
     $('chart-meta').replaceChildren(...chips);
     const peak = Math.max(1, ...data.bins.map(bin => bin.count));
+    const trendY=$('trend-yaxis');
+    if(trendY)trendY.replaceChildren(
+      node('span',{class:'axis-unit-top'},'弹幕(条)'),
+      node('div',{class:'axis-ticks'},node('span',{},formatter.format(peak)),node('span',{},formatter.format(Math.round(peak/2))),node('span',{},'0'))
+    );
     $('trend').replaceChildren(...data.bins.map(bin => {
         const when = timeOnly(bin.at);
         const fill = node('div', { class: 'bar-fill' }, node('span', { class: 'bar-count' }, String(bin.count)));
@@ -552,7 +660,10 @@ async function refreshHistory(updateFeed=true) {
     if(updateFeed)void loadReplay().catch(fail);
     const epoch = ++state.historyEpoch;
     const params = historyParams();
-    const data = await api(url('/api/stats', params));
+    if(updateFeed)historyProgress.set('stats', '正在统计弹幕、营收与榜单…', null, '', epoch);
+    let data;
+    try { data = await api(url('/api/stats', params)); }
+    finally { if(updateFeed)historyProgress.clear('stats', epoch); }
     if (state.tab !== 'history' || epoch !== state.historyEpoch) return;
     renderStats(data, JSON.stringify(params));
     if(updateFeed)await loadArchive();
@@ -597,7 +708,11 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
 async function loadArchive(mode='') {
     const epoch=++state.archiveEpoch,args=archiveFilters(),chats=args.kind==='chats';
     if(state.tab!=='history')return;
-    return pagedFeed('archive','archive-feed',chats?'/api/chats':'/api/records',{...args,kind:['chats','records'].includes(args.kind)?'':args.kind},epoch,mode,'当前筛选条件下暂无归档。');
+    const label=mode==='earlier'?'正在加载更早的归档记录…':mode==='later'?'正在加载更晚的归档记录…':'正在检索归档记录…';
+    historyProgress.set('archive',label,null,'',epoch);
+    try{
+        return await pagedFeed('archive','archive-feed',chats?'/api/chats':'/api/records',{...args,kind:['chats','records'].includes(args.kind)?'':args.kind},epoch,mode,'当前筛选条件下暂无归档。');
+    }finally{historyProgress.clear('archive',epoch);}
 }
 async function download(type) {
     const params = archiveFilters(type === 'chats' ? 'chats' : null);
@@ -862,13 +977,57 @@ const metric=x=>x==null?'—':x.toLocaleString('zh-CN',{maximumFractionDigits:2}
 const durationLabel=ms=>{
     if(ms==null)return '待确定';
     const sec=Math.floor(ms/1000);
-    return (sec>=3600?Math.floor(sec/3600)+'小时 ':'')+(sec>=60?Math.floor(sec%3600/60)+'分 ':'')+(sec<60||sec%60?sec%60+'秒':'');
+    return (sec>=3600?Math.floor(sec/3600)+'小时':'')+(sec>=60?Math.floor(sec%3600/60)+'分':'')+(sec<60||sec%60?sec%60+'秒':'');
 };
 function analysisMeter(fraction){
     const fill=node('i');
     fill.style.width=Math.max(0,Math.min(1,fraction||0))*100+'%';
     return node('span',{class:'analysis-meter','aria-hidden':'true'},fill);
 }
+function progressBarNode(pct=null){
+    const known=typeof pct==='number'&&Number.isFinite(pct);
+    const fill=node('i');
+    fill.style.width=(known?Math.max(4,Math.min(100,pct)):36)+'%';
+    return node('span',{class:'analysis-meter'+(known?'':' indeterminate'),'aria-hidden':'true'},fill);
+}
+function progressCard(text,pct=null,meta=''){
+    const known=typeof pct==='number'&&Number.isFinite(pct);
+    const right=meta||(known?Math.round(pct)+'%':'读取中…');
+    return node('div',{class:'analysis-loading',role:'status','aria-live':'polite'},
+        node('div',{class:'analysis-loading-head'},
+            node('span',{class:'analysis-loading-title'},node('span',{class:'progress-pulse','aria-hidden':'true'}),text),
+            node('span',{class:'view-progress-meta'},right)),
+        progressBarNode(pct));
+}
+function createViewProgress(hostId){
+    const tasks=new Map();
+    const render=()=>{
+        const host=$(hostId);
+        if(!host)return;
+        if(!tasks.size){host.hidden=true;host.replaceChildren();return;}
+        const list=[...tasks.values()];
+        const current=list.at(-1);
+        const pct=list.length===1?current.pct:null;
+        const known=typeof pct==='number'&&Number.isFinite(pct);
+        const meta=current.meta||(list.length>1?`${list.length}项任务并行中`:(known?Math.round(pct)+'%':'读取中…'));
+        host.hidden=false;
+        host.replaceChildren(
+            node('div',{class:'view-progress-head'},
+                node('span',{class:'view-progress-label'},node('span',{class:'progress-pulse','aria-hidden':'true'}),current.label),
+                node('span',{class:'view-progress-meta'},meta)),
+            progressBarNode(pct));
+    };
+    return {
+        set(key,label,pct=null,meta='',runId=null){tasks.set(key,{label,pct,meta,runId});render();},
+        clear(key,runId=null){
+            if(key==null){tasks.clear();render();return;}
+            const cur=tasks.get(key);
+            if(cur&&(runId==null||cur.runId===runId)){tasks.delete(key);render();}
+        }
+    };
+}
+const historyProgress=createViewProgress('history-progress');
+const reportsProgress=createViewProgress('reports-progress');
 function analysisLine(label,value,fraction=null){
     return node('div',{class:'analysis-line'},node('span',{},label),node('strong',{},value),
         fraction==null?null:analysisMeter(fraction));
@@ -945,7 +1104,7 @@ function trendChart(rows,selected,showValues=true){
     };
     const list=seriesMap[selected]||seriesMap.chats;
     const isMoney=selected!=='chats';
-    const W=840,H=250,padL=60,padR=22,padT=24,padB=34,pw=W-padL-padR,ph=H-padT-padB;
+    const W=840,H=268,padL=64,padR=22,padT=32,padB=40,pw=W-padL-padR,ph=H-padT-padB;
     const rawMax=Math.max(0,...rows.flatMap(r=>list.map(s=>Number(r[s.key])||0)));
     const maxV=rawMax>0?rawMax:1;
     const xAt=i=>rows.length<=1?padL+pw/2:padL+i/(rows.length-1)*pw;
@@ -954,19 +1113,25 @@ function trendChart(rows,selected,showValues=true){
     const shortVal=v=>isMoney?(v>=10000?'¥'+(v/10000).toFixed(1)+'万':v>=1000?'¥'+(v/1000).toFixed(1)+'k':'¥'+Math.round(v))
         :(v>=10000?(v/10000).toFixed(1)+'万':String(Math.round(v)));
     const shortX=lbl=>lbl.length===10?lbl.slice(5):lbl;
+    const xUnit=rows[0]?.label?.includes(':')?'时段(小时)':rows[0]?.label?.length===7?'月份':'日期';
     const svg=svgEl('svg',{class:'trend-svg',viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':'互动与营收折线图'});
+    svg.append(svgEl('text',{class:'chart-unit',x:padL,y:15},isMoney?'纵轴：营收(元)':'纵轴：弹幕(条)'));
+    svg.append(svgEl('text',{class:'chart-unit',x:W-padR,y:H-6,'text-anchor':'end'},'横轴：'+xUnit));
     for(let i=0;i<=4;i++){
         const y=padT+ph*(i/4),val=maxV*(1-i/4);
         svg.append(svgEl('line',{class:'chart-grid',x1:padL,y1:y.toFixed(1),x2:W-padR,y2:y.toFixed(1)}));
         svg.append(svgEl('text',{class:'chart-axis',x:padL-8,y:(y+4).toFixed(1),'text-anchor':'end'},shortY(val)));
     }
-    const step=Math.max(1,Math.ceil(rows.length/10));
+    svg.append(svgEl('line',{class:'chart-axis-line',x1:padL,y1:padT,x2:padL,y2:padT+ph}));
+    svg.append(svgEl('line',{class:'chart-axis-line',x1:padL,y1:padT+ph,x2:W-padR,y2:padT+ph}));
+    const step=Math.max(1,Math.ceil(rows.length/10)),lastXPos=xAt(rows.length-1);
     rows.forEach((r,i)=>{
-        if(i%step!==0&&i!==rows.length-1)return;
-        svg.append(svgEl('text',{class:'chart-axis',x:xAt(i).toFixed(1),y:H-10,'text-anchor':'middle'},shortX(r.label)));
+        const isLast=i===rows.length-1;
+        if(!isLast&&(i%step!==0||lastXPos-xAt(i)<52))return;
+        svg.append(svgEl('text',{class:'chart-axis',x:xAt(i).toFixed(1),y:(padT+ph+16).toFixed(1),'text-anchor':i===0?'start':isLast?'end':'middle'},shortX(r.label)));
     });
     const detail=node('div',{class:'trend-readout'},'悬停或点击数据点查看完整明细');
-    const describe=r=>`${r.label} · 弹幕 ${metric(r.chats)} · 大航海 ${r.orders} 笔 / ${money.format(r.guard)} · SC ${r.scOrders||0} 笔 / ${money.format(r.sc)} · 总营收 ${money.format(r.yuan)}`;
+    const describe=r=>`${r.label} · 弹幕${metric(r.chats)} · 大航海${r.orders}笔 / ${money.format(r.guard)} · SC${r.scOrders||0}笔 / ${money.format(r.sc)} · 总营收${money.format(r.yuan)}`;
     const activeIndex=rows.reduce((best,r,i)=>(Number(r[list[0].key])||0)>=(Number(rows[best][list[0].key])||0)?i:best,0);
     detail.textContent=describe(rows[activeIndex]);
     let primaryPts=null;
@@ -1153,6 +1318,7 @@ function reportScope(){
 function cancelPanel(id){
     reportRequests.get(id)?.abort();
     reportRequests.delete(id);
+    reportsProgress.clear(id);
 }
 function beginPanel(id){
     cancelPanel(id);
@@ -1163,16 +1329,19 @@ function beginPanel(id){
 function stopReports(){
     clearTimeout(pollContent);clearTimeout(suggestionTimer);
     for(const id of reportRequests.keys())cancelPanel(id);
+    reportsProgress.clear();
 }
-function loading(id,text='正在查询…'){
-    $(id).replaceChildren(node('p',{class:'analysis-loading',role:'status'},text));
+function loading(id,text='正在查询…',pct=null,meta=''){
+    $(id).replaceChildren(progressCard(text,pct,meta));
 }
-async function panelRequest(id,route,draw){
-    const signal=beginPanel(id);loading(id);
+async function panelRequest(id,route,draw,label='正在查询分析数据…'){
+    const signal=beginPanel(id);loading(id,label);
+    reportsProgress.set(id,label,null,'',signal);
     try{
         const result=await api(route,{signal});
         if(!signal.aborted){$(id).replaceChildren(...draw(result));if(id==='viewer-result')state.viewerExport=result}
     }catch(e){if(!signal.aborted)t(id,e.message)}
+    finally{reportsProgress.clear(id,signal);}
 }
 function syncExport(){
  const button=$('export-report');
@@ -1189,15 +1358,24 @@ async function generateReport(){
     const signal=beginPanel('report-result');
     clearTimeout(pollContent);
     for(const id of ['report-result','audience-result','content-result'])$(id).replaceChildren();
-    loading('report-result','正在汇总本期和上期…');
+    loading('report-result','正在汇总本期和上期…',20,'步骤1/3');
+    reportsProgress.set('report-result','正在汇总本期与上期核心指标…',20,'步骤1/3',signal);
     const fetchPart=(part,asOf)=>api(url('/api/period',{...params,part,...(asOf==null?{}:{asOf:String(asOf)})}),{signal});
     let d;
     try{
         d=await fetchPart('summary');
         if(signal.aborted)return;
         $('report-result').replaceChildren(...summaryView(d));state.periodExport={...d};
-    }catch(e){if(!signal.aborted)t('report-result',e.message);return}
-    let staleShown=false;
+    }catch(e){reportsProgress.clear('report-result',signal);if(!signal.aborted)t('report-result',e.message);return}
+    let staleShown=false,audDone=false,cntDone=false,cntPartial=0;
+    const syncProgress=()=>{
+        if(signal.aborted)return;
+        if(!audDone&&!cntDone)reportsProgress.set('report-result','正在统计新老观众与合并内容榜单…',55,'步骤2/3',signal);
+        else if(!audDone)reportsProgress.set('report-result','正在统计新老观众留存与榜单…',82,'步骤3/3',signal);
+        else if(!cntDone)reportsProgress.set('report-result','正在合并热词与表情榜单…',82,'步骤3/3',signal);
+        else if(cntPartial>0)reportsProgress.set('report-result','后台补算内容榜单中，结果将自动更新…',88,'剩余'+cntPartial+'场',signal);
+        else reportsProgress.clear('report-result',signal);
+    };
     const notifyStale=()=>{
         if(staleShown)return;
         staleShown=true;
@@ -1212,6 +1390,8 @@ async function generateReport(){
             const r=await fetchPart(part,d.asOf);
             if(signal.aborted)return;
             if(r.asOf!=null&&d.asOf!==r.asOf){
+                if(part==='audience')audDone=true;else{cntDone=true;cntPartial=0;}
+                syncProgress();
                 notifyStale();
                 return;
             }
@@ -1222,10 +1402,18 @@ async function generateReport(){
          }
             syncExport();
             $(id).replaceChildren(...draw(r));
+            if(part==='audience')audDone=true;
+            else{cntDone=true;cntPartial=r.partial?(r.pendingScenes||1):0;}
+            syncProgress();
             if(r.partial)pollContent=setTimeout(()=>load('content',contentView),2200);
-        }catch(e){if(!signal.aborted)t(id,e.message)}
+        }catch(e){
+            if(part==='audience')audDone=true;else{cntDone=true;cntPartial=0;}
+            syncProgress();
+            if(!signal.aborted)t(id,e.message);
+        }
     };
-    loading('audience-result','正在统计新老观众…');loading('content-result','正在合并内容榜单…');
+    loading('audience-result','正在统计新老观众…',55,'步骤2/3');loading('content-result','正在合并内容榜单…',65,'步骤3/3');
+    syncProgress();
     await Promise.all([load('audience',audienceView),load('content',contentView)]);
 }
 function controls(){
@@ -1287,6 +1475,7 @@ async function reportRoomChanged(){
     $('compare-rooms').replaceChildren(...knownRooms().map(r=>choice(r,roomLabel(r),'房间'+r,r===room)));
     if(reportTab==='period')void generateReport().catch(fail);
     const signal=beginPanel('scenes');
+    reportsProgress.set('scenes','正在读取房间场次列表…',null,'',signal);
     try{
         const d=await api(url('/api/scenes',{room}),{signal});
         if(signal.aborted)return;
@@ -1295,6 +1484,7 @@ async function reportRoomChanged(){
         $('compare-list').replaceChildren(...sceneChoices.map(s=>choice(s.id,s.title||'未记录标题',beijing(s.startedAt)+' · '+(s.endedAt?durationLabel(s.endedAt-s.startedAt):'结束待确定'))));
         filterScenes();updateCount();
     }catch(e){if(!signal.aborted)t('compare-list',e.message)}
+    finally{reportsProgress.clear('scenes',signal);}
 }
 action('report-room',reportRoomChanged,'change');
 action('report-go',generateReport);
@@ -1374,7 +1564,8 @@ action('compare-metric',()=>{sortKey='';if(compareData)$('compare-result').repla
 action('compare-go',()=>{
     const ids=selectedBoxes().map(x=>x.value);
     const p=new URLSearchParams({room:reportScope()});ids.forEach(id=>p.append('id',id));
-    return panelRequest('compare-result',roomComparison()?url('/api/compare-rooms',{rooms:ids.join(','),...periodParams()}):'/api/compare?'+p,compareView);
+    const label=roomComparison()?'正在对比所选房间的互动、营收与重叠观众…':'正在汇总所选场次的互动与营收对比…';
+    return panelRequest('compare-result',roomComparison()?url('/api/compare-rooms',{rooms:ids.join(','),...periodParams()}):'/api/compare?'+p,compareView,label);
 });
 
 function closeSuggestions(){
@@ -1447,7 +1638,7 @@ function queryViewer(){
             return item;
         }))];
         return d.people.map(x=>viewerCard(x,d.matchedOnly,bounds));
-    });
+    },scope==='all'?'正在检索跨房间观众画像与足迹…':'正在检索观众画像、发言时段与消费记录…');
 }
 action('viewer-go',queryViewer);
 action('viewer-scope',()=>{if($('viewer-key').value.trim())return queryViewer()},'change');
@@ -1597,32 +1788,43 @@ async function suggestTerms(){
 async function showTrend(){
  clearTimeout(termTimer);termCombo.close();
  const room=reportScope(),signal=beginPanel('terms-result'),box=$('terms-result');
- loading('terms-result');
+ const kind=$('terms-type').value;
+ const typeLabel=kind==='text'?'正在按弹幕原文检索词频趋势…':kind==='emoji'?'正在统计表情历史趋势…':'正在统计热词历史趋势…';
+ loading('terms-result',typeLabel);
+ reportsProgress.set('terms-result',typeLabel,null,'',signal);
  const range={};
  if($('terms-from').value)range.from=Date.parse($('terms-from').value+'T00:00:00+08:00');
  if($('terms-to').value)range.to=Date.parse($('terms-to').value+'T00:00:00+08:00')+86400000;
- const params={...range,room,type:$('terms-type').value,q:$('terms').value,granularity:$('terms-unit').value};
+ const params={...range,room,type:kind,q:$('terms').value,granularity:$('terms-unit').value};
  let d;
- try{d=await api(url('/api/term-trend',params),{signal})}catch(e){if(!signal.aborted)t('terms-result',e.message);return}
- if(signal.aborted||room!==$('report-room').value)return;
+ try{d=await api(url('/api/term-trend',params),{signal})}catch(e){reportsProgress.clear('terms-result',signal);if(!signal.aborted)t('terms-result',e.message);return}
+ if(signal.aborted||room!==$('report-room').value){reportsProgress.clear('terms-result',signal);return}
  const mode=$('terms-mode').value,colors=['#ee5982','#387cdc','#08a68a','#a376de','#dc8419'];
- const svg=svgEl('svg',{class:'trend-svg',viewBox:'0 0 840 260','aria-label':'词频趋势'});
+ const W=840,H=282,padL=64,padR=24,padT=32,padB=44,pw=W-padL-padR,ph=H-padT-padB;
+ const unitNames={scene:'场次日期',day:'日期',week:'周起始日',month:'月份'};
+ const svg=svgEl('svg',{class:'trend-svg',viewBox:`0 0 ${W} ${H}`,'aria-label':'词频趋势'});
  const peak=d.series.reduce((max,s)=>s.points.reduce((m,b)=>Math.max(m,b[mode]||0),max),1);
  const detail=node('p',{class:'muted'},'点击曲线节点查看场次 · 按场次开始时间归组'+(d.type==='text'?' · 原文匹配('+(d.searchEngine==='fts5'?'FTS5索引':'顺序扫描')+')':''));
  const go=x=>{
   if(x.q){locateScene(room,x.id,x.q);return}
   locateScene(room,x.id);state.rank=x.rank;state.rankBounds=[];$('clear-rank').hidden=false;
  };
+ svg.append(svgEl('text',{class:'chart-unit',x:padL,y:15},mode==='perMille'?'纵轴：弹幕占比(‰)':'纵轴：出现次数(次)'));
+ svg.append(svgEl('text',{class:'chart-unit',x:W-padR,y:H-6,'text-anchor':'end'},'横轴：'+(unitNames[params.granularity]||'时间')));
  for(let i=0;i<=4;i++){
-  svg.append(svgEl('line',{class:'chart-grid',x1:58,x2:810,y1:220-i*50,y2:220-i*50}),svgEl('text',{class:'chart-axis',x:6,y:223-i*50},metric(peak*i/4)));
+  const y=padT+ph*(1-i/4);
+  svg.append(svgEl('line',{class:'chart-grid',x1:padL,x2:W-padR,y1:y.toFixed(1),y2:y.toFixed(1)}),svgEl('text',{class:'chart-axis',x:padL-8,y:(y+4).toFixed(1),'text-anchor':'end'},metric(peak*i/4)));
  }
+ svg.append(svgEl('line',{class:'chart-axis-line',x1:padL,y1:padT,x2:padL,y2:padT+ph}));
+ svg.append(svgEl('line',{class:'chart-axis-line',x1:padL,y1:padT+ph,x2:W-padR,y2:padT+ph}));
  const cards=d.series.map((s,i)=>{
-  const xy=s.points.map((b,j)=>[62+j*740/Math.max(1,s.points.length-1),220-(b[mode]||0)/peak*200]);
+  const xy=s.points.map((b,j)=>[padL+j*pw/Math.max(1,s.points.length-1),padT+ph-(b[mode]||0)/peak*ph]);
   svg.append(svgEl('polyline',{fill:'none',stroke:colors[i],'stroke-width':2.6,points:xy.map(a=>a.join(',')).join(' ')}));
   s.points.forEach((b,j)=>{
    const [cx,cy]=xy[j],label=params.granularity==='scene'?reportStamp(b.scene.at):b.label;
-   if(!i&&j%Math.ceil(s.points.length/7)===0)svg.append(svgEl('text',{class:'chart-axis',x:cx,y:250,'text-anchor':'middle'},label));
-   const dot=svgEl('circle',{cx,cy,r:4,fill:colors[i],tabindex:0,role:'button','aria-label':label+' '+s.term+' '+b.count});
+   const isLast=j===s.points.length-1,lastCx=xy.at(-1)[0];
+   if(!i&&(isLast||(j%Math.ceil(s.points.length/7)===0&&lastCx-cx>=64)))svg.append(svgEl('text',{class:'chart-axis',x:cx.toFixed(1),y:(padT+ph+16).toFixed(1),'text-anchor':j===0?'start':isLast?'end':'middle'},label));
+   const dot=svgEl('circle',{cx:cx.toFixed(1),cy:cy.toFixed(1),r:4,fill:colors[i],tabindex:0,role:'button','aria-label':label+' '+s.term+' '+b.count});
    const show=()=>detail.textContent=label+' · '+s.term+' · '+b.count+'次 · '+metric(b.perMille)+'‰';
    dot.addEventListener('mouseenter',show);dot.addEventListener('focus',show);
    dot.addEventListener('click',()=>go(b.scene));dot.addEventListener('keydown',e=>{if(e.key==='Enter')go(b.scene)});
@@ -1634,7 +1836,11 @@ async function showTrend(){
   s.peak?node('button',{onClick:()=>go(s.peak)},'峰值'+s.peak.count+'次 · '+beijing(s.peak.at)):null,fallback);
  });
  box.replaceChildren(svg,detail,analysisGrid(...cards));
- if(d.pending){box.prepend(node('p',{class:'muted'},'后台补算中 · 剩余'+d.pending+'场'));termTimer=setTimeout(()=>{if(state.tab==='reports'&&reportTab==='trend')void showTrend().catch(fail)},1800)}
+ if(d.pending){
+  reportsProgress.set('terms-result','后台补算词频趋势中，曲线将自动刷新…',null,'剩余'+d.pending+'场',signal);
+  box.prepend?.(progressCard('后台补算词频趋势中，曲线将自动刷新…',null,'剩余'+d.pending+'场'));
+  termTimer=setTimeout(()=>{if(state.tab==='reports'&&reportTab==='trend')void showTrend().catch(fail)},1800);
+ }else reportsProgress.clear('terms-result',signal);
 }
 action('terms-go',showTrend);action('terms-mode',showTrend,'change');action('terms-unit',showTrend,'change');
 action('terms',suggestTerms,'focus');action('terms-type',()=>{void suggestTerms().catch(fail);if($('terms').value.trim())void showTrend().catch(fail)},'change');
@@ -1656,6 +1862,7 @@ action('index-start',async()=>{await api('/api/search-index',{method:'POST',body
 function chooseTab(tab) {
     const origin=state.tab;state.tab = tab;
     if(tab==='reports')void openReports(origin).catch(fail);else stopReports();
+    if(tab!=='history')historyProgress.clear();
     clearTimeout(archiveTimer);
     if(tab==='settings'&&state.local){void indexStatus().catch(fail);void health().catch(fail);void archivePanel();void storagePanel().catch(fail)}
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
@@ -1780,6 +1987,7 @@ async function refreshWall(){
   const {rooms}=await api('/api/live-wall'),key=$('wall-sort').value;
   const cards=rooms.filter(r=>!$('wall-only').checked||r.live).sort((a,b)=>Number(!!b.live)-Number(!!a.live)||(b[key]||0)-(a[key]||0)).map(r=>{
     const m=r.metrics||{};
+    const fmtNum=v=>v==null?'—':formatter.format(v);
     const name=r.anchorName||r.room;
     const coverBox=node('div',{class:'wall-cover'});
     const fallback=node('span',{class:'wall-cover-fallback'},name.slice(0,8));
@@ -1789,24 +1997,47 @@ async function refreshWall(){
      coverBox.append(img);
     }else coverBox.append(fallback);
     coverBox.append(node('span',{class:'wall-status-pill'+(r.live?' live':'')},r.live?'● 直播中':'○ '+(r.phase||'未开播')));
+    const showRank=m.onlineRank!=null&&(m.online==null||m.onlineRank!==m.online);
     const body=node('div',{class:'wall-body'},
      node('div',{class:'wall-head'},node('strong',{class:'wall-anchor'},name),node('span',{class:'wall-room-id'},r.room)),
      node('div',{class:'wall-title'},r.title||'暂无直播标题'),
      r.live?node('div',{class:'wall-chips'},
       node('span',{class:'wall-chip'},'已播'+durationLabel(Date.now()-r.startedAt)),
-      node('span',{class:'wall-chip'},'在线'+(m.online??'—')),
-      node('span',{class:'wall-chip'},'高能'+(m.onlineRank??'—')),
-      node('span',{class:'wall-chip muted'},'看过'+(m.watched??'—')),
-      node('span',{class:'wall-chip muted'},'赞'+(m.likeCount??'—'))
+      node('span',{class:'wall-chip',title:m.onlineRank!=null?'在线人数（B站高能用户同口径：'+fmtNum(m.onlineRank)+'）':'实时在线人数'},'在线'+fmtNum(m.online??m.onlineRank)),
+      showRank?node('span',{class:'wall-chip',title:'B站高能用户榜人数'},'高能'+fmtNum(m.onlineRank)):null,
+      node('span',{class:'wall-chip muted'},'看过'+fmtNum(m.watched)),
+      node('span',{class:'wall-chip muted'},'赞'+fmtNum(m.likeCount))
      ):null
     );
-    const side=node('div',{class:'wall-side'},
-     ...(r.live?[
-      node('span',{class:'wall-rate'},'1分钟'+(r.minute||0)+' · 5分钟'+(r.five||0)+'条/分'),
-      node('span',{class:'wall-revenue'},formatter.format(r.chats||0)+'条 · '+money.format(r.yuan||0)),
-      ...(r.recent||[]).map(x=>node('span',{class:'wall-recent',title:x.user+' · '+x.text+' '+money.format(x.price)},x.user+' · '+x.text+' '+money.format(x.price)))
-     ]:[node('span',{class:'wall-chip muted'},r.phase||'未开播')])
-    );
+    const side=r.live?node('div',{class:'wall-side'},
+     node('div',{class:'wall-kpis'},
+      node('div',{class:'wall-kpi'},
+       node('small',{},'弹幕速率'),
+       node('strong',{class:'wall-kpi-blue'},fmtNum(r.minute||0),node('em',{},'条/分')),
+       node('span',{class:'wall-kpi-sub'},'5分均'+metric(r.five||0))
+      ),
+      node('div',{class:'wall-kpi'},
+       node('small',{},'本场弹幕'),
+       node('strong',{},fmtNum(r.chats||0),node('em',{},'条'))
+      ),
+      node('div',{class:'wall-kpi'},
+       node('small',{},'本场营收'),
+       node('strong',{class:'wall-kpi-pink'},money.format(r.yuan||0))
+      )
+     ),
+     (r.recent||[]).length?node('div',{class:'wall-events'},
+      ...(r.recent||[]).map(x=>{
+       const isSc=x.kind==='sc';
+       const tag=isSc?'SC':(x.text||'大航海');
+       const desc=isSc?(x.user+'：'+(x.text||'')):(x.user+'开通'+(x.text||'大航海'));
+       return node('div',{class:'wall-event '+(isSc?'is-sc':'is-guard'),title:desc+'（'+money.format(x.price)+'）'},
+        node('span',{class:'wall-event-tag'},tag),
+        node('span',{class:'wall-event-text'},desc),
+        node('b',{class:'wall-event-price'},money.format(x.price))
+       );
+      })
+     ):null
+    ):node('div',{class:'wall-side offline'},node('span',{class:'wall-chip muted'},r.phase||'未开播'));
     return node('button',{type:'button',class:'glass wall-card'+(r.live?' is-live':''),onClick:()=>{
      state.room=r.room;state.paused=false;$('wall-mode').value='detail';t('pause','暂停刷新');renderRooms();void refreshWall();void refreshLive(true).catch(fail);
     }},coverBox,body,side);
@@ -1985,21 +2216,23 @@ action('audit',async()=>{
 let rollupEpoch=0;
 function resetRollup(){
     rollupEpoch++;
+    historyProgress.clear('rollup');
     t('rollup-result','');
     $('calculate-rollup').disabled=false;
 }
 action('calculate-rollup',async()=>{
     const room=state.historyRoom;
     if(!room)throw Error('请先选择房间');
-    t('rollup-result','正在合并全部场次…');
     const epoch=++rollupEpoch;
+    $('rollup-result').replaceChildren(progressCard('正在合并全部场次并统计全量热词与表情…'));
+    historyProgress.set('rollup','正在合并该房间全部场次统计…',null,'',epoch);
     $('calculate-rollup').disabled=true;
     let r;
     try{r=await api(url('/api/aggregate',{room}))}
     catch(e){
         if(epoch===rollupEpoch&&room===state.historyRoom)t('rollup-result',e.message);
         return;
-    }finally{if(epoch===rollupEpoch)$('calculate-rollup').disabled=false}
+    }finally{historyProgress.clear('rollup',epoch);if(epoch===rollupEpoch)$('calculate-rollup').disabled=false}
     if(epoch!==rollupEpoch||room!==state.historyRoom)return;
     $('rollup-result').replaceChildren(analysisKpis([['场次',r.scenes,'房间'+room],['弹幕总计',r.total+'条弹幕'],
       ['发言身份',r.uniqueUsers],['昵称估计',r.estimated]],1),analysisGrid(rankCard('全量热词 · Top 20',r.wordRank),rankCard('全量表情 · Top 20',r.emojiRank,'emoji')));

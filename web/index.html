@@ -107,6 +107,7 @@
         <p id="coverage" class="muted">选择单场直播可查看采集覆盖率与标题历史。</p>
         <details id="scene-details" hidden><summary>标题记录与采集时段</summary><h3>标题记录</h3><ul id="title-history"></ul><h3>采集时段</h3><ul id="coverage-gaps"></ul></details>
       </section>
+      <div id="history-progress" class="view-progress" role="status" aria-live="polite" hidden></div>
       <article id="recap" class="glass report" hidden>
 <div class="section-head"><h2>直播日历</h2><input type="month" id="recap-month" autocomplete="off" aria-label="北京时间月份"></div>
 <p class="muted">北京时间 · 色深表示当天已归场弹幕量，点日期选择直播。</p>
@@ -115,7 +116,8 @@
 <div class="section-head"><h2>全场时间轴</h2><select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每5分钟</option><option value="15">每15分钟</option><option value="30">每30分钟</option></select></div>
 <div class="toolbar"><label>曲线 <select id="pulse-axis"><option value="">弹幕与营收</option><option value="chats">弹幕</option><option value="yuan">营收</option><option value="online">在线</option><option value="onlineRank">高能榜</option><option value="watched">看过</option><option value="likes">点赞增量</option></select></label><span id="pulse-value"></span></div>
 <p class="muted" id="recap-meta"></p>
-<div id="pulse-line"></div><div class="replay-strip" id="replay-strip"></div>
+<div id="pulse-line"></div>
+<div class="replay-chart-box"><div id="replay-yaxis" class="replay-yaxis" aria-hidden="true"></div><div class="replay-scroll-col"><div class="replay-strip" id="replay-strip"></div><div id="replay-xaxis" class="replay-xaxis" aria-hidden="true"></div></div></div>
 <p id="bin-focus" class="analysis-text" aria-live="polite"></p>
 <div class="toolbar"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
 <details id="notebook" class="sub-details"><summary>场次标签、笔记与书签</summary>
@@ -124,7 +126,7 @@
 <div id="highlights" class="toolbar"></div>
 <details class="sub-details"><summary>采集空档、停播区间和场次事件</summary><div class="toolbar compact"><label>事件类型 <select id="moment-filter"><option value="">全部</option><option value="state">场次状态</option><option value="title">标题变更</option><option value="lot">天选</option><option value="pk">PK</option><option value="block">禁言</option></select></label></div><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
       <section id="kpis" class="kpis" aria-label="弹幕指标"></section>
-      <article class="glass chart-card"><div class="section-head chart-head"><h2>近10分钟弹幕</h2><div id="chart-meta" class="chart-meta-chips"></div></div><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div></article>
+      <article class="glass chart-card"><div class="section-head chart-head"><h2>近10分钟弹幕</h2><div id="chart-meta" class="chart-meta-chips"></div></div><div class="mini-bar-chart"><div id="trend-yaxis" class="mini-yaxis" aria-hidden="true"></div><div class="mini-bar-col"><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div><div class="mini-xaxis-label" aria-hidden="true">横轴：时间(北京时间)</div></div></div></article>
       <div class="streams ranks">
         <article class="glass"><h2>高频词Top10</h2><div id="word-rank"></div></article>
         <article class="glass"><h2>热门表情Top10</h2><div id="emoji-rank"></div></article>
@@ -177,6 +179,7 @@
 <button id="tab-trend" aria-controls="trend-panel" aria-selected="false" tabindex="-1">词频趋势</button>
         </div>
       </header>
+      <div id="reports-progress" class="view-progress" role="status" aria-live="polite" hidden></div>
       <section id="trend-panel" role="tabpanel" aria-labelledby="tab-trend" hidden><article class="glass report"><div class="toolbar trend-bar">
 <select id="terms-type" aria-label="类型"><option value="word">热词(分词)</option><option value="text">任意文本</option><option value="emoji">表情</option></select>
 <div class="combo-wrap term-combo"><input id="terms" autocomplete="off" aria-label="对比词" placeholder="1至5个词，以逗号分隔" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="term-options"><div id="term-options" class="combo-menu" role="listbox" hidden></div></div>
