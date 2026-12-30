@@ -45,6 +45,10 @@ const args=native?['--parent-stdin','--storage-progress','--parent-pid',String(p
    assert.equal(scenes.length,8);
    assert.equal((await get('storage','POST')).status,403);
    const d=await (await get('replay?room=900001&scene='+scenes[0].id)).json();
+   assert.equal((await get('scene-tags?room=900001')).status,200);
+   for(const route of ['scene-meta','bookmarks','search-index'])assert.equal((await get(route,'POST')).status,403);
+   assert.equal((await fetch(url+'/export.mjs')).status,200);
+   assert.ok(d.bins.some(b=>b.online>0));assert.ok(d.events.some(e=>e.group==='lot'));assert.equal(d.bookmarks.length,1);
    assert.equal(d.gaps.length,1);assert.equal(d.offline.length,1);
    const v=await (await get('viewer?room=900001&uid=701')).json();
    assert.equal(v.people[0].scenes.length,8);

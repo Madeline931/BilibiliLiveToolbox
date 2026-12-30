@@ -16,7 +16,7 @@ function session(filename){
    switch(kind){
     case 'stats':return q.stats(p);
     case 'timeline':return q.timeline(p);
-    case 'records':case 'chats':return p.get('liveWindow')==='1'&&p.get('room')&&p.get('scene')&&!p.has('rank')?require('./live-window.cjs').liveWindow(q,kind,p):q.page(kind,p);
+    case 'records':case 'chats':return !p.has('regex')&&p.get('liveWindow')==='1'&&p.get('room')&&p.get('scene')&&!p.has('rank')?require('./live-window.cjs').liveWindow(q,kind,p):q.page(kind,p);
     case 'aggregate':return insights.aggregate(q,p);
     case 'replay':case 'calendar':return require('./replay.cjs')[kind](a,p);
     case 'period':case 'period-fill':return require('./reports.cjs').period(q,p,kind==='period-fill');
@@ -24,6 +24,11 @@ function session(filename){
     case 'compare-rooms':return require('./reports.cjs').compareRooms(q,p);
     case 'viewer':return require('./viewer.cjs').viewer(q,p);
     case 'viewer-suggest':return require('./viewer.cjs').suggest(q,p);
+    case 'scene-tags':case 'scene-meta':case 'bookmarks':return require('./annotations.cjs').handle(a,kind,'GET',p);
+    case 'wall':return require('./live-window.cjs').wall(a,p);
+    case 'diagnostics':return require('./diagnostics.cjs').inspectArchive(a);
+    case 'term-suggest':return insights.suggest(q,p);
+    case 'term-trend':case 'trend-fill':return require('./trend.cjs').trend(q,p,kind==='trend-fill');
     case 'audit':return insights.audit(a);
     default:throw Error('未知查询');
    }
@@ -113,10 +118,17 @@ function reader(a,file,{autoWarm=true}={}){
  const live=lane(a,file),interactive=lane(a,file),background=lane(a,file,true);
  let closed=false;
  function run(kind,p){
-   const fast=(kind==='stats'&&p.get('summary')==='1')||
-     (['chats','records'].includes(kind)&&p.get('liveWindow')==='1');
+   const fast=kind==='wall'||(kind==='stats'&&p.get('summary')==='1')||
+     (['chats','records'].includes(kind)&&!p.has('regex')&&!p.has('advanced')&&p.get('liveWindow')==='1');
    const job=(fast?live:interactive).run(kind,p);
-   if(kind!=='period')return job;
+   if(kind==='term-trend')return job.then(result=>{
+ const key='trend:'+result.room;
+ if(result.pending&&!closed&&!pending.has(key)&&pending.size<8){
+  pending.add(key);background.run('trend-fill',p).catch(e=>{if(!closed)console.warn(e.message)}).finally(()=>pending.delete(key));
+ }
+ return result;
+});
+ if(kind!=='period')return job;
    return job.then(result=>{
      const key=result.contentKey;
      if(!result.partial)return result;

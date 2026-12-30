@@ -133,7 +133,18 @@ function backup(a,p,directory) {
             }
             write(']');
         }
-        write('}');fsyncSync(fd);closeSync(fd);fd=undefined;renameSync(tmp,path);return path;
+        if(p.kind==='all'&&['scene','room'].includes(p.scope)){
+   for(const table of ['scene_annotations','scene_bookmarks','scene_metrics','scene_events']){
+    write(',"'+table+'":[');
+    let sep='';
+    const full=p.scope==='room';
+    for(const row of a.sql('SELECT * FROM '+table+' WHERE room=?'+(full?'':' AND sceneId=?')).iterate(p.room,...(full?[]:[p.sceneId]))){
+     write(sep+JSON.stringify(row));sep=',';
+    }
+    write(']');
+   }
+  }
+  write('}');fsyncSync(fd);closeSync(fd);fd=undefined;renameSync(tmp,path);return path;
     }catch(error){
         if(fd!==undefined)try{closeSync(fd)}catch{}
         try{rmSync(tmp,{force:true})}catch{}
@@ -198,7 +209,11 @@ function apply(a,p,id,author) {
         flush();
     }
     for(const [table,{where,args}] of Object.entries(p.selected))a.run('DELETE FROM '+table+' WHERE '+where,...args);
-    // Clean up desktop scene_events only on full scene/room deletion; preserve on category deletion.
+    if(p.kind==='all')for(const table of ['scene_metrics','scene_annotations','scene_bookmarks']){
+ if(p.scope==='room')a.run('DELETE FROM '+table+' WHERE room=?',p.room);
+ else if(p.scope==='scene')a.run('DELETE FROM '+table+' WHERE room=? AND sceneId=?',p.room,p.sceneId);
+}
+ // Clean up desktop scene_events only on full scene/room deletion; preserve on category deletion.
     if(p.kind==='all'){
         if(p.scope==='room')a.run('DELETE FROM scene_events WHERE room=?',p.room);
         else if(p.scope==='scene'&&p.sceneId&&p.sceneId!=='unassigned')a.run('DELETE FROM scene_events WHERE room=? AND sceneId=?',p.room,p.sceneId);

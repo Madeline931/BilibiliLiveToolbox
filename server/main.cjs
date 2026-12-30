@@ -10,7 +10,7 @@ const { spawn } = require('node:child_process');
 const { WebSocketServer, WebSocket } = require('ws');
 const { maintenance, workerMain } = require('./archive-jobs.cjs');
 const { Archive, roomId, millis } = require('./db.cjs');
-const { inspectArchive } = require('./diagnostics.cjs');
+
 const SE = require('./scene-evidence.cjs');
 const { Bilibili } = require('./bilibili.cjs');
 const { RoomManager } = require('./collector.cjs');
@@ -21,6 +21,7 @@ const { version: VERSION } = require('../package.json');
 const assets = Object.freeze({
     '/': ['index.html', 'text/html; charset=utf-8'],
     '/app.mjs': ['app.mjs', 'application/javascript; charset=utf-8'],
+    '/export.mjs':['export.mjs','application/javascript; charset=utf-8'],
     '/words.mjs': ['words.mjs', 'application/javascript; charset=utf-8'],
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
     '/original-tiers.css': ['original-tiers.css', 'text/css; charset=utf-8']
@@ -242,8 +243,19 @@ function createApp(options = {}) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
         }
 
+        if(!local&&method!=='GET'&&path!=='/api/ws-ticket')throw errorOf('局域网仅支持查看和分析',403);
         if(options.preview&&((method!=='GET'&&path!=='/api/ws-ticket')||path.startsWith('/api/account')))throw errorOf('模拟预览仅支持查看和分析',403);
-        if(path==='/api/storage'){
+        if(path==='/api/search-index'){
+ if(!local)throw errorOf('仅限本机',403);
+ const search=require('./search.cjs');
+ if(method==='POST'){
+   if(!search.supported)throw errorOf('当前环境不支持 FTS5 trigram');
+   return reply(res,jobs.start('index',false),202);
+ }
+ const s=search.status(archive.db),task=jobs.current();
+ return reply(res,{...s,running:task.action==='index'&&task.state==='running',error:task.action==='index'?task.error:null});
+}
+if(path==='/api/storage'){
             if(!local)throw errorOf('仅限本机',403);
             if(method==='POST'){
                 try { store.plan(await body(req)) } catch(e){throw errorOf(e.message,400)}
@@ -259,7 +271,8 @@ function createApp(options = {}) {
             if (method === 'GET') return reply(res,jobs.status());
             if (method === 'POST') {
                 const item = await body(req);
-                return reply(res,jobs.start(item.action,item.file),202);
+                if(item.action==='index')throw errorOf('请使用全文索引接口');
+            return reply(res,jobs.start(item.action,item.file),202);
             }
         }
         if (method === 'POST' && path === '/api/ws-ticket') {
@@ -344,7 +357,7 @@ function createApp(options = {}) {
             }
             return reply(res, result);
         }
-        if (method === 'GET' && path === '/api/diagnostics/scenes') return reply(res, inspectArchive(archive));
+        if (method === 'GET' && path === '/api/diagnostics/scenes') return reply(res, await reader.run('diagnostics',url.searchParams));
         if(path==='/api/autostart'){
             if(method==='GET')return reply(res,await autostart.status({fresh:url.searchParams.get('fresh')==='1'}));
             if(method==='POST'){
@@ -391,11 +404,27 @@ function createApp(options = {}) {
         const params = url.searchParams;
         const room = roomId(params.get('room'));
         if (room) params.set('room', archive.canonical(room));
-        if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
-        if(method==='GET'&&['/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await reader.run(path.slice(5),params));
+        if(['/api/scene-tags','/api/scene-meta','/api/bookmarks'].includes(path)){
+ if(method==='GET')return reply(res,await reader.run(path.slice(5),params));
+ if(!local||options.preview)throw errorOf('仅限本机写入',403);
+ const data=method==='DELETE'&&params.has('id')?{}:await body(req);
+ return reply(res,require('./annotations.cjs').handle(archive,path.slice(5),method,params,data));
+}
+if(method==='GET'&&path==='/api/live-wall'){
+ const list=rooms.statuses(true).filter(x=>x.enabled);
+ const args=new URLSearchParams();
+ for(const x of list)if(x.live&&x.sceneId)args.append(x.room,x.sceneId);
+ const totals=args.size?await reader.run('wall',args):{};
+ return reply(res,{rooms:list.map(({room,live,title,anchorName,cover,startedAt,metrics,phase})=>({room,live,title,anchorName,cover:cover||'',startedAt,metrics,phase,...totals[room]}))});
+}
+if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
+        if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await reader.run(path.slice(5),params));
         if(method==='GET'&&path==='/api/aggregate')return reply(res,await reader.run('aggregate',params));
         if(method==='GET'&&path==='/api/stats')return reply(res,await reader.run('stats',params));
-        if (method === 'GET' && path === '/api/chats') return reply(res, await reader.run('chats',params));
+        if (method === 'GET' && path === '/api/chats'){
+ if(!params.has('advanced')&&!params.has('liveWindow'))params.set('advanced','1');
+ return reply(res,await reader.run('chats',params));
+}
         if (method === 'GET' && path === '/api/records') return reply(res, await reader.run('records',params));
         if (method === 'GET' && path === '/api/timeline') {
             if (!params.get('uid') && !params.get('name')) throw errorOf('请选择要查询的观众');
@@ -403,14 +432,16 @@ function createApp(options = {}) {
         }
         if (method === 'GET' && path === '/api/export') {
             const table = params.get('type') === 'chats' ? 'chats' : 'records';
+            if(params.get('regex')==='1')throw errorOf('正则模式仅支持分页查看，请关闭后导出');
+            if(params.get('advanced')==='1'&&params.get('q')?.trim())require('./search.cjs').parse(params.get('q'));
             res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8',
                 'Content-Disposition': 'attachment; filename="bilibili-' + table + '.csv"' });
-            await queries.export(table, params, res);
+            await require('./query.cjs').exportPages(reader,table,params,res);
             return;
         }
         if (method === 'GET' && path === '/api/emotes') {
             const result=await bilibili.emotes({room:roomId(params.get('room')),uid:roomId(params.get('uid'))});
-            archive.remember(result);return reply(res,{...result,anchorHistory:archive.history()});
+            if(local&&!options.preview)archive.remember(result);return reply(res,{...result,anchorHistory:archive.history()});
         }
         if (method === 'GET' && path === '/api/account') return reply(res, await refreshAccount());
         if (method === 'POST' && path === '/api/account/qr') return reply(res, await bilibili.qr());

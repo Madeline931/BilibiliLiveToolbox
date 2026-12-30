@@ -43,7 +43,7 @@ async function test(){
  await el('audit').click();await wait('audit-output','chats_room');
  await tab('history');await el('history-room').selectOption('10201');
  await page.locator('#rollup summary').click();
- await el('calculate-rollup').click();await wait('rollup-result','2 条弹幕');
+ await el('calculate-rollup').click();await wait('rollup-result','2条弹幕');
  await el('history-scene').selectOption({index:1});
  await page.locator('#replay-strip > *').first().click();
  await page.waitForFunction(()=>document.querySelector('#history-window').value==='custom');console.log('PASS replay time filter');

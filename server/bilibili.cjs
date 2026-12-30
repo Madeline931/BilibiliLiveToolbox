@@ -231,9 +231,11 @@ class Bilibili {
         const liveTime = Number(start.live_time);
         const startedAt = liveTime >= 1e12 ? liveTime : liveTime * 1000;
         if (![0, 1, 2].includes(status) || (status === 1 && !(startedAt > 0))) throw Error('B 站房间状态暂不可确认');
+        const rawCover = String(info?.room_info?.user_cover || info?.room_info?.cover || info?.anchor_info?.base_info?.face || '').trim().replace(/^http:\/\//i, 'https://');
+        const cover = /^https:\/\/[^/]*(?:^|\.)(?:hdslb\.com|biliimg\.com|bilibili\.com)\//i.test(rawCover) ? rawCover : '';
         return { room, entered: String(entered), uid: String(start.uid || ''),
             title: String(info?.room_info?.title || ''), anchorName: String(info?.anchor_info?.base_info?.uname || ''),
-            live: status === 1, startedAt: status === 1 ? startedAt : 0 };
+            cover, live: status === 1, startedAt: status === 1 ? startedAt : 0 };
     }
     async statusesByUids(uids, signal) {
         const ids=[...new Set(uids.map(String).filter(id=>roomId(id)&&Number.isSafeInteger(Number(id))))];
@@ -250,8 +252,10 @@ class Bilibili {
                 if(!entry||!room||!['0','1','2'].includes(String(entry.live_status))||![0,1,2].includes(status)||entry.uid!=null&&String(entry.uid)!==uid)continue;
                 const raw=Number(entry.live_time);
                 const startedAt=status===1&&Number.isFinite(raw)&&raw>0?millis(Math.round(raw>=1e12?raw:raw*1000)):0;
+                const rawCover = String(entry.cover_from_user || entry.cover || entry.face || '').trim().replace(/^http:\/\//i, 'https://');
+                const cover = /^https:\/\/[^/]*(?:^|\.)(?:hdslb\.com|biliimg\.com|bilibili\.com)\//i.test(rawCover) ? rawCover : '';
                 result[uid]={uid,room,shortId:roomId(entry.short_id),liveStatus:status,live:status===1,startedAt,
-                    anchorName:String(entry.uname||''),title:String(entry.title||'')};
+                    anchorName:String(entry.uname||''),title:String(entry.title||''),cover};
             }
         }
         return result;

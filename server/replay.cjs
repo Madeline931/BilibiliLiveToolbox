@@ -33,12 +33,24 @@ function replay(a,p){
  if(!raw)throw badInput('未找到本房间场次');
  const sc=JSON.parse(raw.payload),from=sc.startedAt;
  const last=table=>a.one('SELECT max(time) t FROM '+table+' WHERE room=? AND sceneId=?',room,id).t||0;
- const events=a.sceneEvents(room,id).map(e=>({type:e.type,at:e.occurredAt||e.observedAt,observed:!e.occurredAt}));
+ const events=a.sceneEvents(room,id).map(e=>({...JSON.parse(e.details||'{}'),type:e.type,at:e.occurredAt||e.observedAt,observed:!e.occurredAt}));
+ for(const {title,at} of sc.titleHistory||[])events.push({type:'TITLE',group:'title',title:'标题变更',detail:title,at});
+ events.sort((x,y)=>x.at-y.at);
+ const samples=a.rows('SELECT * FROM scene_metrics WHERE room=? AND sceneId=? ORDER BY bucketAt',room,id);
  const coverage=rangesUnion(sc.coverage||[]);
  const stop=Math.max(from,endpoint(sc).end||Math.max(sc.lastLiveAt||0,coverage.at(-1)?.[1]||0));
- const end=Math.max(stop,last('chats'),last('records'));
+ const end=Math.max(stop,samples.at(-1)?.updatedAt||0,events.reduce((n,e)=>Math.max(n,Math.min(e.at,stop+60000)),0),last('chats'),last('records'));
  const step=Math.max(([1,5,15,30].includes(+p.get('minutes'))?+p.get('minutes'):1),Math.ceil((end-from+1)/minute/3000))*minute;
  const bins=Array.from({length:Math.floor((end-from)/step)+1},(_,i)=>({at:from+i*step,to:Math.min(end,from+(i+1)*step-1),chats:0,speakers:0,yuan:0,records:0}));
+ let likes=null;
+ for(const m of samples){
+   const b=bins[Math.floor((m.bucketAt-from)/step)];if(!b)continue;
+   for(const k of ['online','onlineRank','watched'])if(m[k]!=null)b[k]=Math.max(b[k]||0,m[k]);
+   if(m.likeCount!=null){
+     if(likes!=null)b.likes=(b.likes||0)+Math.max(0,m.likeCount-likes);
+     likes=m.likeCount;
+   }
+ }
  const gaps=[];let cursor=from;
  for(const [x,y] of coverage){
    const l=Math.max(from,x),r=Math.min(stop,y);
@@ -70,6 +82,8 @@ function replay(a,p){
    }
    for(const i of chosen.sort((i,j)=>bins[j][metric]-bins[i][metric]).slice(0,5))peaks.push({metric,i});
  }
- return {from,stop,end,early,step,bins,gaps,offline,peaks,events};
+ const bookmarks=a.rows('SELECT * FROM scene_bookmarks WHERE room=? AND sceneId=? ORDER BY at',room,id);
+ const scs=a.rows("SELECT time at,user,text,price FROM records WHERE room=? AND sceneId=? AND kind='sc' ORDER BY time",room,id);
+ return {bookmarks,scs,from,stop,end,early,step,bins,gaps,offline,peaks,events};
 }
 module.exports={replay,calendar,dateKey,monthBounds,zone,day};

@@ -70,7 +70,7 @@ async function main() {
         fs.writeFileSync(bundled,result.outputFiles[0].contents);
     } else await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
         define:{BLT_PREVIEW:String(preview)}, bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
-    const files = frozen?[]:['index.html', 'app.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
+    const files = frozen?[]:['index.html', 'app.mjs', 'export.mjs', 'style.css', 'words.mjs', 'original-tiers.css'];
     const config = path.join(stage, 'sea.json');
     const assets = Object.fromEntries(files.map(file => [file, path.join(project, 'web', file)]));
     assets['schema.sql'] = path.join(project, 'server', 'schema.sql');

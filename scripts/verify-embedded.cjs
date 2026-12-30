@@ -13,7 +13,7 @@ function at(name,b){
  return offset;
 }
 const offset=at('preview JS',bundle);
-for(const file of ['server/schema.sql','web/index.html','web/app.mjs','web/style.css','web/words.mjs','web/original-tiers.css'])at(file,fs.readFileSync(path.join(root,file)));
+for(const file of ['server/schema.sql','web/index.html','web/app.mjs','web/export.mjs','web/style.css','web/words.mjs','web/original-tiers.css'])at(file,fs.readFileSync(path.join(root,file)));
 const temp=path.join(root,'server','preview-check-'+require('node:crypto').randomUUID()+'.cjs');
 // Run only after exact byte equality with a fresh build. The OS loader and SEA container stay untested.
 fs.writeFileSync(temp,pe.subarray(offset,offset+bundle.length),{flag:'wx'});

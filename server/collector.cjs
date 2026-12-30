@@ -169,6 +169,8 @@ class RoomWorker {
 
     status() {
         return {
+            startedAt:this.scene?.startedAt,
+            metrics:this.live&&this.pulse&&this.pulse.sceneId===this.scene?.id?this.pulse.values:{},
             room: this.room,
             uid: this.entry.uid || '',
             enabled: true,
@@ -176,6 +178,7 @@ class RoomWorker {
             phase: this.phase,
             title: this.entry.title,
             anchorName: this.entry.anchorName,
+            cover: this.entry.cover || this.owner.archive.coverOf(this.room),
             sceneId: this.scene?.id || '',
             error: this.lastError,
             runtimeState: this.verifying ? 'VERIFYING' : this.interrupted ? 'INTERRUPTED' : '',
@@ -186,7 +189,7 @@ class RoomWorker {
                 pendingEvents: this.pendingUnassignedCount
             } : null,
             writeHealth: {
-                pending: this.queue.length,
+                pending: this.queue.length+(this.samples?.size||0)+(this.moments?.size||0),
                 spilled: this.spilledCount,
                 rejected: this.rejectedCount,
                 dropped: this.droppedCount,
@@ -264,7 +267,7 @@ class RoomWorker {
         if (!input || input.room !== this.room || typeof input.live !== 'boolean' || (input.live && !millis(input.startedAt))) return false;
         this.metaEpoch++;
         const now = this.owner.now();
-        const meta = { ...input, uid: roomId(input.uid) || this.entry.uid || '', title: input.title || this.entry.title || '', anchorName: input.anchorName || this.entry.anchorName || '' };
+        const meta = { ...input, uid: roomId(input.uid) || this.entry.uid || '', title: input.title || this.entry.title || '', anchorName: input.anchorName || this.entry.anchorName || '', cover: input.cover || this.entry.cover || '' };
         this.entry = { ...this.entry, ...meta };
         this.owner.archive.updateWatchedMeta(this.room, meta);
 
@@ -650,6 +653,7 @@ class RoomWorker {
 
     event(payload) {
         const command = String(payload?.cmd || '').split(':', 1)[0];
+        if(this.live&&require('./telemetry.cjs').capture(this,command,payload,this.owner.now()))return;
         if (liveCommands.has(command)) {
             if (command === 'PREPARING') {
                 this.applyMeta({ ...this.entry, room: this.room, live: false, startedAt: 0 }, { fromPreparing: true });
@@ -784,6 +788,13 @@ class RoomWorker {
     flush({ force = false } = {}) {
         const now = this.owner.now();
         if (!force && now < this.writeBackoffUntil) return { ok: false, backedOff: true };
+        try{
+         if(require('./telemetry.cjs').flush(this,now,force||!this.live||!this.authenticated||this.scene?.endedAt)){
+           this.lastWriteOkAt=now;
+           if(!this.queue.length&&!this.spilledCount){this.writeFailures=0;this.writeBackoffUntil=0}
+         }
+        }
+        catch(error){this._onWriteFailure([],error,now);return {ok:false,error}}
         const hasSpill = this.spilledCount > 0 || this.spillPending || Boolean(this.spillPath && existsSync(this.spillPath));
         if (!this.queue.length) {
             if (hasSpill) {
@@ -870,6 +881,7 @@ class RoomWorker {
             try { this.saveScene(this.lastFrame); }
             catch (error) { this.report(error); }
         }
+        if(!this.queue.length&&(this.samples?.size||this.moments?.size))this.flush({force:true});
         while (this.queue.length) {
             const before = this.queue.length;
             const res = this.flush({ force: true });
@@ -879,7 +891,7 @@ class RoomWorker {
             const remaining = this.queue.splice(0);
             this._spillItems(remaining);
         }
-        return { unsavedCount: this.queue.length + this.spilledCount + this.droppedCount, spilledCount: this.spilledCount, droppedCount: this.droppedCount };
+        return { unsavedCount: this.queue.length + this.spilledCount + this.droppedCount+(this.samples?.size||0)+(this.moments?.size||0), spilledCount: this.spilledCount, droppedCount: this.droppedCount };
     }
 }
 
@@ -987,14 +999,17 @@ class RoomManager {
         this.change('rooms', room);
     }
 
-    statuses() {
+    statuses(enabledOnly=false) {
         const watched = new Map(this.archive.watched().map(row => [row.room, row]));
-        return this.archive.rooms().flatMap(room => {
-            const row = watched.get(room), worker = this.workers.get(room), scene = this.archive.scenes(room)[0];
+        const covers = this.archive.covers();
+        const list=enabledOnly?[...watched.values()].filter(x=>x.enabled).map(x=>x.room):this.archive.rooms();
+        return list.flatMap(room => {
+            const row = watched.get(room), worker = this.workers.get(room), cover = covers.get(room) || '';
             if (worker && worker.authenticated) return [worker.status()];
-            if (this.archive.active(scene)) return [{ ...row, room, watched: !!row, enabled: !!row?.enabled, live: true, phase: '脚本同步', anchorName: scene.anchorName || row?.anchorName || '', title: scene.title, sceneId: scene.id, error: '' }];
+            const scene=enabledOnly?JSON.parse(this.archive.one('SELECT payload FROM scenes WHERE room=? ORDER BY startedAt DESC LIMIT 1',room)?.payload||'null'):this.archive.scenes(room)[0];
+            if (this.archive.active(scene)) return [{ ...row, room, watched: !!row, enabled: !!row?.enabled, live: true, phase: '脚本同步', startedAt:scene.startedAt,writeHealth:worker?.status().writeHealth, anchorName: scene.anchorName || row?.anchorName || '', title: scene.title, cover, sceneId: scene.id, error: '' }];
             if (worker) return [worker.status()];
-            return row ? [{ ...row, enabled: !!row.enabled, live: null, phase: '已暂停', error: '' }] : [];
+            return row ? [{ ...row, enabled: !!row.enabled, live: null, phase: '已暂停', cover, error: '' }] : [];
         });
     }
 

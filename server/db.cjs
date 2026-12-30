@@ -149,6 +149,8 @@ class Archive {
         this.roomVersions = new Map();
         this.roomsCache = null;
         if(options.readOnly)return;
+        const search=require('./search.cjs');
+        search.reconcile(this.db);
 
         if (!this.rows('PRAGMA table_info(monitored_rooms)').some(column => column.name === 'uid')) {
             this.atomic(() => {
@@ -320,13 +322,29 @@ class Archive {
             this.remember(meta);
             this.run("INSERT INTO monitored_rooms(room,entered,enabled,anchorName,title,addedAt,uid) VALUES (?,?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE monitored_rooms.anchorName END, title=CASE WHEN excluded.title!='' THEN excluded.title ELSE monitored_rooms.title END, uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE monitored_rooms.uid END",
                 meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', this.now(), roomId(meta.uid));
+            if (meta.cover) this.setCover(meta.room, meta.cover);
         });
         this.roomsCache = null;
+    }
+
+    setCover(room, cover) {
+        const safe = String(cover || '').trim();
+        if (!room || !safe) return;
+        this.run('INSERT INTO room_covers(room,cover,updatedAt) VALUES (?,?,?) ON CONFLICT(room) DO UPDATE SET cover=excluded.cover,updatedAt=excluded.updatedAt', room, safe, this.now());
+    }
+
+    coverOf(room) {
+        return this.one('SELECT cover FROM room_covers WHERE room=?', room)?.cover || '';
+    }
+
+    covers() {
+        return new Map(this.rows('SELECT room,cover FROM room_covers').map(r => [r.room, r.cover]));
     }
 
     updateWatchedMeta(room, meta) {
         this.run("UPDATE monitored_rooms SET title=?,anchorName=?,uid=CASE WHEN ?!='' THEN ? ELSE uid END WHERE room=?",
             meta.title || '', meta.anchorName || '', roomId(meta.uid), roomId(meta.uid), room);
+        if (meta.cover) this.setCover(room, meta.cover);
     }
 
     recordSceneEvent(ev) {
@@ -389,12 +407,35 @@ class Archive {
         this.run('INSERT INTO room_aliases VALUES (?,?) ON CONFLICT(alias) DO UPDATE SET room=excluded.room', alias, room);
         D.rehome(this, alias, room);
         const swap = v => !v || v === 'unassigned' ? v : (v.startsWith(alias + ':') ? room + v.slice(alias.length) : v);
+        // Keep local metadata when a short room number resolves to its canonical room.
+        for(const table of ['scene_annotations','scene_bookmarks','scene_metrics']){
+          for(const {sceneId} of this.rows('SELECT DISTINCT sceneId FROM '+table+' WHERE room=?',alias)){
+            const target=swap(sceneId);
+            if(table==='scene_metrics'){
+                    // Preserve non-overlapping signals when both room ids sampled the same minute.
+                    const fields=['watched','online','onlineRank','likeCount'];
+                    const updates=fields.map(k=>k+'=CASE WHEN excluded.updatedAt>=updatedAt THEN coalesce(excluded.'+k+','+k+') ELSE coalesce('+k+',excluded.'+k+') END');
+                    this.run('INSERT INTO scene_metrics SELECT ?,?,bucketAt,watched,online,onlineRank,likeCount,updatedAt FROM scene_metrics WHERE room=? AND sceneId=? '+
+                        'ON CONFLICT(room,sceneId,bucketAt) DO UPDATE SET '+updates.join(',')+',updatedAt=max(updatedAt,excluded.updatedAt)',room,target,alias,sceneId);
+                    this.run('DELETE FROM scene_metrics WHERE room=? AND sceneId=?',alias,sceneId);
+                    continue;
+                }
+                if(table==='scene_annotations'){
+              const existing=this.one('SELECT * FROM scene_annotations WHERE room=? AND sceneId=?',room,target);
+              if(existing){
+                const moved=this.one('SELECT * FROM scene_annotations WHERE room=? AND sceneId=?',alias,sceneId);
+                const tags=JSON.stringify([...new Set([...JSON.parse(existing.tags),...JSON.parse(moved.tags)])]);
+                this.run('UPDATE scene_annotations SET tags=?,note=?,updatedAt=? WHERE room=? AND sceneId=?',tags,[existing.note,moved.note].filter(Boolean).join('\n'),Math.max(existing.updatedAt,moved.updatedAt),room,target);
+              }
+            }
+            this.run('UPDATE OR IGNORE '+table+' SET room=?,sceneId=? WHERE room=? AND sceneId=?',room,target,alias,sceneId);
+            this.run('DELETE FROM '+table+' WHERE room=? AND sceneId=?',alias,sceneId);
+          }
+        }
         // Rehome scene_events for the short alias room.
         const evRows = this.rows('SELECT * FROM scene_events WHERE room=?', alias);
         for (const ev of evRows) {
-            this.run('INSERT OR IGNORE INTO scene_events(eventId,sceneId,room,type,reason,source,observedAt,occurredAt,details) VALUES (?,?,?,?,?,?,?,?,?)',
-                ev.eventId, swap(ev.sceneId), room, ev.type, ev.reason, ev.source, ev.observedAt, ev.occurredAt, ev.details);
-            this.run('DELETE FROM scene_events WHERE eventId=? AND room=?', ev.eventId, alias);
+            this.run('UPDATE scene_events SET room=?,sceneId=? WHERE eventId=? AND room=?', room,swap(ev.sceneId),ev.eventId,alias);
         }
         for (const table of ['scenes', 'chats', 'records']) {
             const pk = table === 'scenes' ? 'id' : 'key';

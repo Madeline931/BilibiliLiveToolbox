@@ -111,4 +111,19 @@ CREATE TABLE IF NOT EXISTS scene_events (
   occurredAt INTEGER,
   details TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS scene_annotations(
+ room TEXT NOT NULL,sceneId TEXT NOT NULL,tags TEXT NOT NULL CHECK(json_valid(tags)),note TEXT NOT NULL,updatedAt INTEGER NOT NULL,PRIMARY KEY(room,sceneId));
+CREATE TABLE IF NOT EXISTS scene_bookmarks(
+ id TEXT PRIMARY KEY,room TEXT NOT NULL,sceneId TEXT NOT NULL,at INTEGER NOT NULL,label TEXT NOT NULL,category TEXT NOT NULL,note TEXT NOT NULL,createdAt INTEGER NOT NULL,updatedAt INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS bookmark_scene ON scene_bookmarks(room,sceneId,at);
+CREATE TABLE IF NOT EXISTS room_covers (
+  room TEXT PRIMARY KEY,
+  cover TEXT NOT NULL DEFAULT '',
+  updatedAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scene_metrics(
+ room TEXT NOT NULL,sceneId TEXT NOT NULL,bucketAt INTEGER NOT NULL,
+ watched INTEGER,online INTEGER,onlineRank INTEGER,likeCount INTEGER,updatedAt INTEGER NOT NULL,
+ PRIMARY KEY(room,sceneId,bucketAt));
+CREATE INDEX IF NOT EXISTS scene_metrics_room_bucket ON scene_metrics(room, bucketAt, online, onlineRank, watched);
 CREATE INDEX IF NOT EXISTS scene_events_room_scene ON scene_events(room, sceneId, observedAt);

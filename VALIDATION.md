@@ -1,156 +1,178 @@
-# Bilibili Live Toolbox v2.0.5 验收报告
+# Bilibili Live Toolbox v2.1.0 验收记录
 
-2026-12-29 · Windows x64 · Node.js 26.14.0 · 隔离模拟数据
+2026-12-30，北京时间。Windows x64，Node v26.14.0，SQLite 3.54.1。实测 PowerShell 7.7，复跑示例使用兼容 5.1 的命令形式。仅在独立工作副本、临时合成库和回环地址验证。未接触安装程序目录或真实归档、账号和密钥，未部署。原始摘要和示例见 [validation/v210](validation/v210)。
 
-| 检查 | 实测 |
-|---|---|
-| npm test | 215/215 通过，0 跳过，原有 209 项和新增 6 项 |
-| 独立审计 | extra 9、multi 13、recovery 8、ws 16，合计 46/46 |
-| 截止时间与停播 | 午夜前后 1 毫秒及恰好午夜，重叠停播区间、同期进度截断均通过 |
-| Edge 交互 | 24 组主题、宽度和页签，55 笔 SC 加 1 笔大航海从 50 条展开到 56 条，修改日期、返回定位、切房清空均通过 |
-| 浏览器检查 | 单独启动无头 Edge 提前退出，改用 TEST_PLAYWRIGHT=1 驱动同一 Edge 后通过原检查，UI PASS 2.0.5 |
-| 预览程序 | 三房 24 场与桌面迁移握手均通过 |
-| 正式后端 | 隔离目录、随机端口下健康检查返回 ready=true 和 2.0.5，退出码 0。五份前端资源与 schema.sql 对应源码，表结构与 v1.9.5 一致 |
-| 脚本猫 | 生成两次字节一致，语法通过 |
+## 发布前独立复检 · 2026-12-30
 
-本次更新沿用已安装的原生外壳。以上为隔离验收结果，正式运行版本以更新后回环健康检查为准。
+**最终结果为 245/245 Node，46/46 审计，10/10 Rust。** 这次在 v2.1.0 工作副本复检，修复后重建了两个 SEA 文件并刷新隔离桌面包。上次 230 项的报告保留在下方。新证据集中在 [validation/review](validation/review)。未使用正式安装、账号或生产库，未部署。
 
-## 历史验收记录 · v2.0.4
+### 需求、实现和实测证据
 
-2026-12-28 · Windows x64 · Node.js 26.14.0 · SQLite 3.54.1 · Rust 1.101.0 (x86_64-pc-windows-msvc)
+下表中的日志相对 validation/review。公共入口为 server/main.cjs、server/reader.cjs、web/index.html 和 web/app.mjs。新增独立用例见 [tests/review.test.cjs](tests/review.test.cjs)，配合原 tests/v210*.test.cjs。真实 Edge 操作脚本为 scripts/ui-v210.cjs、edge-preview.cjs 和 ui-regression.cjs。
 
-## v2.0.4 升级与验证
+| 功能 | 实现和用户入口 | 检查与结论 |
+| --- | --- | --- |
+| 1 分钟指标 | collector、telemetry、replay、reports，/api/rooms、/api/replay、/api/period，分时曲线 | matrix-restore.log、node-final.log、webview.log。在线 123 和高能 22 分离，缺失分母为 null，50→53 计 3 赞，缺字段不补造桶。断连状态、PREPARING 后 flush、旧时间及短号冲突均有测试。 |
+| 2 大事件 | telemetry → scene_events → replay，时间轴图钉和事件筛选 | matrix-restore.log、node-final.log、ws.log。PK 新旧开始包去重，重复结束包留一条，30 对 28 显示票数胜出和分差 2。天选、禁言每分钟 20 条上限、场次状态机通过。 |
+| 3 监控墙 | /api/live-wall，live-window.wall 走 live 通道，wall-mode、wall-sort、wall-only | ui210.log、node-final.log。四个模拟房间排除停用和离线，开播时间与营收排序、卡片返回选中房间通过。60/300 秒速率为 1 和 0.2，金额 12.34。 |
+| 4 三格式导出 | /api/period、compare、compare-rooms、viewer，web/export.mjs 和 export-report | ui210.log、edge.log。周期、多场、跨房、画像共 12 次下载。核对 JSON 范围、趋势、榜单与数值，Markdown 口径、金额或 UID，PNG 宽 1560。深色 [日报](validation/review/period.png) 目检 1 条、1 人、12.34 元，缺失为破折号。另存 compare.png、rooms.png、viewer.png、preview.png。 |
+| 5 笔记与打轴 | annotations、deletions、replay，/api/scene-meta、scene-tags、bookmarks，notebook 和 cue-open | matrix-restore.log、ui210.log、node-final.log。跨连接持久化、增改删、越界、跨场拦截、合并停播段偏移、标签与关键字联筛、CSV 公式防护、字面文本显示、整场整房清理通过。 |
+| 6 全文检索 | search、query、archive-jobs，/api/search-index、/api/chats，interactive 通道和独立构建进程 | large-final.log、http-load.log、matrix-restore.log、node-final.log。20 组固定真值分别在扫描、首次构建、重建后验证，含短词、布尔、排除、短语、UID、英文大小写、特殊字符、表情、牌子和空串。另测 5 组无效输入、正则超时后恢复、触发器增删改、部分索引以及备份恢复。旧查询使用 instr 实现字面子串，百分号和下划线无通配含义。 |
+| 7 梗史 | trend、insights，/api/term-trend，interactive 读取与 background 补缓存，tab-trend | matrix-restore.log、ui210.log、edge.log。热缓存测试拦截原始 chats 查询。跨日两场各 1 次，千分比 1000，首现时间、4 种粒度、无结果、超过 5 项、Top 跳转与峰值回场验证通过。 |
+| 8 备份与诊断 | storage、archive-tools、archive-jobs、diagnostics，/api/storage、/api/diagnostics/scenes，health、diagnose、index-info | matrix-restore.log、node-final.log、ui210.log。份数边界、容量超限、最新备份、手动与未注册文件、同名替换、路径越界、目录链接、发布前中断、演练和恢复中断通过。设置页显示告警、未归场和可用索引。 |
 
-基于 v2.0.3 完成 4 项分析交互升级（`docs/v2.0.3-*.md` 原样归档，`schema.sql` 与 v1.9.5 逐字节一致）：
+### 缺陷闭环
 
-1. **周期报告新增「日报」（`period=day`）**：支持 日报 / 周报 / 月报 / 年报 四档，日报趋势按北京时间 24 小时分桶并支持自然前一日与同期进度环比。
-2. **折线图「显示数值」与「剔除未开播日/时段」双开关（均默认开启）**：
-   - 折线图采用紧凑格式化 + SVG 描边防遮挡 + 峰值优先防碰撞算法，三线「营收对比」模式仅标注总营收主线，保持画面整洁。
-   - 后端 `trend` 桶新增 `live` 标记（综合开播覆盖区间与归档记录），表格与折线图同步一键剔除未开播休息日/时段并提示隐藏数量。
-3. **从周期报告榜单进入画像的无缝返回与时间联动**：点击发言榜 / 贡献榜观众自动带入当前报告起止时间，顶部显示「← 返回榜单」（一键切回周期报告并滚回原位置）与「切换为全部历史」。
-4. **观众画像自定义时间范围与全量大航海/SC 记录**：`/api/viewer` 支持校验后的可选 `from` / `to` 毫秒参数，并取消 `guardHighlights` / `scHighlights` 的 30 条硬截断；前端默认展示前 50 条并提供「展开全部（共 N 条）」一键展开。
+| 等级 | 修复前证据 | 修改文件和修复结果 |
+| --- | --- | --- |
+| 高 | red.log 中索引缺触发器、缺表和损坏 JSON | server/search.cjs、db.cjs 在可写启动时检查结构和进度。异常时事务解除同步，扫描保底，随后可重建。启动不扫描聊天全表。 |
+| 高 | red.log 中链接目录写入成功 | server/archive-tools.cjs 在列举、选择、创建备份及发布时检查目录，拒绝将快照写入目录链接。原有自动备份身份复核继续生效。 |
+| 高 | additional-red.log 中短号并入后指标为 10、2、空、空 | server/db.cjs 对同分钟字段按更新时间合并并保留非空值。复验为 30、2、17、40。 |
+| 中 | red.log 中时间倒序覆盖及缺值产生快照，additional-red.log 中 PK 只给分差 | server/telemetry.cjs 跳过无效包和本地观测时间回退，双方票数有效且能识别本房时给出相对票数结果。 |
+| 中 | ui-before.log、ui-cross.log、ui-tag-2026.log | web/app.mjs、server/reports.cjs 将完整周期标为 full，补回跨房 period，合并标签及文本过滤。修复后见 ui210.log。 |
+| 低 | red.log 中全空格报错 | server/query.cjs 将空白高级关键词视为无关键词，结构化条件仍生效。 |
 
----
+初次新测中 LAN DELETE 客户端未声明请求体长度，HTTP 解析器先返回 400。修正测试报文后，6 种写操作均验证缺失或错误 Token 为 401，外部及 null 来源、模拟 LAN 和只读 Preview 为 403。应用的来源、令牌和只读规则均未放宽。原始报文问题见 matrix.log。首次标签测试用了显示占位词，改用两场共有年份 2026 复现筛选覆盖并保留用户可见占位词匹配。无已知未解决的高严重性复现项。
 
-## v2.0.3 验收摘要（参考）
+### 真实测量和限制
 
-基于 3.06 GB 真实生产库上手体验反馈，完成 4 项修复与体验升级（`docs/v2.0.2-*.md` 原样归档，`schema.sql` 保持与 v1.9.5 逐字节一致）：
+- Windows 10.0.26200 x64，i5-12500H，Node 26.14.0，SQLite 3.54.1。此前的合成数据库已清理，本轮用复制到 TEMP 的 v2.0.5 生成器新建两份，修复前见 large.log，修复后见 [large-final.log](validation/review/large-final.log)。93 场、2,294,148 条弹幕、44,048 条营收记录。初始 1,786,839,040 字节。首次打开 6.58 ms，重开 1.50 ms，缓存已由前置摘要读取预热。核对 8 表既定逻辑摘要、场次事件、行数和金额，场次校验范围为端点、修订与覆盖等指定列。
+- 5 万条时终止独立建索引子进程，两次重启后仍为 building。首段 0.89 秒，续建 38.19 秒，按原行数和两段耗时折合约 58,711 条/秒。184 批额外提交 1,840 条，失败 0，批写 P50/P95/最大值 23.16/75.35/103.36 ms。完成覆盖 2,295,988 条，FTS integrity-check 通过。数据库逻辑大小 2,148,823,040 字节，增量 361,984,000 字节含追加数据及新表，不含 WAL。
+- 相同条件查询 38 个键且顺序相同。reader 扫描 4 次 P50/P95 为 824/984 ms，边建边扫 3 次为 845/850 ms，索引 20 次为 105/121 ms。脚本按排序数组下标 floor(n×p) 取值，小样本 P95 为最大值。仅适用于这条查询和本机合成数据。
+- [HTTP 复验](validation/review/http-load.log) 在上述库临时副本使用随机回环端口。3 对查询扫描 831–974 ms，FTS 120–180 ms。3.12 秒内 RoomWorker.event 接收 270 条模拟 DANMU_MSG，主表和索引计数均为 270，队列、spill、拒收、丢弃、失败和退避均为 0。27 次健康请求 P50/P95/最大值 4.30/12.62/15.48 ms，事件循环延迟 P95/最大值 29.79/89.26 ms。未证明持续高负载下的尾延迟。
+- [npm 最终日志](validation/review/node-final.log) 245/245，0 跳过，21.23 秒。extra、multi、recovery、ws 分别 9、13、8、16 项通过。Rust launch 4、startup 6 和 31 秒延迟握手通过，两个 offline cargo check 分别保留 1、25 条警告。旧 UI 回归通过 24 组布局，另测 420px 梗史。Preview 单房、三房和桌面握手验证，Edge 打开三房预览，Tauri WebView2 实窗验收。无窗口 sidecar 等待 46 秒后仍能握手和重启，健康响应 284/247 ms。
+- [基线差异](validation/review/baseline.diff) 和 [清单](validation/review/manifest.json) 覆盖选定源码、配置、脚本与测试。复检前新增行见 before.json。27 个基线测试和辅助文件中 26 个字节一致，唯一差异为先前版本同步的 v167 中 11 个固定值。还原版本字符串后逐字一致。本轮未编辑旧测试。脚本猫重新生成两次，与运行前哈希一致，语法及版本断言通过。桌面包旧、新哈希分别在 preview-before.txt、preview-sha256.txt。
+- 未实测真实账号、B 站线上载荷、脚本猫扩展、实体 LAN、物理断电、缺失 trigram 的第二套 SQLite、剪辑软件导入或签名安装升级。WSS 验收采用模拟帧，应用按接收时间记桶，不具备推断服务端全部乱序的能力。断电场景用子进程中断或故障注入近似。索引启动检查只覆盖结构和进度，不替代全库逐行审计。桌面包是未签名隔离调试预览。
 
-1. **直播采集中报告不丢失榜单、刷新提示去重**（`web/app.mjs`、`web/style.css`）：直播期间 `audience` / `content` 分块返回更新的 `version` 时继续渲染最新数据，并在报告顶部最多展示一条去重后的非阻断刷新条，消除底部双重复刷新按钮和榜单被清空的问题。
-2. **「互动与营收趋势」补齐 SC 与「表格 / 折线图」切换**（`server/analysis-common.cjs`、`web/app.mjs`、`web/style.css`）：趋势数据新增 `scOrders`，表格补齐「SC 笔数」「SC 金额」两列；新增严格 CSP 兼容的零依赖交互式 SVG 折线图，支持「弹幕 / 总营收 / 大航海 / SC / 营收对比（总营收+大航海+SC 叠加）」5 种维度切换与悬停/点击明细读数。
-3. **观众画像「常送礼物」合并同名重复项**（`server/viewer.cjs`）：按规范化礼物名称聚合，彻底合并桌面端 WS（含 `giftId`）、脚本猫 DOM（无 `giftId`）及同名称活动礼物的拆分条目（如「喜欢你」「粉丝团灯牌」「小花花」等）。
-4. **观众画像「最近大航海与 SC」不再被大量 SC 挤掉大航海**（`server/viewer.cjs`、`web/app.mjs`）：后端独立保留 `guardHighlights`（最新 30 条）与 `scHighlights`（最新 30 条）并记录弹幕观测到的 `observedGuardLevel`；前端新增「全部 / 大航海 / SC」分类筛选，且当用户在归档外开通大航海但近期弹幕携带大航海标识时给出清晰提示。
+### 新增复跑入口
 
----
+按下文“隔离复跑”设置一个全新 TEMP、空数据目录及 NODE_PATH 后运行下列命令。大库路径须全新，旧版文件只复制到实验目录。运行 scripts/review-http.cjs 前先完成 review-large.cjs。日志只在 validation/review 留存，复跑请另选输出文件。
 
-## v2.0.2 验收摘要（参考）
+```powershell
+node --test tests/review.test.cjs
+Assert-LabExit
+$source = '..\BilibiliLiveToolbox-v2.0.5'
+$base = Join-Path $lab 'v205'
+New-Item -ItemType Directory -Path "$base\scripts" -Force | Out-Null
+Copy-Item "$source\server" "$base\server" -Recurse
+Copy-Item "$source\package.json" "$base\package.json"
+Copy-Item "$source\scripts\seed-v200.cjs" "$base\scripts\seed-v200.cjs"
+$env:NODE_PATH = "$lab\node_modules;$pwd\node_modules"
+$db = Join-Path $lab 'synthetic-200.sqlite'
+node "$base\scripts\seed-v200.cjs" $db
+Assert-LabExit
+node scripts/review-large.cjs $db
+Assert-LabExit
+node scripts/review-http.cjs $db
+Assert-LabExit
+```
 
-基于已通过独立复验的 v2.0.1，本轮修复「同期进度（`comparison=elapsed`）」在活跃周期内本期未按 `asOf` 截断导致虚增环比的问题，并重新完成全量测试、原生 MSVC 编译、真实 WebView2 窗口实测与全套产物同步封装（历史 `docs/v2.0.1-*.md`、`docs/v2.0.0-*.md` 与 `docs/v1.9.5-*.md` 均原样归档；`schema.sql` 与 v1.9.5 逐字节一致；未触碰 E 盘运行中的 v1.9.5、真实 3.06 GB 数据库、凭据与自启注册表）：
+## 阶段结果
 
-1. **同期进度双期严格对齐修复**（`server/reports.cjs`、`server/reader.cjs`）：
-   - `period()` 在活跃周期且 `comparison=elapsed` 时计算统一有效截止时间 `effectiveTo = now`（即 `asOf`），并将 `effectiveTo` 同步应用于本期 `stream()` / `windowData()`（汇总、趋势、效率、观众留存）、`content()`（热词/表情榜及 `contentKey`）以及后台预计算 `period-fill`（`reader.cjs` 显式透传 `result.asOf`）。
-   - `windowData` 缓存键包含 `(room, from, to, cutoff, annual)`，确保不同截止时间及自然模式/同期模式互不串用缓存。
-   - 新增 2 项回归测试：完全相同的双月发言（`23:57:25` 与 `23:58:20`）在 `23:58:00` 截断下验证本期=1、上期=1、环比 **0%**、内容榜 `coveredChats=1` 且不同截断时间 `contentKey` 独立；以及 `comparison=elapsed` 下后台 `period-fill` 严格排除截断时刻后的弹幕。
-2. **自动化测试、审计与浏览器验收**：
-   - `npm test`：**205 / 205** 通过（0 失败 / 0 跳过）。
-   - 历史独立审计：**46 / 46** 通过（`extra 9` / `multi 13` / `recovery 8` / `ws 16`）。
-   - 前端交互与布局：`browser-check.cjs` 通过（`UI PASS 2.0.2`）；Edge CDP 深浅主题 × 4 宽度（1440/940/680/420）× 3 子页签 **24 / 24** 零溢出且 **0 条 CSP/控制台错误**。
-   - 脚本猫连续生成两次 SHA-256 完全一致，`node --check` 通过；全项目版本号统一为 `2.0.2`（NSIS `2.0.2.0`）。
-3. **本机原生 MSVC Release 编译与真实 WebView2 窗口实测**：
-   - Rust `cargo test --locked`：**10 / 10** 通过。
-   - 正式后端 `toolbox-server.exe` 独立端口验证 `/api/health` 返回 `version: "2.0.2"`，精修前端与 `asOf`/`effectiveTo` 逻辑全部内嵌；预览后端 `BiliPreview.exe` 通过 `verify-preview.cjs` 普通及 `--desktop` 迁移握手模式。
-   - 隔离原生 WebView2 窗口实测（`BiliLab.exe` + `BiliLabServer.exe` + `x64 WebView2Loader.dll`）：窗口正常启动并显示标题 `直播工具箱 · 隔离预览`，`SRV_ALIVE=True`、`CRASH_DUMPS=0`、`CLOSED_CLEAN=True`、`REMAINING_PROFILES=0`。
+| 阶段 | Node 测试 | 额外检查 |
+| --- | ---: | --- |
+| A 采集、事件、备份和诊断 | 217/217 | 4 组审计、Edge、Preview、模拟压测通过。首次压测缺失输出目录，创建后复跑成功。 |
+| B 墙、笔记和书签 | 218/218 | 4 组审计、Edge、Preview、模拟压测通过。冻结检查要求原八表摘要，扩展表改为单独核对。 |
+| C 检索与梗史 | 220/220 | 4 组审计、Edge、Preview、模拟压测通过。修复分页切片依赖与定时器，第四个标签运行时登记 tab 角色。重跑时曾出现邻接端口 409 和 Windows 删除等待临时文件，独立复跑通过。 |
+| D 报告、版本和预览 | 225/225 | 4 组审计、Edge、Preview、模拟压测通过。 |
+| 二次复审后 | **230/230** | 0 失败、0 跳过，18.60 秒。extra 9、multi 13、recovery 8、ws 16，共 46 项全部通过。 |
 
----
+保留旧版测试项目和断言。原 tests/v167.test.cjs 发行一致性断言的固定版本从 2.0.5 同步到 2.1.0。新增 tests/v210.test.cjs、v210-api.test.cjs、v210-recovery.test.cjs。覆盖计数区分、禁言限流、去重、尾桶、书签作用域、停播偏移、全场及整房级联、备份份数和容量保护、失败不轮转、旧库双开、迁移后索引、停建恢复与并发修改、短词和扫描降级、粉丝牌与表情、正则超时后的可用性、趋势缓存、速率、缺失分母、Markdown 和真实 HTTP 的 Token、模拟 LAN、Preview 限写。
 
-## v2.0.1 验收摘要（参考）
+复审修复了仅有快照待提交的关机路径、房号别名迁移、删除前备份附属表、索引覆盖数更新、CSV 搜索分页占用主线程、打轴 CSV 公式转义、时间桶点击后书签时间丢失，以及报告内容后台合并期间提前下载的问题。完整复测后再次检查了脚本、预览包和当前版本。
 
-基于已通过独立审核的 v2.0.0 精修基线，本轮完成全部 3 项收尾修复并统一封装至 `v2.0.1`（历史 `docs/v2.0.0-*.md` 与 `docs/v1.9.5-*.md` 均原样归档；`schema.sql` 与 v1.9.5 逐字节一致；未触碰 E 盘运行中的 v1.9.5、真实 3.06 GB 数据库、凭据与自启注册表）：
+## 大库数据
 
-1. **同期进度跨分钟统计快照一致性修复**（`server/reports.cjs`、`web/app.mjs`）：
-   - `/api/period` 支持严格校验的可选 `asOf` 参数（拒绝空值、非整数、负数与明显未来时间戳，返回 HTTP 400）；未传 `asOf` 且 `comparison=elapsed` 时按分钟对齐并返回统一 `asOf`。
-   - 前端 `generateReport()` 由首次 `summary` 确定统一 `asOf` 并透传给后续 `audience` 与 `content` 请求，同时校验 `version` 与 `asOf` 一致，彻底消除 `23:58:59.998` → `23:59:00.001` 跨分钟边界的统计口径错位。
-2. **自动化回归与独立审计**：
-   - `npm test`：**203 / 203** 通过（新增跨分钟 `asOf` 一致性回归测试、4 项非法 `asOf` 400 校验、以及前端 `generateReport` 透传 `asOf` 断言）。
-   - 历史独立审计：**46 / 46** 通过（`extra 9` / `multi 13` / `recovery 8` / `ws 16`）。
-   - 前端交互与布局：`browser-check.cjs` 通过（`UI PASS 2.0.1`）；Edge CDP 深浅主题 × 4 宽度（1440/940/680/420）× 3 子页签 **24 / 24** 零溢出且 **0 条 CSP/控制台错误**。
-   - 脚本猫连续生成两次 SHA-256 完全一致（`B5F0BD48B7934BF07C83E9583009C32F722CF2588FADD7282BB410E6271CFDCD`），`node --check` 通过。
-   - 全项目版本号（`package.json`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`tauri.conf.json`、`installer.nsi`、`bilibili-live-toolbox.user.js`）统一为 `2.0.1`（NSIS `2.0.1.0`）。
-3. **本机原生 MSVC Release 编译与真实 WebView2 窗口实测**：
-   - Rust `cargo test --locked`：**10 / 10** 通过。
-   - 正式后端 `toolbox-server.exe`（100,783,944 B）独立端口实测：`/api/health` 返回 `version: "2.0.1"`，精修 CSS 与 `asOf` 前端逻辑均已逐字节内嵌。
-   - 预览后端 `BiliPreview.exe`（100,786,504 B）通过 `verify-preview.cjs` 普通模式及 `--desktop` 迁移握手模式（`prepare -> copy -> verify -> done -> TOOLBOX_READY`）。
-   - **真实原生 WebView2 窗口实测**（`BiliLab.exe` + `BiliLabServer.exe` + `x64 WebView2Loader.dll` [160,880 B]，使用隔离预览模式避开运行中 E 盘 v1.9.5 的单实例锁）：窗口成功启动并显示标题 `直播工具箱 · 隔离预览`，后端存活，稳定运行期间 **`CRASH_DUMPS=0`**，关闭窗口正常退出（`CLOSED_CLEAN=True`），临时 WebView2 目录自动彻底清理（`REMAINING_PROFILES=0`）。
-   - 正式桌面端 `bilibili-live-toolbox.exe` 的单实例切换 / 托盘驻留 / 托盘恢复路径已在 v1.9.5 同源壳上验证，待正式替换前退出 E 盘运行中的 v1.9.5 后即可一并完成切换验收。
+由 scripts/seed-v200.cjs 生成 9 个房间、93 场、2,294,148 条弹幕和 44,048 条记录。大房间包含 1,324,653 条弹幕、12,955 名用户。运行间的系统负载不同，以下是实测样本，不能外推到真实历史库。
 
----
+| 指标 | 实测 |
+| --- | ---: |
+| 月报 / 年报 / 热年报 | 1239.65 / 1197.38 / 0.56 ms |
+| 观众汇总 / 五场对比 / 八房对比 | 616.94 / 328.33 / 978.34 ms |
+| 内容首包 / 后台补齐至复核 / 热内容 | 17.19 / 6193.06 / 126.99 ms |
+| 补齐期间联想 / 画像 / 实时请求 | 2.62 / 11.41 / 178.53 ms |
+| 复审后索引覆盖 | 2,294,148 行，100% |
+| 索引构建，独立阶段 D / 并行构建 Rust 时 | 36.34 / 54.12 秒 |
+| 同一查询，阶段 D 扫描 / FTS5 | 974.34 / 124.50 ms |
+| 同一查询，最终扫描 / FTS5 | 3332.74 / 129.51 ms |
+| 进度回调间隔采样的元数据写事务最大耗时，D / 最终 | 3.93 / 10.32 ms |
 
-## v2.0.0 基线验收摘要（参考）
+检索词为“测试弹幕29999”，扫描和 FTS5 的 38 个主键与顺序完全一致。打开 Archive 并初始化 reader 的最终样本为 42.68 ms，不含 UI 和首次查询。最终建索引前主文件 1,809,911,808 字节，建后逻辑页大小总计 2,163,486,720 字节，口径不含独立 WAL 峰值。写事务耗时是采样代理值，未测真实 WSS 端到端延迟。详见 [基准](validation/v210/benchmark.json)、[索引 D](validation/v210/index-D.log)、[最终索引](validation/v210/index.log)。
 
-本轮在独立 v2.0.0 副本、临时数据目录及模拟账号环境完成。原有 160 项与新增 38 项测试全数通过，另有 46 项独立审计通过。未读取正式归档、登录凭据或生产备份，未替换正式安装，未修改 Windows 自启。预览程序未签名，桌面外壳验收覆盖 Rust 模块与编译检查，未在正式 WebView2 窗口或真实直播环境下验收。
+## Windows 入口与产物
 
-| 项目 | 最终结果 | 记录文件，位于 validation/v200 |
-|---|---|---|
-| npm test | 198/198，失败 0、取消 0、跳过 0，18.64 秒 | full.log |
-| 独立审计 | extra 9、multi 13、recovery 8、ws 16，失败 0 | audit-*.log |
-| 浏览器 | 原有复盘与报告流程、响应乱序、键盘联想、跨房足迹、榜单跳转、矩阵、排序、侧栏测试通过 | ui-extended.log |
-| 布局 | 深浅主题 × 1440、940、680、420 像素 × 三个子页签，共 24 组，检查页面溢出和画像输入控件碰撞 | ui-extended.log |
-| 版本与归档 | 项目版本统一 2.0.0。NSIS 文件版本 2.0.0.0。三份历史文档和 schema.sql 与 v1.9.5 字节一致 | version.json |
-| Rust | launch 4 项、startup 6 项通过。31 秒进度延迟握手通过，标准和 isolated-preview 两种 cargo check 均完成，有未使用代码等警告 | rust.log |
-| Windows SEA | 标准后端、隔离预览、冻结核验工具构建完成。标准单房预览与桌面模拟握手均通过。额外三房预览的共同 UID 为 3，UID 701 参与 24 场 | build-*.log、preview*.log |
-| 无窗口后端 | 首次健康响应 274 ms，46.205 秒未读取标准输出期间，两房间各完成 5 次模拟写入。重启健康响应 263 ms，计数保持一致，握手和退出均通过 | no-window.log |
+- Edge 原回归覆盖两种主题、四档宽度、三个原标签的 24 种布局。browser-check、ui-v210 通过，实际下载周期、对比、画像各三种文件并验证版本、口径文本、PNG 尺寸。实测 420px 趋势跳转、CSP、监控墙模拟卡片、诊断、建索引、标签、打轴与书签。
+- BiliPreview.exe 经单房、三房 24 场与 --desktop 模式验证。首次 Edge 预览尝试在内容分块未补齐时点击，修复为等待完整报告再导出。复验只读状态、看过曲线、榜单跳转及 [1560 × 3176 演示长图](validation/v210/preview.png)。
+- Rust launch 4、startup 6 通过。慢握手注入 31 秒通过。正式与 isolated-preview 的离线 cargo check 通过，分别有 1 和 25 条未使用代码相关警告。隔离调试构建在实际 Tauri WebView2 窗口通过只读、回放、在线曲线、周期、UID 701 画像测试。dist/BiliPreview-v2.1.0 为对应调试包，未签名。
+- 正式 SEA 后端仅通过临时副本执行。无界面约 46 秒、两个房间五次写入、迁移握手、退出、再次启动并复核通过。首次和重启健康响应分别约 313 和 247 ms。
+- 脚本猫脚本按 package.json 生成两次，SHA-256 一致且 node --check 通过。C3A8837EF895BB4162534A00144C4F9841255DA31BEF6A25B9DB99517394F604。
+- 未在真实 B 站直播间、登录账号、实体局域网设备或脚本猫浏览器扩展中联调。未导入实际剪辑软件、未安装升级正式桌面壳、未修改系统自启、未签名。SQLite 不支持 trigram 的分支通过能力探测与停用回退逻辑覆盖，本机没有第二种缺少该模块的引擎。
 
-原有测试目录逐文件比对，只有 v167.test.cjs 的版本常量及 views-next.test.cjs 的模拟 DOM、共享组件和追加断言有变化。原视图断言逐条保留。四个审计脚本与基线逐字节相同。新增 tests/v200.test.cjs 检查了 50,000 条单人弹幕的全量统计、最近 20,000 条采样、延迟补录、删除、词典、别名失效、跨周分摊、跨房交集与后台冷算等场景。
+## 隔离复跑
 
-脚本猫由 scripts/patch-userscript.cjs 基于 original-v1.5.3.user.js 重新生成。连续两次生成的 SHA-256 均为 `98b7acb55b50b743dfc3e5b144c7d4dd5fe0be6d2ef0d252382f0bacc93c8007`，node --check 通过。
+从工作副本根目录打开新的 PowerShell。预先准备 Node 26、Edge、Playwright 和 Rust 离线依赖。前端与侧车运行前保证没有指向已有资料的环境变量。以下目录必须全新，保留默认关闭的真实账号和自启。
 
-## 模拟规模与执行计划
-
-模拟库生成后 1,786,839,040 字节，共 93 场、2,294,148 条弹幕和 44,048 笔消费。最大房间有 1,324,653 条弹幕、12,955 个已知 UID，分布在 19 场。测试匹配目标记录规模，模拟消息体大小及文本重复率与真实库不同。
-
-- 月报范围查询使用 chats_room_time。覆盖整个房间时使用 chats_stats_idx 避免读取大字段。
-- 观众目录按 UID 和昵称分组，通过 chats_stats_idx 覆盖索引和临时 B 树汇总。按房间整体重建。最终测得 673.06 ms，首次实现 5,203.41 ms。两次为独立单轮观察。
-- 房间内 UID 查询使用 chats_room_uid_time，跨房消费使用 records_uid_time。内容冷算探测使用 chats_room_scene_time 覆盖索引。
-- 完整执行计划与测试数据见 benchmark.json、seed.log。未增加持久索引或更改 schema.sql。
-
-## 最终单轮耗时
-
-| 操作 | 毫秒 |
-|---|---:|
-| 月报核心指标，含首次子进程启动 | 1,764.90 |
-| 年报核心指标 | 1,206.03 |
-| 同年报再次查询 | 0.68 |
-| 首次观众汇总与留存 | 673.06 |
-| 内容榜首次返回，19 场待处理 | 52.86 |
-| 后台补算期间的昵称联想，目录已建 | 3.17 |
-| 后台补算期间的跨房 UID 画像 | 32.95 |
-| 实时摘要，含 live 通道启动 | 177.84 |
-| 后台补算期间的月报再次查询 | 0.79 |
-| 五场对比 | 383.37 |
-| 八房同周期对比 | 1,244.85 |
-| 从首次部分结果到轮询确认完成，含并行查询和核对 | 6,524.65 |
-| 内容榜完成后再次查询 | 125.99 |
-
-本轮通过 --cold 在独立模拟库清空目标房间场次缓存，没有清空操作系统页缓存。计时使用 reader.run，含 IPC，不含页面绘制。首次部分返回后后台完成全部 1,324,653 条统计，核对了总数、表情榜首计数和热查询词榜一致性。上述数据为单次测量，不代表冷磁盘、P95 或真实数据库耗时。
-
-## 交付范围
-
-源码包保留服务器、Web、Tauri 源码、脚本猫生成链、测试、文档和本轮验收记录。省略 node_modules、编译缓存、模拟数据库和生成的二进制。隔离预览包内的 BiliPreview.exe 默认生成单房 8 场，MultiRoom.cmd 以 --multi-room 参数生成三房 24 场。两种模式均使用系统临时目录。
-
-## 独立审核、UI 精修与本机原生桌面构建（Antigravity）
-
-在 GPT 交付的 v2.0.0 基线上完成了独立代码审计、前端视觉精修与本机 MSVC Release 编译：
-
-- **后端缓存修复**（`server/reports.cjs`）：「同期进度（`comparison=elapsed`）」处于当前活跃周期时将对比终点对齐至分钟粒度，消除 `part=summary` 与 `part=audience` 连续请求间的毫秒级缓存未命中与 LRU 抖动。
-- **前端 UI 视觉精修**（`web/app.mjs`、`web/style.css`）：
-  - 长期分析顶部子页签改为分段毛玻璃胶囊栏；周期元数据栏升级为带左强调线的玻璃信息条与场次胶囊。
-  - 修复 `analysisKpis` 硬编码高亮第 3 张卡的问题，改为按语义高亮（周期报告高亮归档营收、留存高亮上期留存率、观众画像高亮消费总额、跨场合计高亮弹幕总计、存储审计高亮空间利用率）；环比变化升级为语义涨跌/新增胶囊，优化长时长字号避免折行。
-  - 榜单 Top 1–3 升级为粉金/蓝靛/紫粉渐变徽章；24 小时活跃柱状图适配桌面端全列展示（`00`–`23` 完整无裁切）。
-  - 跨房间共同观众矩阵支持按重叠占比动态着色的粉蓝热力单元格与对角线本房人数胶囊；对比表列最高值改为柔和高亮避免并列时边框过重。
-  - 观众画像升级为渐变描边 Hero 卡、双色胶囊标签、并排「消费构成（含占比条）+ 大航海履历」、SC/大航海分类徽章及对齐的高光记录表。
-  - 联动设置「存储审计」对象清单增加 `360px` 限高滚动容器，避免 60+ 项对象拉长整页。
-- **复验与本机原生构建**：
-  - `npm test` **198/198**、独立审计 **46/46**（`extra 9` / `multi 13` / `recovery 8` / `ws 16`）、`browser-check.cjs` 通过、Edge CDP 深浅双主题 × 4 宽度 × 3 页签 **24/24** 零溢出且 **0 条 CSP/控制台错误**。
-  - 脚本猫连续生成两次 SHA-256 一致（`98b7acb55b50b743dfc3e5b144c7d4dd5fe0be6d2ef0d252382f0bacc93c8007`），`schema.sql` 与 v1.9.5 逐字节一致。
-  - 本机 Rust `cargo test --locked` **10/10** 通过，`cargo build --release --locked --features tauri/custom-protocol` 编译成功（`bilibili-live-toolbox.exe` 9,756,672 B + `toolbox-server.exe` 100,783,432 B + `x64 WebView2Loader.dll` 160,880 B），独立端口验证 `version: 2.0.0` 与精修 CSS 全部内嵌，`BiliPreview.exe` 同步重编通过 `verify-preview.cjs`。
-  - 正式运行中的 E 盘 v1.9.5 程序与真实 3.06 GB 数据库均未触碰。
+```powershell
+$ErrorActionPreference = 'Stop'
+$lab = Join-Path $env:TEMP ('blt210-' + [guid]::NewGuid())
+New-Item -ItemType Directory $lab | Out-Null
+$env:TEMP = $env:TMP = $lab
+$env:LOCALAPPDATA = $env:APPDATA = $lab
+$env:TOOLBOX_DATA_DIR = Join-Path $lab 'empty'
+$env:TOOLBOX_APP_EXE = ''
+$env:TOOLBOX_PORT = '0'
+$env:TEST_BROWSER = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+$env:TEST_PLAYWRIGHT = '1'
+$env:CARGO_TARGET_DIR = Join-Path $lab 'cargo-target'
+function Assert-LabExit { if ($LASTEXITCODE -ne 0) { throw "失败，退出码 $LASTEXITCODE" } }
+npm.cmd install --prefix $lab --ignore-scripts --no-audit --no-fund playwright
+Assert-LabExit
+$env:NODE_PATH = Join-Path $lab 'node_modules'
+node scripts/patch-userscript.cjs original-v1.5.3.user.js
+Assert-LabExit
+node --check bilibili-live-toolbox.user.js
+Assert-LabExit
+npm.cmd test
+Assert-LabExit
+foreach ($n in 'extra','multi','recovery','ws') {
+  node "tests/audit/$n.cjs" .
+  Assert-LabExit
+}
+foreach ($n in 'ui-regression','browser-check','ui-v210') {
+  node "scripts/$n.cjs"
+  Assert-LabExit
+}
+New-Item -Type Directory -Force validation/v200 | Out-Null
+$db = Join-Path $lab 'synthetic-200.sqlite'
+node scripts/seed-v200.cjs $db
+Assert-LabExit
+node scripts/benchmark-v200.cjs $db --cold
+Assert-LabExit
+node scripts/bench-search.cjs $db
+Assert-LabExit
+node scripts/build-sidecar.cjs --preview
+Assert-LabExit
+$preview = 'src-tauri/binaries/BiliPreview.exe'
+node scripts/verify-preview.cjs $preview
+Assert-LabExit
+node scripts/verify-preview.cjs $preview --multi-room
+Assert-LabExit
+node scripts/verify-preview.cjs $preview --desktop
+Assert-LabExit
+node scripts/edge-preview.cjs
+Assert-LabExit
+node scripts/build-sidecar.cjs
+Assert-LabExit
+node scripts/sidecar-no-window.cjs
+Assert-LabExit
+& .\scripts\check-shell.ps1
+Assert-LabExit
+cargo.exe build --manifest-path src-tauri/Cargo.toml --locked --offline --target x86_64-pc-windows-msvc --features isolated-preview,tauri/custom-protocol
+Assert-LabExit
+$out = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug'
+if (!(Test-Path "$out\WebView2Loader.dll")) {
+  Copy-Item "$out\build\webview2-com-sys\*\out\x64\WebView2Loader.dll" "$out\WebView2Loader.dll"
+}
+node scripts/webview-preview.cjs $out
+Assert-LabExit
+```

@@ -22,7 +22,11 @@ function seed(a,room='900001',offset=0){
    const result=a.push({scenes:[{room,id,title:'模拟直播 · 第 '+(9-day)+' 场',startedAt:start,lastLiveAt:end-1000,endedAt:end,
        coverage:[[start,start+1320000],[start+1440000,end]],offlineIntervals:[[start+1340000,start+1420000]]}],records});
    while(chats.length)result.rejected.push(...a.push({chats:chats.splice(0,400)}).rejected);
-   if(result.rejected.length)throw Error('模拟数据生成失败');
+   for(let m=0;m<60;m++)a.run('INSERT INTO scene_metrics VALUES(?,?,?,?,?,?,?,?)',room,id,start+m*60000,300+14*m,100+Math.round(40*Math.sin(m/8)),22+m,200+m*m,start+m*60000);
+ a.recordSceneEvent({room,sceneId:id,type:'ANCHOR_LOT_START',eventId:id+'/lot',observedAt:start+600000,details:{title:'天选开始',group:'lot',detail:'模拟奖品'}});
+ a.run('INSERT INTO scene_annotations VALUES(?,?,?,?,?)',room,id,JSON.stringify([day%2?'歌回':'杂谈']),'模拟场次笔记',end);
+ a.run('INSERT INTO scene_bookmarks VALUES(?,?,?,?,?,?,?,?,?)',id+'-demo',room,id,start+900000,'开场曲','歌单','模拟书签',end,end);
+ if(result.rejected.length)throw Error('模拟数据生成失败');
  }
 }
 async function preview(createApp){

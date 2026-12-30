@@ -23,7 +23,9 @@ function storage(root,{allowSwitch=true}={}){
    if(input.action==='cancel')persist({pending:null,error:''});
    else if(input.action==='schedule'){
      if(![0,1,6,12,24,48,168].includes(input.hours))throw Error('不支持的备份周期');
-     persist({hours:input.hours,since:Date.now()});
+     const {keepCount=0,maxTotalGB=0}=input;
+   if(![0,3,5,7,14,30].includes(keepCount)||![0,10,20,50].includes(maxTotalGB))throw Error('无效保留策略');
+   persist({hours:input.hours,keepCount,maxTotalGB,since:Date.now()});
    }else{
      if(!allowSwitch)throw Error(blocked);
      if(!['move','restore'].includes(input.action)||input.confirm!==true)throw Error('请确认操作');
@@ -84,8 +86,8 @@ function storage(root,{allowSwitch=true}={}){
    try{
      const state=jobs.status();
      if(state.task.state==='running')return;
-     if(now-Math.max(conf.since||0,state.backups[0]?.created||0)<conf.hours*3600000)return;
-     retry=now+300000;jobs.start('backup',undefined,result=>{lastAutoError=result.state==='failed'?result.error:''});
+     if(now-Math.max(conf.since||0,state.backups.find(b=>b.auto)?.created||0)<conf.hours*3600000)return;
+     retry=now+300000;jobs.start('backup',undefined,result=>{lastAutoError=result.state==='failed'?result.error:''},{keepCount:conf.keepCount||0,maxTotalGB:conf.maxTotalGB||0});
    }catch(e){lastAutoError=e.message;retry=now+300000}
  }
  return {activate,plan,tick,status:()=>({...conf,lastAutoError,allowSwitch,error:allowSwitch?conf.error:[conf.error,conf.pending?'已暂停待执行的目录切换。':'',blocked].filter(Boolean).join(' ')})};

@@ -25,29 +25,32 @@ function audit(a,sampleRoom){
 }
 
 function bump(map,k,n=1){if(k)map.set(k,(map.get(k)||0)+n)}
-function collect(q,rows){
+function collect(q,rows,times=false){
+ const first=new Map();
+ function remember(k,t){if(times&&t&&(!first.has(k)||first.get(k)>t))first.set(k,t)}
  const words=new Map(),emotes=new Map(),people=new Set();
  let messages=0;
  for(const r of rows){
    messages++;const who=identity(r);if(who)people.add(who);
    const row=JSON.parse(r.payload);
-   for(const word of q.tokens(row))bump(words,word);
+   for(const word of q.tokens(row)){bump(words,word);remember('w:'+word,row.time)}
    const seen=new Set();
    for(const e of row.emojis||[]){
      const k=emojiKey(e);if(!k||seen.has(k))continue;seen.add(k);
      if(!emotes.has(k))emotes.set(k,{...normalize(e),key:k,count:0});
-     emotes.get(k).count++;
+     emotes.get(k).count++;remember('e:'+k,row.time);
    }
  }
- return {messages,words:[...words],emotes:[...emotes.values()],people:[...people]};
+ return {...(times?{first:[...first]}:{}),messages,words:[...words],emotes:[...emotes.values()],people:[...people]};
 }
-function rollup(q,scene){
+function rollup(q,scene,mode=''){ 
  const a=q.archive,{id,room,revision}=scene;
  const cacheKey=JSON.stringify(['rollup-v1',room,id]),dictHash=q.dictRevision;
  const dataRev=a.sceneDataVersion(room,id);
  const hit=a.one('SELECT payload FROM scene_cache WHERE cacheKey=? AND dictHash=? AND sceneRev=? AND dataRev=? AND cacheVer=?',cacheKey,dictHash,revision,dataRev,STATS_CACHE_VERSION);
- if(hit)return {...JSON.parse(hit.payload),cached:true};
- const data=collect(q,a.sql('SELECT uid,user,room,payload FROM chats WHERE room=? AND sceneId=?').iterate(room,id));
+ if(hit){const data=JSON.parse(hit.payload);if(!mode||mode==='suggest'||data.first)return {...data,cached:true}}
+ if(mode==='suggest'||mode==='peek'&&scene.endedAt>0)return null;
+ const data=collect(q,a.sql('SELECT uid,user,room,payload FROM chats WHERE room=? AND sceneId=?').iterate(room,id),true);
  if(scene.endedAt>0)a.writeSceneCacheIfCurrent({cacheKey,dictHash,room,sceneId:id,sceneRev:revision,dataRev,mutationVersion:a.mutationVersion,payload:JSON.stringify(data)});
  return data;
 }
@@ -86,4 +89,17 @@ function aggregate(q,p){
  }
  return result;
 }
-module.exports={aggregate,audit,identity,collect,rollup};
+function suggest(q,p){
+ q.dictionary();
+ const room=roomFor(q.archive,p),counts=new Map(),emoji=new Map();
+ const scenes=q.archive.rows('SELECT room,id,revision,endedAt FROM scenes WHERE room=? ORDER BY startedAt DESC LIMIT 30',room);
+ for(const s of scenes){
+   const hit=rollup(q,s,'suggest');
+   if(!hit)continue;
+   for(const [w,n] of hit.words)bump(counts,w,n);
+   for(const e of hit.emotes)bump(emoji,e.name,e.count);
+ }
+ const rank=(m,k)=>[...m].sort((a,b)=>b[1]-a[1]).slice(0,50).map(([x,count])=>({[k]:x,count}));
+ return {wordRank:rank(counts,'word'),emojiRank:rank(emoji,'name')};
+}
+module.exports={suggest,aggregate,audit,identity,collect,rollup};

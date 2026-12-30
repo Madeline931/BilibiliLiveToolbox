@@ -11,7 +11,7 @@ function workerMain(){
     const send=msg=>{if(process.connected)process.send(msg,()=>{})};
     process.once('message',async job=>{
         try{
-            const result=await run(job,(stage,percent)=>send({stage,percent}));
+            const result=job.action==='index'?await require('./search.cjs').build(job.source,(stage,percent)=>send({stage,percent}),job.restart):await run(job,(stage,percent)=>send({stage,percent}));
             send({result});
         }catch(err){send({error:err.message});process.exitCode=1}
         finally{if(process.connected)process.disconnect()}
@@ -21,11 +21,11 @@ function maintenance(dataDir){
     const source=join(dataDir,'archive.sqlite'),dir=join(dataDir,'archive-backups');
     let task={state:'idle'},child,closed=false;
     function status(){return {task,dir,backups:available(dir)}}
-    function start(action,file,onFinish){
+    function start(action,file,onFinish,policy){
         if(closed)throw Error('归档服务已关闭');
         if(child)throw Object.assign(Error('归档任务正在进行'),{status:409});
-        if(!['backup','check','rehearse'].includes(action))throw Object.assign(Error('无效的操作'),{status:400});
-        if(action!=='backup'){
+        if(!['backup','check','rehearse','index'].includes(action))throw Object.assign(Error('无效的操作'),{status:400});
+        if(action!=='backup'&&action!=='index'){
             try{select(dir,file)}catch{throw Object.assign(Error('请选择已有备份'),{status:400})}
         }
         const args=isSea()?['--archive-task']:[join(__dirname,'main.cjs'),'--archive-task'];
@@ -47,10 +47,10 @@ function maintenance(dataDir){
             child=null;
             onFinish?.(task);
         });
-        proc.send({source,dir,action,file:task.file},err=>{if(err)answer={error:err.message}});
+        proc.send({source,dir,action,policy,restart:action==='index'&&file===true,file:task.file},err=>{if(err)answer={error:err.message}});
         return status();
     }
-    return {status,start,close(){
+    return {status,start,current:()=>task,close(){
         closed=true;
         if(child){
             const proc=child;child=null;

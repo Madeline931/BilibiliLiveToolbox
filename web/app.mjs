@@ -16,7 +16,7 @@ const labels = {
     autoLikeEnabled: '网页自动点赞', likeClickDelayMinRange: '点赞最短间隔（毫秒）',
     likeClickDelayMaxRange: '点赞最长间隔（毫秒）', onlyLikeFollow: '仅点赞已关注主播',
     maxLikeNumber: '每主播每日点赞上限', showLikeAnimation: '显示点赞动画',
-    showLikeCountText: '显示点赞数量', liveRecordsEnabled: '记录礼物与 SC',
+    showLikeCountText: '显示点赞数量', liveRecordsEnabled: '记录礼物与SC',
     ignoreFreeGifts: '忽略免费礼物', emoteEnabled: '网页表情增强',
     hideLocked: '隐藏锁定表情', emoteDebug: '表情调试日志', eventReminderEnabled: '直播活动提醒',
     eventFreeOnly: '仅提醒免费活动', eventTitleFlash: '活动提醒时闪烁标题', themeMode: '界面主题'
@@ -96,8 +96,8 @@ function amountTier(row) {
 }
 function fillAmounts(target, kind) {
     const values = kind === 'sc'
-        ? [['0:50','¥50 以下'],['50:100','¥50–99.99'],['100:500','¥100–499.99'],['500:1000','¥500–999.99'],['1000:2000','¥1000–1999.99'],['2000:','¥2000 起']]
-        : [['free','免费'],['0.001:10','¥10 以下'],['10:50','¥10–49.99'],['50:200','¥50–199.99'],['200:1000','¥200–999.99'],['1000:','¥1000 起']];
+        ? [['0:50','¥50以下'],['50:100','¥50–99.99'],['100:500','¥100–499.99'],['500:1000','¥500–999.99'],['1000:2000','¥1000–1999.99'],['2000:','¥2000起']]
+        : [['free','免费'],['0.001:10','¥10以下'],['10:50','¥10–49.99'],['50:200','¥50–199.99'],['200:1000','¥200–999.99'],['1000:','¥1000起']];
     $(target).replaceChildren(opt('', '全部金额'), ...values.map(([value, label]) => opt(value, label)),opt('custom','自定义金额'));
     const custom=$(target.replace('-amount','-custom'));if(custom)custom.hidden=true;
 }
@@ -125,6 +125,7 @@ function rowCard(row, canDelete=false) {
     if (guardLabels[row.guardLevel]) header.append(node('span', { class: 'rec-pill ' + guardTier(row.guardLevel) }, guardLabels[row.guardLevel]));
     if (!chat && row.price != null) header.append(node('strong', { class: 'price' }, money.format(row.price)));
     header.append(node('time', { title: when(row.time) }, timeOnly(row.time)));
+    if(canDelete&&state.scene&&row.sceneId===state.scene&&state.scene!=='unassigned')header.append(node('button',{onClick:()=>editMark({at:row.time,label:row.text?.slice(0,200)})},'书签'));
     if(canDelete)header.append(node('button',{type:'button',class:'delete-row','aria-label':'删除此条记录',title:'删除此条记录',onClick:event=>{
         event.stopPropagation();void openDeletion({scope:chat?'chat':'record',room:row.room,targetKey:row.key}).catch(fail);
     }},'×'));
@@ -176,21 +177,33 @@ function feed(target, rows, message, mode='replace', scope='') {
         const fingerprint=JSON.stringify(row);
         let entry=old.nodes.get(row.key);
         if(!entry||entry.fingerprint!==fingerprint){
-            const card=rowCard(row,!live&&state.local===true);card.dataset.key=row.key;
+            const card=rowCard(row,!live&&state.local===true&&!state.preview);card.dataset.key=row.key;
             if(entry){if(cursor===entry.el)cursor=card;entry.el.replaceWith(card);}
             entry={el:card,fingerprint};old.nodes.set(row.key,entry);
         }
         if(entry.el===cursor)cursor=cursor.nextElementSibling;
         else el.insertBefore(entry.el,cursor);
     }
-    if(!merged.length)el.append(blank(message));
+    if(target==='archive-feed'){
+ let prev,count=0;
+ for(const row of merged){
+  const card=old.nodes.get(row.key).el;
+  card.querySelector('.repeat')?.remove();
+  const same=$('collapse-repeat').checked&&!row.kind&&row.text&&prev?.text===row.text&&prev.sceneId===row.sceneId&&prev.room===row.room;
+  card.hidden=!!same;
+  if(!same){prev=row;count=1;continue}
+  const first=old.nodes.get(prev.key).el;
+  first.querySelector('.repeat')?.remove();first.append(node('strong',{class:'repeat'},' ×'+(++count)));
+ }
+}
+ if(!merged.length)el.append(blank(message));
     old.rows=merged;feedStates.set(target,old);
     if(live&&(near||!topKey)){if(added&&topKey)el.scrollTo({top:el.scrollHeight,behavior:'smooth'});else el.scrollTop=el.scrollHeight;old.unseen=0;}
     else if(topKey&&old.nodes.has(topKey)){const anchor=old.nodes.get(topKey).el;el.scrollTop+=anchor.getBoundingClientRect().top-offset;}
     else el.scrollTop=scroll;
     if(live&&!near&&topKey)old.unseen+=added;
     const jump=$(target+'-jump');
-    if(jump){jump.hidden=!old.unseen;jump.textContent='↓ 有 '+old.unseen+' 条新消息 / 回到底部';}
+    if(jump){jump.hidden=!old.unseen;jump.textContent='↓ 有'+old.unseen+'条新消息 / 回到底部';}
 }
 for(const target of ['live-chats','live-records']){
     const el=$(target),jump=$(target+'-jump');
@@ -201,7 +214,7 @@ for(const target of ['live-chats','live-records']){
 
 function showAccount() {
     const account = state.account?.account;
-    $('account-open').textContent = account ? account.name : 'B 站账号';
+    $('account-open').textContent = account ? account.name : 'B站账号';
     $('account-logout').hidden = !state.account?.saved;
     const status = $('account-status');
     status.replaceChildren();
@@ -224,7 +237,7 @@ async function bootstrap() {
     if ($('token-dialog').open) $('token-dialog').close();
     $('account-open').hidden = $('account-settings').hidden = $('lan-toggle').disabled = !data.local;
     $('browser-open').hidden = !data.local;
-    $('archive-tools').hidden=!data.local;
+    $('archive-tools').hidden=$('room-form').hidden=!data.local||data.preview;
     if(state.tab==='settings'&&data.local)void archivePanel();
     t('pair-address', 'http://127.0.0.1:' + data.network.port);
     $('browser-open').href='http://127.0.0.1:'+data.network.port+'/';
@@ -243,13 +256,14 @@ async function bootstrap() {
     renderAutostart();
     renderDictionary();
     renderNetwork(data.network);
+    if(!state.local)for(const e of selectAll('#dictionary input,#dictionary textarea,#dictionary button'))e.disabled=true;
     scheduleRefresh(0);
     if (!socket || socket.readyState >= 2) void connectEvents();
 }
 
 function roomLabel(room) {
     const item = state.rooms.find(entry => entry.room === room);
-    return item ? (item.anchorName || item.title || '房间 ' + room) + ' · ' + room : '房间 ' + room;
+    return item ? (item.anchorName || item.title || '房间' + room) + ' · ' + room : '房间' + room;
 }
 function renderRooms() {
     const list = $('room-list');
@@ -272,13 +286,13 @@ function renderRooms() {
                 void loadScenes().catch(fail);
             } else chooseTab('live');
         } }, node('span', { class: 'dot' + cls }), item.anchorName || item.room);
-        const edit = node('div', { class: 'room-controls' },
+        const edit = !state.local||state.preview?null:node('div', { class: 'room-controls' },
             node('button', { 'aria-label': item.enabled ? '暂停房间' : '恢复房间', title: item.enabled ? '暂停房间' : '恢复房间', onClick: () =>
                 void api('/api/rooms/' + item.room, { method: 'PATCH', body: { enabled: !item.enabled } }).then(refreshRooms).catch(fail) }, item.enabled ? 'Ⅱ' : '▶'),
             node('button', { 'aria-label': '移出监测列表', title: '移出监测列表，保留历史', onClick: () =>
                 void api('/api/rooms/' + item.room, { method: 'DELETE' }).then(refreshRooms).catch(fail) }, '×'));
         return node('div', { class: 'room' + (state.room === item.room ? ' selected' : '') },
-            title, item.watched===false?node('button',{class:'subtle',onClick:()=>void api('/api/rooms',{method:'POST',body:{room:item.room}}).then(refreshRooms).catch(fail)},'监测'):edit, node('small', { class: 'room-caption', title: item.error || item.title }, item.room + ' · ' + phase));
+            title, !state.local||state.preview?null:item.watched===false?node('button',{class:'subtle',onClick:()=>void api('/api/rooms',{method:'POST',body:{room:item.room}}).then(refreshRooms).catch(fail)},'监测'):edit, node('small', { class: 'room-caption', title: item.error || item.title }, item.room + ' · ' + phase));
     });
     list.replaceChildren(...(cards.length ? cards : [blank('添加要监测的直播间。')]));
     const known = [...new Set([...state.rooms.map(item => item.room), ...state.archiveRooms])];
@@ -296,9 +310,10 @@ function liveScope() {
     const notes = [];
     if (room) {
         notes.push(roomLabel(room.room), room.phase);
-        if (room.verifying?.pendingEvents > 0) notes.push('待归属 ' + room.verifying.pendingEvents + ' 条');
-        if (room.writeHealth?.persistenceFailed) notes.push('写入与备用落盘均失败，可能已丢失 ' + (room.writeHealth.dropped || 0) + ' 条');
-        else if (room.writeHealth?.failures > 0 && (room.writeHealth.pending + room.writeHealth.spilled) > 0) notes.push('待落盘 ' + (room.writeHealth.pending + room.writeHealth.spilled) + ' 条');
+        if(room.live&&room.metrics)notes.push('在线'+(room.metrics.online??'—')+' · 高能'+(room.metrics.onlineRank??'—')+' · 看过'+(room.metrics.watched??'—')+' · 赞'+(room.metrics.likeCount??'—'));
+        if (room.verifying?.pendingEvents > 0) notes.push('待归属' + room.verifying.pendingEvents + '条');
+        if (room.writeHealth?.persistenceFailed) notes.push('写入与备用落盘均失败，可能已丢失' + (room.writeHealth.dropped || 0) + '条');
+        else if (room.writeHealth?.failures > 0 && (room.writeHealth.pending + room.writeHealth.spilled) > 0) notes.push('待落盘' + (room.writeHealth.pending + room.writeHealth.spilled) + '条');
         if (room.error) notes.push(room.error);
     }
     $('live-scope').replaceChildren(node('h2', {}, room ? room.title || roomLabel(room.room) : '未选择监测房间'),
@@ -317,6 +332,7 @@ async function deltaPage(table,params,reset,epoch){
     return {items,overflow:data.overflow};
 }
 async function refreshLive(force = false) {
+    if($('wall-mode').value==='wall')return;
     const room = liveScope();
     if (state.paused && !force) return;
     const epoch = ++state.liveEpoch;
@@ -362,7 +378,7 @@ async function loadCalendar(){
     if(epoch!==monthEpoch||room!==state.historyRoom)return;
     const max=Math.max(1,...days.map(x=>x.chats));
     const tiles=days.map((d,i)=>{
-        const desc=d.day+' · '+d.chats+' 条 · '+money.format(d.yuan);
+        const desc=d.day+' · '+d.chats+'条 · '+money.format(d.yuan);
         const button=node('button',{title:desc,'aria-label':desc,onClick:()=>{
             const options=d.ids.map(id=>state.historyScenes.find(s=>s.id===id)).filter(Boolean);
             $('day-scenes').replaceChildren(node('span',{},desc),...options.map(s=>node('button',{onClick:()=>{
@@ -382,31 +398,61 @@ async function loadReplay(){
     const enabled=room&&scene&&scene!=='unassigned';
     $('replay-panel').hidden=!enabled;
     for(const id of ['bin-focus','highlights','recap-events','replay-strip','recap-meta'])$(id).replaceChildren();
+    $('bookmark-add').disabled=$('cue-open').disabled=true;
     if(!enabled)return;
     const d=await api(url('/api/replay',{room,scene,minutes:$('recap-step').value}));
     if(epoch!==replayEpoch||state.scene!==scene||room!==state.historyRoom)return;
     const maxC=Math.max(1,...d.bins.map(x=>x.chats)),maxY=Math.max(.0001,...d.bins.map(x=>x.yuan));
-    const desc=b=>beijing(b.at)+' — '+beijing(b.to)+' · '+b.chats+' 条弹幕 · 发言 '+b.speakers+' 人（缺 UID 按昵称估计） · '+money.format(b.yuan)+' · 采集空档 '+(b.gapMs/1000)+' 秒';
+    const desc=b=>beijing(b.at)+' — '+beijing(b.to)+' · '+b.chats+'条弹幕 · 发言'+b.speakers+'人（缺UID按昵称估计） · '+money.format(b.yuan)+' · 采集空档'+(b.gapMs/1000)+'秒';
     const bar=value=>{const n=node('i');n.style.height=value*100+'%';return n};
-    t('recap-meta',d.step/60000+' 分钟一格 · 粉色弹幕、蓝色营收分别按峰值缩放 · 黄线空档、红线停播 · 点柱查看明细。开播前 '+d.early+' 条未绘入。');
-    const bins=d.bins.map(b=>{
-        const title=desc(b),btn=node('button',{class:'bin'+(b.offlineMs?' off':b.gapMs?' gap':''),title,'aria-label':title,onClick:()=>jumpBin(b,b.chats?'chats':'records').catch(fail)},bar(b.chats/maxC),bar(b.yuan/maxY));
-        for(const event of ['mouseenter','focus'])btn.addEventListener(event,()=>t('bin-focus',title));
+    t('recap-meta',d.step/60000+'分钟一格 · 粉色弹幕、蓝色营收分别按峰值缩放 · 黄线空档、红线停播 · 点柱查看明细。开播前'+d.early+'条未绘入。');
+    state.replay=d;
+    $('bookmark-add').disabled=$('cue-open').disabled=false;
+ if(state.focusScene!==scene){state.focusScene=scene;state.focusAt=d.from}
+ if(typeof notebook==='function')void notebook(room,scene,d).catch(fail);
+ const axis=$('pulse-axis').value,peak=Math.max(1,...d.bins.map(b=>b[axis]||0));
+ const line=$('pulse-line');line.replaceChildren();
+ if(axis){
+   const svg=svgEl('svg',{class:'trend-svg',viewBox:'0 0 840 155',role:'img','aria-label':'分时曲线'});
+   let path='',start=true;
+   for(const [i,b] of d.bins.entries()){
+    if(b[axis]==null){start=true;continue}
+    const x=12+815*i/Math.max(1,d.bins.length-1),y=135-118*b[axis]/peak;
+    path+=(start?'M':'L')+x+','+y;start=false;
+    if(d.bins.length<=300)svg.append(svgEl('circle',{cx:x,cy:y,r:3,fill:'var(--blue)'},svgEl('title',{},beijing(b.at)+' · '+b[axis])));
+   }
+   svg.append(svgEl('path',{d:path,fill:'none',stroke:'var(--blue)','stroke-width':2}));
+   if(path)line.replaceChildren(svg);
+   t('recap-meta',d.step/60000+'分钟一格 · '+(path?'峰值'+Math.max(...d.bins.map(b=>b[axis]||0)):'暂无快照')+' · 缺数据处断开');
+ }
+ const pins=new Map();
+ for(const e of [...d.events,...d.bookmarks.map(m=>({...m,title:m.label,group:'mark'}))]){
+  const i=Math.floor((e.at-d.from)/d.step);
+  if(!pins.has(i))pins.set(i,[]);
+  pins.get(i).push(e);
+ }
+ const bins=d.bins.map((b,i)=>{
+        const marks=pins.get(i)||[];
+   const title=desc(b)+(axis?' · '+(b[axis]??'—'):'')+marks.map(e=>' · '+(e.title||e.type)).join(''),btn=node('button',{class:'bin'+(b.offlineMs?' off':b.gapMs?' gap':''),title,'aria-label':title,onClick:()=>{state.focusAt=b.at;return jumpBin(b,b.chats?'chats':'records').catch(fail)}},bar(axis?(b[axis]||0)/peak:b.chats/maxC),bar(axis?0:b.yuan/maxY));
+   if(marks.length)btn.setAttribute('data-pin',marks.some(e=>e.group==='mark')?'mark':marks.find(e=>e.group)?.group||'state');
+        for(const event of ['mouseenter','focus'])btn.addEventListener(event,()=>{state.focusAt=b.at;t('bin-focus',title)});
         return btn;
     });
     $('replay-strip').replaceChildren(...bins);
     t('bin-focus',desc(d.bins[0]));
     $('highlights').replaceChildren(node('strong',{},'局部峰值'),...d.peaks.map(({i,metric})=>{
         const b=d.bins[i],chat=metric==='chats';
-        return node('button',{title:desc(b),onClick:()=>jumpBin(b,chat?'chats':'records').catch(fail)},beijing(b.at).split(' ').at(-1)+' · '+(chat?b.chats+' 条':money.format(b.yuan)));
+        return node('button',{title:desc(b),onClick:()=>jumpBin(b,chat?'chats':'records').catch(fail)},beijing(b.at).split(' ').at(-1)+' · '+(chat?b.chats+'条':money.format(b.yuan)));
     }));
     const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
     const intervals=(name,list)=>analysisCard(name+' · '+list.length,
         ...list.map(([a,b])=>analysisLine(beijing(a)+' — '+beijing(b),durationLabel(b-a), (b-a)/(d.stop-d.from))));
     $('recap-events').replaceChildren(analysisGrid(intervals('采集空档',d.gaps),intervals('停播',d.offline)),
-        analysisCard('场次事件 · '+d.events.length,...d.events.map(e=>analysisLine(beijing(e.at)+(e.observed?'（观察时间）':''),types[e.type]||e.type))));
+        analysisCard('场次事件 · '+d.events.length,...d.events.filter(e=>!$('moment-filter').value||$('moment-filter').value===(e.group||'state')).map(e=>analysisLine(beijing(e.at)+(e.observed?'（观察时间）':''),(e.title||types[e.type]||e.type)+' '+(e.detail||'')))));
 }
 action('recap-month',loadCalendar,'change');
+action('moment-filter',loadReplay,'change');
+action('pulse-axis',loadReplay,'change');
 action('recap-step',loadReplay,'change');
 function sceneLabel(scene){
     const fmt=(v,date=true)=>{const d=new Date(v);const pad=n=>String(n).padStart(2,'0');return (date?d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+' ':'')+timeOnly(v);};
@@ -414,7 +460,7 @@ function sceneLabel(scene){
     const st=scene.sceneState||(scene.endedAt>0?'ENDED':scene.inferredAt>0?'INFERRED_ENDED':scene.lastLiveAt>0?'LIVE':'UNKNOWN');
     const active=st==='LIVE'&&(state.rooms.some(r=>r.sceneId===scene.id&&r.live)||(!scene.endedAt&&Date.now()-(scene.coverage?.at(-1)?.[1]||0)<=60000));
     const end=st==='ENDED'&&scene.endedAt?fmt(scene.endedAt,!sameDay(scene.endedAt))
-        :st==='INFERRED_ENDED'?(scene.estimatedEndedAt?'推断结束 '+fmt(scene.estimatedEndedAt,!sameDay(scene.estimatedEndedAt)):'推断结束')
+        :st==='INFERRED_ENDED'?(scene.estimatedEndedAt?'推断结束'+fmt(scene.estimatedEndedAt,!sameDay(scene.estimatedEndedAt)):'推断结束')
         :st==='UNKNOWN'?'状态待核实'
         :active?'直播中':'结束时间未记录（待核实）';
     return fmt(scene.startedAt)+' ~ '+end+' · '+(scene.title||'直播场次');
@@ -457,27 +503,33 @@ function lookupRank(rank, stats, scopeKey) {
 function renderRevenue(target,data,history=false){
     const r=data?.records||{},n=v=>formatter.format(v||0),yuan=v=>money.format(v||0);
     const cards=[
-        ['弹幕数量',n(data?.total),history?'发言 '+n(data?.uniqueUsers)+' · 大航海弹幕 '+n(data?.guards)+' · 末分钟 '+n(data?.rate):'大航海弹幕 '+n(data?.guards)],
-        ['礼物营收',yuan(r.giftYuan),n(r.gifts)+' 条礼物'],
-        ['大航海营收',yuan(r.guardYuan),n(r.guards)+' 开通人次'],
-        ['SC 营收',yuan(r.scYuan),n(r.sc)+' 条 SC'],
-        ['总营收',yuan(r.totalYuan),n((r.gifts||0)+(r.guards||0)+(r.sc||0))+' 条营收记录']
+        ['弹幕数量',n(data?.total),history?'发言'+n(data?.uniqueUsers)+' · 大航海弹幕'+n(data?.guards)+' · 末分钟'+n(data?.rate):'大航海弹幕'+n(data?.guards)],
+        ['礼物营收',yuan(r.giftYuan),n(r.gifts)+'条礼物'],
+        ['大航海营收',yuan(r.guardYuan),n(r.guards)+'开通人次'],
+        ['SC营收',yuan(r.scYuan),n(r.sc)+'条SC'],
+        ['总营收',yuan(r.totalYuan),n((r.gifts||0)+(r.guards||0)+(r.sc||0))+'条营收记录']
     ];
     $(target).replaceChildren(...cards.map(([label,value,sub],i)=>node('article',{class:'glass kpi'+(i===4?' total-kpi':'')},node('small',{},label),node('b',{},value),node('small',{class:'kpi-sub'},sub))));
 }
 function renderStats(data, scopeKey) {
     renderRevenue('kpis',data,true);
-    const rankNote=data.truncated?' · 榜单仅统计最新 '+formatter.format(data.sampleLimit||300000)+' 条弹幕（已达样本上限，全场总数未截断）'
-        :(data.cachedLive&&data.updatedAt?' · 更新于 '+timeOnly(data.updatedAt):'');
-    t('chart-meta','礼物 '+data.records.gifts+' · 大航海 '+data.records.guards+' · SC '+data.records.sc+' · 总营收 '+money.format(data.records.totalYuan)+rankNote);
+    const chips=[
+        node('span',{class:'meta-chip'},'礼物'+formatter.format(data.records.gifts||0)),
+        node('span',{class:'meta-chip'},'大航海'+formatter.format(data.records.guards||0)),
+        node('span',{class:'meta-chip'},'SC'+formatter.format(data.records.sc||0)),
+        node('span',{class:'meta-chip accent'},'总营收'+money.format(data.records.totalYuan||0))
+    ];
+    if(data.truncated)chips.push(node('span',{class:'meta-chip warn',title:'榜单仅统计最新'+formatter.format(data.sampleLimit||300000)+'条弹幕（已达样本上限，全场总数未截断）'},'榜单上限'+formatter.format(data.sampleLimit||300000)+'条'));
+    else if(data.cachedLive&&data.updatedAt)chips.push(node('span',{class:'meta-chip'},'更新于'+timeOnly(data.updatedAt)));
+    $('chart-meta').replaceChildren(...chips);
     const peak = Math.max(1, ...data.bins.map(bin => bin.count));
     $('trend').replaceChildren(...data.bins.map(bin => {
         const when = timeOnly(bin.at);
         const fill = node('div', { class: 'bar-fill' }, node('span', { class: 'bar-count' }, String(bin.count)));
         fill.style.setProperty('--height', Math.max(3, (bin.count / peak) * 80) + '%');
-        return node('div', { class: 'bar', title: when + ' · ' + bin.count + ' 条' }, node('div', { class: 'bar-track' }, fill), when);
+        return node('div', { class: 'bar', title: when + ' · ' + bin.count + '条' }, node('div', { class: 'bar-track' }, fill), when);
     }));
-    $('trend').setAttribute('aria-label', data.bins.map(bin => timeOnly(bin.at) + ' ' + bin.count + ' 条').join('，'));
+    $('trend').setAttribute('aria-label', data.bins.map(bin => timeOnly(bin.at) + ' ' + bin.count + '条').join('，'));
     const rankList = (items, isEmoji) => items.length ? items.map((item, index) => node('button',
         { class: 'rank-row', title:isEmoji?(item.fullName||item.rawName||item.name):undefined, onClick: () => lookupRank(isEmoji ? 'e:' + item.key : 'w:' + item.word, data, scopeKey) },
         node('span', { class: 'rank-number' }, String(index + 1)), isEmoji ? image(item) : null,
@@ -487,12 +539,12 @@ function renderStats(data, scopeKey) {
     const scene = data.coverage;
     $('scene-details').hidden = !scene;
     if (scene) {
-        t('coverage', '开播 ' + when(scene.startedAt) + ' · 采集覆盖 ' + (scene.ratio * 100).toFixed(1) + '%');
+        t('coverage', '开播' + when(scene.startedAt) + ' · 采集覆盖' + (scene.ratio * 100).toFixed(1) + '%');
         $('title-history').replaceChildren(...(scene.titleHistory||[]).map((item,i)=>node('li',{},(i?'标题变更':'初始记录标题')+'（'+when(item.at)+'） '+item.title)));
         const period=([a,b])=>when(a)+'–'+when(b);
         $('coverage-gaps').replaceChildren(...(scene.initial?[node('li',{class:'coverage-chip gap'},'开播后尚未开始采集（'+period(scene.initial)+'）')]:[]),
-            ...(scene.coverage||[]).map(r=>node('li',{class:'coverage-chip ok'},'已采集时段 '+period(r))),
-            ...scene.gaps.map(r=>node('li',{class:'coverage-chip gap'},'中途采集断开/缺失 '+period(r))));
+            ...(scene.coverage||[]).map(r=>node('li',{class:'coverage-chip ok'},'已采集时段'+period(r))),
+            ...scene.gaps.map(r=>node('li',{class:'coverage-chip gap'},'中途采集断开/缺失'+period(r))));
     } else t('coverage', '选择单场直播可查看采集覆盖率与标题历史。');
 }
 async function refreshHistory(updateFeed=true) {
@@ -505,15 +557,15 @@ async function refreshHistory(updateFeed=true) {
     renderStats(data, JSON.stringify(params));
     if(updateFeed)await loadArchive();
 }
-function archiveFilters() {
+function archiveFilters(forcedKind = null) {
     const params = historyParams();
-    const kind = $('history-kind').value;
+    const kind = forcedKind || $('history-kind').value;
     let { from, to } = params;
     if (state.rank && JSON.stringify(params) === state.rankBounds[2]) {
         from = state.rankBounds[0] || from;
         to = state.rankBounds[1] || to;
     }
-    return { ...params, from, to, q: $('history-q').value.trim(), kind,
+    return { ...params, from, to, ...(kind==='chats'?{advanced:1,regex:$('regex').checked?1:'',medal:$('medal').value.trim(),level:$('level').value,guard:$('history-guard').value,emoji:$('emoji-only').checked?1:0}:{}), q: $('history-q').value.trim(), kind,
         ...limits('history'), rank: state.rank };
 }
 async function pagedFeed(prefix,target,path,args,epoch,mode,message){
@@ -528,7 +580,13 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
     if(later){const cursor=state[prefix+'Later']||(edge?[edge.time,edge.key]:null);if(cursor){params.after=cursor[0];params.afterKey=cursor[1];}}
     const data=await api(url(path,params));
     if(epoch!==state[prefix+'Epoch'])return;
-    const scope=JSON.stringify([args,state[prefix+'Order']]);
+    if(prefix==='archive'&&data.searchEngine){
+        const badge=$('engine');
+        badge.className='engine-badge'+(args.regex?' regex':data.searchEngine==='fts5'?' fts':'');
+        badge.title=args.regex?'每页至多1000条候选，单字段前1024字，限时100 ms':data.searchEngine==='fts5'?'已命中SQLite FTS5全文索引':'按索引范围顺序扫描';
+        badge.textContent=args.regex?'正则模式(限时100 ms)':data.searchEngine==='fts5'?'FTS5全文索引':'普通扫描';
+    }
+ const scope=JSON.stringify([args,state[prefix+'Order']]);
     const emptyMsg=!data.items.length&&data.next?(later?'当前扫描窗口内暂无匹配，点击「加载更晚」继续搜索。':'当前扫描窗口内暂无匹配，点击「加载更早」继续搜索。'):message;
     feed(target,data.items,emptyMsg,mode?'merge':'replace',scope);
     if(!mode||earlier){state[prefix+'Earlier']=data.next;$(prefix+'-more').hidden=!data.next;}
@@ -542,7 +600,7 @@ async function loadArchive(mode='') {
     return pagedFeed('archive','archive-feed',chats?'/api/chats':'/api/records',{...args,kind:['chats','records'].includes(args.kind)?'':args.kind},epoch,mode,'当前筛选条件下暂无归档。');
 }
 async function download(type) {
-    const params = archiveFilters();
+    const params = archiveFilters(type === 'chats' ? 'chats' : null);
     if (type === 'chats') { delete params.min; delete params.max; }
     if (params.kind === 'chats' || params.kind === 'records') delete params.kind;
     const blob = await api(url('/api/export', { ...params, type }), { binary: true });
@@ -550,15 +608,16 @@ async function download(type) {
     const anchor = node('a', { href: path, download: 'B站-' + (type === 'chats' ? '弹幕' : '礼物与SC') + '-' + (params.room || '全部房间') + '.csv' });
     document.body.append(anchor); anchor.click(); anchor.remove();
     setTimeout(() => URL.revokeObjectURL(path), 1500);
-    notice('CSV 已生成');
+    notice('CSV已生成');
 }
 function updateDeleteAvailability(){
     $('manage-scene').hidden=!(state.local&&state.historyRoom);
+    if(state.preview)$('manage-scene').hidden=true;
     t('manage-scene',state.scene?'管理/删除本场数据':'删除该房间全部归档');
 }
 let deleteSpec=null,deletePreview=null,deleteEpoch=0,deleteBusy=false;
 const numberOfDeleted=counts=>Object.values(counts||{}).reduce((sum,value)=>sum+Number(value||0),0);
-function deleteCounts(counts){return '弹幕 '+formatter.format(counts.chats||0)+' 条 · 礼物 '+formatter.format(counts.gifts||0)+' 条 · 大航海 '+formatter.format(counts.guards||0)+' 条 · SC '+formatter.format(counts.sc||0)+' 条'+(counts.scenes?' · 场次 '+counts.scenes+' 条':'');}
+function deleteCounts(counts){return '弹幕'+formatter.format(counts.chats||0)+'条 · 礼物'+formatter.format(counts.gifts||0)+'条 · 大航海'+formatter.format(counts.guards||0)+'条 · SC '+formatter.format(counts.sc||0)+'条'+(counts.scenes?' · 场次'+counts.scenes+'条':'');}
 async function previewDeletion(){
     const epoch=++deleteEpoch;
     deletePreview=null;$('delete-confirm').disabled=true;
@@ -569,11 +628,11 @@ async function previewDeletion(){
         if(epoch!==deleteEpoch||!$('delete-dialog').open)return;
         deletePreview=p;
         const target=[p.anchorName,p.room].filter(Boolean).join(' · ');
-        const scene=p.scope==='room'?'全部历史场次与未归入数据':p.scene?when(p.scene.startedAt)+' — '+(p.scene.endedAt?when(p.scene.endedAt):'未记录结束')+' · '+(p.scene.title||'直播场次'):p.sceneId==='unassigned'?'未归入场次':'场次 '+p.sceneId;
+        const scene=p.scope==='room'?'全部历史场次与未归入数据':p.scene?when(p.scene.startedAt)+' — '+(p.scene.endedAt?when(p.scene.endedAt):'未记录结束')+' · '+(p.scene.title||'直播场次'):p.sceneId==='unassigned'?'未归入场次':'场次'+p.sceneId;
         const item=p.row?(' · '+(p.row.user||'未知用户')+' · '+when(p.row.time)+' · '+String(p.row.text||'').slice(0,220)):'';
         t('delete-target',target+' · '+scene+item);
         const roomNote=p.scope==='room'?' 不影响该房间未来新开播的正常采集。'+(p.kind!=='all'?' 整房分类清理会屏蔽已有场次该类别的后续数据，直播中请改用单场分类清空。':'')+(p.watched?' 该房间仍在左侧监测列表中，如需彻底移出下拉框请同时从监测列表移除。':''):'';
-        t('delete-counts','将永久删除 '+deleteCounts(p.counts)+'，并同步移除已配对的脚本猫归档。'+roomNote);
+        t('delete-counts','将永久删除'+deleteCounts(p.counts)+'，并同步移除已配对的脚本猫归档。'+roomNote);
         $('delete-confirm').disabled=!numberOfDeleted(p.counts);
     }catch(error){if(epoch===deleteEpoch){t('delete-counts',error.message);$('delete-confirm').disabled=true;}}
 }
@@ -582,7 +641,7 @@ async function openDeletion(spec){
     deleteSpec=spec;deletePreview=null;
     const bulk=['scene','room'].includes(spec.scope),whole=spec.scope==='room';
     $('delete-scope-options').hidden=!bulk;
-    $('delete-kind').replaceChildren(opt('chat',whole?'仅清空该房间全部弹幕':'仅清空本场弹幕'),opt('gifts',whole?'仅清空该房间全部礼物与大航海':'仅清空本场礼物与大航海'),opt('sc',whole?'仅清空该房间全部 SC':'仅清空本场 SC'),opt('all',whole?'删除全部归档（场次 + 弹幕 + 礼物/大航海 + SC）':'删除整场全部数据'));
+    $('delete-kind').replaceChildren(opt('chat',whole?'仅清空该房间全部弹幕':'仅清空本场弹幕'),opt('gifts',whole?'仅清空该房间全部礼物与大航海':'仅清空本场礼物与大航海'),opt('sc',whole?'仅清空该房间全部SC':'仅清空本场SC'),opt('all',whole?'删除全部归档（场次 + 弹幕 + 礼物/大航海 + SC）':'删除整场全部数据'));
     $('delete-kind').value=whole?'all':'chat';$('delete-backup').checked=bulk;
     t('delete-target',roomLabel(spec.room));t('delete-counts','正在核对…');
     if(!$('delete-dialog').open)$('delete-dialog').showModal();
@@ -610,10 +669,10 @@ async function confirmDeletion(){
     try{
         const result=await api('/api/history/delete/confirm',{method:'POST',body:{previewToken:deletePreview.previewToken,confirm:true,backup:$('delete-backup').checked}});
         $('delete-dialog').close();
-        notice('已删除 '+deleteCounts(result.counts)+(result.backupPath?' · 备份：'+result.backupPath:''),false,18000);
+        notice('已删除'+deleteCounts(result.counts)+(result.backupPath?' · 备份：'+result.backupPath:''),false,18000);
         if(result.backupPath){
             const name=result.backupPath.split(/[\\/]/).at(-1);
-            $('alert').append(' ',node('button',{type:'button',class:'subtle',onClick:()=>void downloadBackup(name).catch(fail)},'下载 JSON 备份'));
+            $('alert').append(' ',node('button',{type:'button',class:'subtle',onClick:()=>void downloadBackup(name).catch(fail)},'下载JSON备份'));
         }
         await refreshDeletionViews();
     }catch(error){t('delete-counts',error.message+'。可取消后重新预览。');deletePreview=null;$('delete-confirm').disabled=true;}
@@ -644,7 +703,7 @@ function renderDictionary(highlight) {
         $('keep-words').value = keep.join('\n');
         $('ignore-words').value = ignore.join('\n');
     }
-    t('dict-size', '保留 ' + keep.length + ' · 忽略 ' + ignore.length);
+    t('dict-size', '保留' + keep.length + ' · 忽略' + ignore.length);
     [keep, ignore].forEach((words, kind) => words.forEach(word => {
         const initial = getWordInitialLetter(word);
         if (!groups.has(initial)) groups.set(initial, []);
@@ -658,7 +717,7 @@ function renderDictionary(highlight) {
     const panels = alphabet.filter(letter => groups.has(letter)).map(letter => {
         const chips = groups.get(letter).map(({ word, kind }) => node('span',
             { class: 'chip' + (highlight === word ? ' highlight' : ''), title: kind ? '忽略词' : '保留词' },
-            (kind ? '− ' : '') + word,node('button',{class:'chip-delete','aria-label':'删除 '+word,onClick:()=>void saveDictionary([edited(dictKeys[kind],dictionaryWords(dictKeys[kind]).filter(w=>w!==word).join('\n'))]).catch(fail)},'×')));
+            (kind ? '− ' : '') + word,node('button',{class:'chip-delete','aria-label':'删除'+word,onClick:()=>void saveDictionary([edited(dictKeys[kind],dictionaryWords(dictKeys[kind]).filter(w=>w!==word).join('\n'))]).catch(fail)},'×')));
         return node('section', { id: 'dict-' + letter, class: 'dict-group' },
             node('h3', {}, letter), node('div', { class: 'chips' }, ...chips));
     });
@@ -687,6 +746,7 @@ function renderSettings() {
                 ...(typeof value === 'number' ? { autocomplete: 'off', min: key === 'maxLikeNumber' ? 0 : 500, max: key === 'maxLikeNumber' ? 1000 : 600000, step: 1 } : {}) });
         if (input.type === 'checkbox') input.checked = value;
         else input.value = value;
+        input.disabled=!state.local;
         input.addEventListener('change', async () => {
             const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber : input.value;
             try {
@@ -711,7 +771,7 @@ function renderAutostart(){
     const value=state.autostart||{};
     $('autostart-toggle').checked=value.enabled===true;
     $('autostart-toggle').disabled=autostartBusy||value.supported!==true;
-    t('autostart-note',value.supported===true?'登录 Windows 时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。':value.message||'未检测到桌面版 EXE，请使用桌面版开启。');
+    t('autostart-note',value.supported===true?'登录Windows时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。':value.message||'未检测到桌面版EXE，请使用桌面版开启。');
 }
 async function refreshAutostart(){
     if(!state.local||autostartBusy)return;
@@ -733,7 +793,7 @@ $('autostart-toggle').addEventListener('change',async()=>{
 function renderNetwork(network) {
     $('lan-toggle').checked = network.lan;
     t('lan-addresses', network.lan
-        ? ((network.addresses.join(' · ') || '当前未检测到 IPv4 地址') + '。请在受信任的局域网使用。')
+        ? ((network.addresses.join(' · ') || '当前未检测到IPv4地址') + '。请在受信任的局域网使用。')
         : '默认仅在本机开放面板。');
 }
 
@@ -741,14 +801,16 @@ let archiveTimer, archiveEpoch=0;
 function archiveSummary(result){
     const s=result.stats, lines=[];
     if(result.file)lines.push(result.file);
+ if(result.retention)lines.push('轮转移除'+result.retention.removed.length+'份，释放'+(result.retention.freed/1048576).toFixed(1)+' MiB');
+ if(result.covered!=null)lines.push('已覆盖'+result.covered+'条');
     if(s){
-        lines.push('场次 '+s.scenes+' · 弹幕 '+s.chats.toLocaleString('zh-CN')+' · 收费及礼物记录 '+s.records.toLocaleString('zh-CN')+' · 未归场 '+s.unassigned);
+        lines.push('场次'+s.scenes+' · 弹幕'+s.chats.toLocaleString('zh-CN')+' · 收费及礼物记录'+s.records.toLocaleString('zh-CN')+' · 未归场'+s.unassigned);
         if(s.revenue.length)lines.push(s.revenue.map(r=>({gift:'礼物',guard:'大航海',sc:'SC'}[r.kind]||r.kind)+' '+money.format(r.yuan)).join(' · '));
     }
     if(result.diagnostics){
         const d=result.diagnostics;
-        lines.push((result.alreadyMigrated?'备份已迁移，本次复核重复启动':'已在临时副本完成升级')+'，两次打开均通过 '+result.matchedTables.length+' 张表的比对。');
-        lines.push('待关注 · 未结束 '+d.unended+' 场，场次重叠 '+d.overlap+' 组，事件越界 '+d.eventsBeyondEnd+' 场，孤立场次引用 '+d.orphans+' 组。');
+        lines.push((result.alreadyMigrated?'备份已迁移，本次复核重复启动':'已在临时副本完成升级')+'，两次打开均通过'+result.matchedTables.length+'张表的比对。');
+        lines.push('待关注 · 未结束'+d.unended+'场，场次重叠'+d.overlap+'组，事件越界'+d.eventsBeyondEnd+'场，孤立场次引用'+d.orphans+'组。');
     }
     return lines.join('\n');
 }
@@ -766,8 +828,9 @@ async function archivePanel(action){
         const data=await api('/api/archive-maintenance',action?{method:'POST',body:{action,file:select.value}}:{});
         if(epoch!==archiveEpoch)return;
         const {task,dir,backups}=data, busy=task.state==='running';
-        const wanted=select.value;
-        select.replaceChildren(...backups.map(f=>opt(f.file,when(f.created)+' · '+(f.bytes/1048576).toFixed(1)+' MiB · '+f.file.slice(-19,-7))));
+        state.backupSize=backups[0]?.bytes;estimateSpace();
+ const wanted=select.value;
+        select.replaceChildren(...backups.map(f=>opt(f.file,(f.auto?'自动 · ':'手动或旧版 · ')+when(f.created)+' · '+(f.bytes/1048576).toFixed(1)+' MiB · '+f.file.slice(-19,-7))));
         if(!backups.length)select.append(opt('','尚无备份'));
         if(backups.some(f=>f.file===wanted)&&!(task.action==='backup'&&task.state==='done'))select.value=wanted;
         t('archive-location','保存目录  '+dir);
@@ -776,9 +839,9 @@ async function archivePanel(action){
         bar.classList.toggle('indeterminate',!known);
         bar.firstElementChild.style.width=(known?task.percent:35)+'%';
         if(known)bar.setAttribute('aria-valuenow',task.percent);else bar.removeAttribute('aria-valuenow');
-        const label={backup:'备份已保存，快速校验通过',check:'完整性检查通过',rehearse:'迁移演练通过'}[task.action];
+        const label={index:'索引已生成',backup:'备份已保存，快速校验通过',check:'完整性检查通过',rehearse:'迁移演练通过'}[task.action];
         t('archive-status',busy?task.stage+(typeof task.percent==='number'&&task.percent<100?' '+task.percent+'%':''):
-            task.state==='failed'?'任务失败 · '+task.error:task.state==='done'?label+' · '+(task.result.durationMs/1000).toFixed(1)+' 秒':
+            task.state==='failed'?'任务失败 · '+task.error:task.state==='done'?label+' · '+(task.result.durationMs/1000).toFixed(1)+'秒':
             backups.length?'请选择要检查的备份':'可立即创建第一份备份');
         t('archive-result',task.result?archiveSummary(task.result):'');
         archiveBusy(busy);
@@ -799,7 +862,7 @@ const metric=x=>x==null?'—':x.toLocaleString('zh-CN',{maximumFractionDigits:2}
 const durationLabel=ms=>{
     if(ms==null)return '待确定';
     const sec=Math.floor(ms/1000);
-    return (sec>=3600?Math.floor(sec/3600)+' 小时 ':'')+(sec>=60?Math.floor(sec%3600/60)+' 分 ':'')+(sec<60||sec%60?sec%60+' 秒':'');
+    return (sec>=3600?Math.floor(sec/3600)+'小时 ':'')+(sec>=60?Math.floor(sec%3600/60)+'分 ':'')+(sec<60||sec%60?sec%60+'秒':'');
 };
 function analysisMeter(fraction){
     const fill=node('i');
@@ -823,13 +886,14 @@ function deltaBadge(prevText,delta,rate,format=metric){
     const cls=rate==null?'new':delta===0?'flat':delta>0?'up':'down';
     const tag=rate==null?'新增':delta===0?'持平':(delta>0?'↑ ':'↓ ')+percent(Math.abs(rate));
     const diff=delta?'（'+(delta>0?'+':'−')+format(Math.abs(delta))+'）':'';
-    return node('span',{class:'delta-wrap'},node('span',{class:'delta-prev'},'上期 '+prevText),node('span',{class:'delta-pill '+cls},tag+diff));
+    return node('span',{class:'delta-wrap'},node('span',{class:'delta-prev'},'上期'+prevText),node('span',{class:'delta-pill '+cls},tag+diff));
 }
 function rankCard(title,rows,kind='word',origin=null){
     const max=rows[0]?.count||1;
     return analysisCard(title,rows.length?node('ol',{class:'rank-list'},...rows.map((r,i)=>{
         const speaker=kind==='speaker'||kind==='payer';
         let label=r.word||r.name||r.user||r.uid||'未命名';
+        if(!speaker&&/热词|表情/.test(title))label=node('button',{class:'user',onClick:()=>termJump(kind,r)},label);
         if(speaker)label=node('button',{class:'user',onClick:()=>showViewer(r,origin)},label+(r.uid?'':' · 昵称估计'));
         const img=kind==='emoji'?image(r,'rank-thumbnail'):null;
         if(img)img.addEventListener('error',()=>img.hidden=true);
@@ -841,16 +905,16 @@ function guardCard(d){
     return analysisCard('大航海履历',...['1','2','3','unknown'].map((k,i)=>{
         const x=d.guardBreakdown[k];
         if(i===3&&!x.orders)return null;
-        return analysisLine(['总督','提督','舰长','未分级'][i],x.orders+' 笔 · '+money.format(x.yuan),x.orders/(d.orders||1));
+        return analysisLine(['总督','提督','舰长','未分级'][i],x.orders+'笔 · '+money.format(x.yuan),x.orders/(d.orders||1));
     }));
 }
 function distribution(title,rows,labels){
     const peak=Math.max(1,...rows.map(x=>x.chats));
     return analysisCard(title,node('div',{class:'activity-bars'},...rows.map((v,i)=>{
-        const desc=labels[i]+' · '+v.chats+' 条弹幕'+(v.starts==null?'':' · 开播 '+v.starts+' 场 · '+money.format(v.yuan));
+        const desc=labels[i]+' · '+v.chats+'条弹幕'+(v.starts==null?'':' · 开播'+v.starts+'场 · '+money.format(v.yuan));
         const fill=node('i');fill.style.height=v.chats/peak*100+'%';
         return node('span',{tabindex:'0',title:desc,'aria-label':desc},node('span',{class:'activity-track'},fill),node('small',{},labels[i]));
-    })),node('details',{},node('summary',{},'逐项数据'),...rows.map((v,i)=>analysisLine(labels[i],v.chats+' 条'+(v.starts==null?'':' · '+v.starts+' 场 · '+money.format(v.yuan))))));
+    })),node('details',{},node('summary',{},'逐项数据'),...rows.map((v,i)=>analysisLine(labels[i],v.chats+'条'+(v.starts==null?'':' · '+v.starts+'场 · '+money.format(v.yuan))))));
 }
 const hourLabels=Array.from({length:24},(_,i)=>String(i).padStart(2,'0'));
 function reportTable(headers,rows,cls=''){
@@ -872,7 +936,7 @@ function trendChart(rows,selected,showValues=true){
         chats:[{key:'chats',label:'弹幕',cls:'s-pink',fmt:metric}],
         yuan:[{key:'yuan',label:'总营收',cls:'s-blue',fmt:v=>money.format(v)}],
         guard:[{key:'guard',label:'大航海金额',cls:'s-purple',fmt:v=>money.format(v)}],
-        sc:[{key:'sc',label:'SC 金额',cls:'s-coral',fmt:v=>money.format(v)}],
+        sc:[{key:'sc',label:'SC金额',cls:'s-coral',fmt:v=>money.format(v)}],
         rev:[
             {key:'yuan',label:'总营收',cls:'s-blue',fmt:v=>money.format(v)},
             {key:'guard',label:'大航海',cls:'s-purple',fmt:v=>money.format(v)},
@@ -970,7 +1034,7 @@ function trendSection(d){
             const peak=Math.max(1,...rows.map(b=>b.chats)),high=Math.max(.01,...rows.map(b=>b.yuan)),
                 orders=Math.max(1,...rows.map(b=>b.orders)),scOrders=Math.max(1,...rows.map(b=>b.scOrders||0)),
                 scPeak=Math.max(.01,...rows.map(b=>b.sc||0));
-            body.replaceChildren(reportTable(['北京时间','弹幕','大航海笔数','大航海金额','SC 笔数','SC 金额','总营收'],rows.map(v=>[
+            body.replaceChildren(reportTable(['北京时间','弹幕','大航海笔数','大航海金额','SC笔数','SC金额','总营收'],rows.map(v=>[
                 v.label,bar(v.chats,v.chats/peak),bar(v.orders,v.orders/orders),money.format(v.guard),
                 bar(v.scOrders||0,(v.scOrders||0)/scOrders),bar(money.format(v.sc||0),(v.sc||0)/scPeak),bar(money.format(v.yuan),v.yuan/high)])));
         }
@@ -1001,12 +1065,12 @@ function highlightsSection(x){
             beijing(r.time),r.room,node('span',{class:'kind-pill '+(r.kind==='sc'?'kind-sc':'kind-guard')},r.kind==='sc'?'SC':'大航海'),
             node('span',{class:'highlight-message'},r.text),r.price==null?'—':money.format(r.price)]),'highlights-table'):blank('暂无记录');
         const more=list.length>PAGE?node('div',{class:'highlight-more'},node('button',{type:'button',class:'subtle',onClick:()=>{expanded=!expanded;draw()}},
-            expanded?'收起至前 '+PAGE+' 条':'展开全部（共 '+list.length+' 条，当前显示前 '+PAGE+' 条）')):null;
+            expanded?'收起至前'+PAGE+'条':'展开全部（共'+list.length+'条，当前显示前'+PAGE+'条）')):null;
         body.replaceChildren(...[table,more].filter(Boolean));
     };
     draw();
     return node('section',{class:'glass analysis-card'},
-        node('div',{class:'card-head-inline'},node('h3',{},'大航海与 SC 记录'),bar),
+        node('div',{class:'card-head-inline'},node('h3',{},'大航海与SC记录'),bar),
         note,body);
 }
 function summaryView(d){
@@ -1016,17 +1080,18 @@ function summaryView(d){
     };
     return [
         node('div',{class:'analysis-meta-bar'},
-            node('span',{class:'meta-range'},reportStamp(d.from)+' 至 '+reportStamp(d.to-1)+' · 北京时间'+(d.current?'，截至 '+beijing(d.asOf):'')),
-            node('span',{class:'meta-pill'},'开播 '+d.starts+' 场'),
-            node('span',{class:'muted'},'对比 '+reportStamp(d.previous.from)+' 至 '+beijing(d.previous.to-1))),
+            node('span',{class:'meta-range'},reportStamp(d.from)+'至'+reportStamp(d.to-1)+' · 北京时间'+(d.current?'，截至'+beijing(d.asOf):'')),
+            node('span',{class:'meta-pill'},'开播'+d.starts+'场'),
+            node('span',{class:'muted'},'对比'+reportStamp(d.previous.from)+'至'+beijing(d.previous.to-1))),
         analysisKpis([['弹幕总数',metric(d.chats),change('chats')],['发言人数',metric(d.speakers),change('speakers')],
             ['归档营收',money.format(d.yuan),change('yuan',money.format)],['大航海笔数',d.orders,change('orders')],['直播时长',durationLabel(d.duration),change('duration',durationLabel)]],2),
-        analysisGrid(analysisCard('经营效率',analysisLine('场均时长',durationLabel(d.avgDuration)),analysisLine('每分钟弹幕',metric(d.chatsPerMin)),
+        analysisKpis([['在线峰值',d.peakOnline??'—'],['高能峰值',d.peakRank??'—'],['看过峰值',d.peakWatched??'—'],['互动率',percent(d.interactionRate)]]),
+   analysisGrid(analysisCard('经营效率',analysisLine('场均时长',durationLabel(d.avgDuration)),analysisLine('每分钟弹幕',metric(d.chatsPerMin)),
             analysisLine('每小时营收',d.yuanPerHour==null?'—':money.format(d.yuanPerHour)),analysisLine('人均发言',metric(d.chatsPerSpeaker)),
-            analysisLine('付费人数',d.payers+'（昵称估计 '+d.estimatedPayers+'）'),analysisLine('付费人数 / 发言人数',percent(d.payRate)),
-            node('small',{class:'muted'},'含未发言的付费观众。时长含 '+d.estimatedScenes+' 场估算，'+d.openScenes+' 场未确定结束。')),
+            analysisLine('付费人数',d.payers+'（昵称估计'+d.estimatedPayers+'）'),analysisLine('付费人数 / 发言人数',percent(d.payRate)),
+            node('small',{class:'muted'},'含未发言的付费观众。时长含'+d.estimatedScenes+'场估算，'+d.openScenes+'场未确定结束。')),
             analysisCard('归档营收构成',...['gift','sc','guard'].map((k,i)=>analysisLine(['礼物','SC','大航海'][i],money.format(d[k]),d[k]/(d.yuan||1))),
-                analysisLine('大航海已知 UID',d.guardUids),guardCard(d))),
+                analysisLine('大航海已知UID',d.guardUids),guardCard(d))),
         trendSection(d),
         analysisGrid(distribution('星期分布 · 弹幕',d.weekdays,[...'一二三四五六日'].map(x=>'周'+x)),distribution('时段分布 · 弹幕',d.hours,hourLabels))
     ];
@@ -1034,32 +1099,32 @@ function summaryView(d){
 function audienceView(d){
     const x=d.retention;
     const origin={period:d.period||'month',from:d.from,to:d.to,effectiveTo:d.effectiveTo||d.to,comparison:d.comparison||'natural'};
-    return [analysisCard('观众留存 · 已知 UID',analysisKpis([['首次发言',x.newViewers],['历史观众',x.oldViewers],
-        ['上期回访',x.returning,'上期 '+x.previousKnown+' 人'],['上期留存率',percent(x.rate)],['昵称估计',x.estimated,'不计入留存']],3)),
+    return [analysisCard('观众留存 · 已知UID',analysisKpis([['首次发言',x.newViewers],['历史观众',x.oldViewers],
+        ['上期回访',x.returning,'上期'+x.previousKnown+'人'],['上期留存率',percent(x.rate)],['昵称估计',x.estimated,'不计入留存']],3)),
         analysisGrid(rankCard('发言榜 · Top 10',d.speakerRank,'speaker',origin),rankCard('贡献榜 · Top 10',d.payerRank,'payer',origin))];
 }
 function contentView(d){
-    return [node('div',{class:'analysis-meta-bar'},node('span',{class:'muted'},d.partial?'已统计 '+metric(d.coveredChats)+' 条弹幕，另有 '+d.pendingScenes+' 场在后台计算，榜单将自动更新。':'本期内容统计 · '+metric(d.coveredChats)+' 条弹幕')),
+    return [node('div',{class:'analysis-meta-bar'},node('span',{class:'muted'},d.partial?'已统计'+metric(d.coveredChats)+'条弹幕，另有'+d.pendingScenes+'场在后台计算，榜单将自动更新。':'本期内容统计 · '+metric(d.coveredChats)+'条弹幕')),
         analysisGrid(rankCard('热词 · Top 10',d.wordRank),rankCard('表情 · Top 10',d.emojiRank,'emoji'))];
 }
 function viewerCard(x,matched,range=null){
     const id=x.uid?'UID '+x.uid:'仅同场昵称 · 低可信';
-    const more=matched&&x.uid?node('button',{class:'subtle',onClick:()=>showViewer(x)},'查看完整 UID 画像'):null;
-    const names=x.nameHistory.map(n=>analysisLine(n.name,reportStamp(n.first)+' 至 '+reportStamp(n.last)));
-    const note=x.contentSampled?'词频与表情仅统计最近 '+metric(x.contentSampleSize)+' 条弹幕，其余指标为全量。':'内容统计覆盖 '+metric(x.contentSampleSize)+' 条弹幕。';
-    const rangeTag=range?.from!=null?node('span',{class:'meta-pill'},'统计范围 '+reportStamp(range.from)+' 至 '+reportStamp(range.to-1)):null;
+    const more=matched&&x.uid?node('button',{class:'subtle',onClick:()=>showViewer(x)},'查看完整UID画像'):null;
+    const names=x.nameHistory.map(n=>analysisLine(n.name,reportStamp(n.first)+'至'+reportStamp(n.last)));
+    const note=x.contentSampled?'词频与表情仅统计最近'+metric(x.contentSampleSize)+'条弹幕，其余指标为全量。':'内容统计覆盖'+metric(x.contentSampleSize)+'条弹幕。';
+    const rangeTag=range?.from!=null?node('span',{class:'meta-pill'},'统计范围'+reportStamp(range.from)+'至'+reportStamp(range.to-1)):null;
     const hero=node('section',{class:'glass analysis-card viewer-hero'},
         node('div',{class:'viewer-hero-head'},
             node('div',{class:'viewer-hero-title'},
                 node('h3',{},(x.user||'未记录昵称')+' · '+id,rangeTag),
-                node('small',{class:'muted'},beijing(x.first)+' 至 '+beijing(x.last)+' · 陪伴跨度 '+x.days+' 天')),
+                node('small',{class:'muted'},beijing(x.first)+'至'+beijing(x.last)+' · 陪伴跨度'+x.days+'天')),
             more),
         x.tags.length?node('div',{class:'viewer-tags'},...x.tags.map(tag=>node('span',{class:'viewer-tag',title:tag.reason},
             node('strong',{},tag.label),node('small',{},' · '+tag.reason)))):null);
     return node('article',{class:'viewer-profile'},
         hero,
         analysisKpis([['弹幕',metric(x.chats)],['参与场次',x.participated+' / '+x.totalScenes,range?.from!=null?'所选范围场次':'从首次参与起'],['出勤率',percent(x.attendanceRate)],
-            ['场均发言',metric(x.chatsPerScene)],['消费总额',money.format(x.yuan),x.orders+' 笔大航海']],4),
+            ['场均发言',metric(x.chatsPerScene)],['消费总额',money.format(x.yuan),x.orders+'笔大航海']],4),
         analysisGrid(
             analysisCard('消费构成',...['gift','sc','guard'].map((k,i)=>analysisLine(['礼物','SC','大航海'][i],money.format(x[k]),x[k]/(x.yuan||1)))),
             guardCard(x)),
@@ -1106,14 +1171,21 @@ async function panelRequest(id,route,draw){
     const signal=beginPanel(id);loading(id);
     try{
         const result=await api(route,{signal});
-        if(!signal.aborted)$(id).replaceChildren(...draw(result));
+        if(!signal.aborted){$(id).replaceChildren(...draw(result));if(id==='viewer-result')state.viewerExport=result}
     }catch(e){if(!signal.aborted)t(id,e.message)}
+}
+function syncExport(){
+ const button=$('export-report');
+ const wait=reportTab==='period'&&(!state.periodExport?.retention||!state.periodExport?.wordRank||state.periodExport?.partial);
+ button.disabled=!!wait;
+ button.textContent=wait?'等待完整报告':'导出';
 }
 function periodParams(){
     return {period:$('report-period').value,date:$('report-date').value};
 }
 async function generateReport(){
     const room=reportScope(),params={room,...periodParams(),comparison:$('report-comparison').value||'natural'};
+    state.periodExport=null;syncExport();
     const signal=beginPanel('report-result');
     clearTimeout(pollContent);
     for(const id of ['report-result','audience-result','content-result'])$(id).replaceChildren();
@@ -1123,7 +1195,7 @@ async function generateReport(){
     try{
         d=await fetchPart('summary');
         if(signal.aborted)return;
-        $('report-result').replaceChildren(...summaryView(d));
+        $('report-result').replaceChildren(...summaryView(d));state.periodExport={...d};
     }catch(e){if(!signal.aborted)t('report-result',e.message);return}
     let staleShown=false;
     const notifyStale=()=>{
@@ -1143,7 +1215,12 @@ async function generateReport(){
                 notifyStale();
                 return;
             }
-            if(d.version!==r.version)notifyStale();
+            if(d.version!==r.version){notifyStale();state.periodExport=null}
+            else if(state.periodExport){
+             const data=Object.assign(state.periodExport,r);
+             if(data.retention&&data.wordRank&&!data.partial)data.part='full';
+         }
+            syncExport();
             $(id).replaceChildren(...draw(r));
             if(r.partial)pollContent=setTimeout(()=>load('content',contentView),2200);
         }catch(e){if(!signal.aborted)t(id,e.message)}
@@ -1156,9 +1233,9 @@ function controls(){
     $('period-controls').hidden=!period&&!(reportTab==='compare'&&roomComparison());
     $('comparison-control').hidden=$('report-go').hidden=!period;
 }
-const reportTabs=['period','compare','viewer'];
+const reportTabs=['period','compare','viewer','trend'];
 function selectReportTab(tab){
-    reportTab=tab;
+    reportTab=tab;$('export-bar').hidden=tab==='trend';syncExport();
     for(const key of reportTabs){
         const btn=$('tab-'+key);btn.setAttribute('aria-selected',String(tab===key));btn.tabIndex=tab===key?0:-1;
         $(key+'-panel').hidden=tab!==key;
@@ -1167,11 +1244,12 @@ function selectReportTab(tab){
     if(tab==='period'&&!$('report-result').children.length&&$('report-room').value)void generateReport().catch(fail);
 }
 for(const [i,key] of reportTabs.entries()){
+    $('tab-'+key).setAttribute('role','tab');
     action('tab-'+key,()=>selectReportTab(key));
     $('tab-'+key).addEventListener('keydown',e=>{
         if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
         e.preventDefault();
-        const index=e.key==='Home'?0:e.key==='End'?2:(i+(e.key==='ArrowLeft'?2:1))%3;
+        const index=e.key==='Home'?0:e.key==='End'?3:(i+(e.key==='ArrowLeft'?3:1))%4;
         selectReportTab(reportTabs[index]);$('tab-'+reportTabs[index]).focus();
     });
 }
@@ -1197,6 +1275,7 @@ function clearComparison(){
 }
 async function reportRoomChanged(){
     stopReports();clearComparison();closeSuggestions();sceneChoices=[];
+    cancelPanel('terms-result');$('terms-result').replaceChildren();
     viewerReturn=null;viewerExact=null;
     $('viewer-range').value='all';$('viewer-dates').hidden=true;
     $('viewer-from').value='';$('viewer-to').value='';
@@ -1205,13 +1284,14 @@ async function reportRoomChanged(){
     $('viewer-key').value='';$('scene-filter').value='';
     const room=$('report-room').value;
     if(!room){t('report-result','当前没有可分析的房间。');return}
-    $('compare-rooms').replaceChildren(...knownRooms().map(r=>choice(r,roomLabel(r),'房间 '+r,r===room)));
+    $('compare-rooms').replaceChildren(...knownRooms().map(r=>choice(r,roomLabel(r),'房间'+r,r===room)));
     if(reportTab==='period')void generateReport().catch(fail);
     const signal=beginPanel('scenes');
     try{
         const d=await api(url('/api/scenes',{room}),{signal});
         if(signal.aborted)return;
         sceneChoices=d.scenes;
+        if(typeof tagChoices==='function')void tagChoices(room,signal).catch(fail);
         $('compare-list').replaceChildren(...sceneChoices.map(s=>choice(s.id,s.title||'未记录标题',beijing(s.startedAt)+' · '+(s.endedAt?durationLabel(s.endedAt-s.startedAt):'结束待确定'))));
         filterScenes();updateCount();
     }catch(e){if(!signal.aborted)t('compare-list',e.message)}
@@ -1225,15 +1305,17 @@ for(const id of ['report-period','report-date','report-comparison'])action(id,()
 },'change');
 function filterScenes(){
     const needle=$('scene-filter').value.trim().toLowerCase();
+    const tag=$('tag-filter').value;
+    const ids=new Set((state.tagRows||[]).filter(x=>x.tags.includes(tag)).map(x=>x.sceneId));
     selectAll('#compare-list label').forEach((label,i)=>{
         const s=sceneChoices[i];
-        label.hidden=![s.id,s.title||'',reportStamp(s.startedAt)].join(' ').toLowerCase().includes(needle);
+        label.hidden=!!tag&&!ids.has(s.id)||![s.id,s.title||'未记录标题',reportStamp(s.startedAt)].join(' ').toLowerCase().includes(needle);
     });
 }
 function selectedBoxes(){return selectAll((roomComparison()?'#compare-rooms':'#compare-list')+' input:checked')}
 function updateCount(){
     const n=selectedBoxes().length,cap=roomComparison()?8:12;
-    t('pick-count','已选 '+n+' / '+cap+(roomComparison()?' 个房间':' 场')+(n<2?' · 至少选择 2 项':n>cap?' · 超出上限':''));
+    t('pick-count','已选'+n+' / '+cap+(roomComparison()?' 个房间':' 场')+(n<2?' · 至少选择2项':n>cap?' · 超出上限':''));
     $('compare-go').disabled=n<2||n>cap;
 }
 function pickScenes(mode){
@@ -1242,7 +1324,7 @@ function pickScenes(mode){
     const ids=new Set(eligible.slice(0,mode==='recent'?5:mode==='month'?12:0).map(s=>s.id));
     selectAll('#compare-list input').forEach(box=>box.checked=ids.has(box.value));
     clearComparison();updateCount();
-    if(mode==='month'&&eligible.length>12)t('pick-count','本月共 '+eligible.length+' 场，已选最近 12 场');
+    if(mode==='month'&&eligible.length>12)t('pick-count','本月共'+eligible.length+'场，已选最近12场');
 }
 action('scene-filter',filterScenes,'input');
 for(const mode of ['recent','month','none'])action('pick-'+mode,()=>pickScenes(mode));
@@ -1253,22 +1335,22 @@ action('compare-mode',()=>{
 function overlapMatrix(d){
     const rooms=d.rows.map(r=>r.room);
     const grid=rooms.map((room,i)=>[roomLabel(room),...rooms.map((other,j)=>{
-        if(i===j)return node('span',{class:'overlap-diag'},d.rows[i].known+' 人');
+        if(i===j)return node('span',{class:'overlap-diag'},d.rows[i].known+'人');
         const pair=d.pairs.find(p=>p.a===room&&p.b===other||p.a===other&&p.b===room);
         const share=pair.a===room?pair.shareA:pair.shareB;
-        const cell=node('div',{class:'overlap-cell'},node('strong',{},pair.count+' 人 · '+percent(share)),
-            analysisMeter(share),node('small',{},'交并比 '+percent(pair.jaccard)));
+        const cell=node('div',{class:'overlap-cell'},node('strong',{},pair.count+'人 · '+percent(share)),
+            analysisMeter(share),node('small',{},'交并比'+percent(pair.jaccard)));
         if(share>0)cell.style.setProperty('--heat',Math.min(1,Math.max(0.12,share)).toFixed(3));
         return cell;
     })]);
-    return analysisCard('共同活跃观众 · 全部交集 '+d.intersection+' 人',node('p',{class:'muted'},'仅按已知 UID 统计。百分比以行内房间的发言人数为分母，对角线为该房间人数。'),
+    return analysisCard('共同活跃观众 · 全部交集'+d.intersection+'人',node('p',{class:'muted'},'仅按已知UID统计。百分比以行内房间的发言人数为分母，对角线为该房间人数。'),
         reportTable(['房间',...rooms.map(roomLabel)],grid));
 }
 function compareView(d){
     compareData=d;
     const cross=!!d.pairs,mode=$('compare-metric').value;
     const columns=mode==='interaction'?
-        [['发言人数','speakers'],['人均弹幕','chatsPerSpeaker'],['付费人数','payers'],['付费转化率','payRate',percent],
+        [['在线峰值','peakOnline'],['高能峰值','peakRank'],['看过峰值','peakWatched'],['互动率','interactionRate',percent],['发言人数','speakers'],['人均弹幕','chatsPerSpeaker'],['付费人数','payers'],['付费转化率','payRate',percent],
          ...(cross?[['场均弹幕','chatsPerScene'],['小时弹幕','chatsPerHour']]:[['每分钟弹幕','chatsPerMin'],['分钟峰值','peakMinChats'],['采集覆盖率','coverageRatio',percent]])]:
         mode==='revenue'?[['归档营收','yuan',money.format],['小时营收','yuanPerHour',money.format],['礼物','gift',money.format],['SC','sc',money.format],
         ['大航海','guard',money.format],['总督','tier1'],['提督','tier2'],['舰长','tier3']]:
@@ -1316,8 +1398,8 @@ function syncViewerContext(){
         else if(fd>td)message='结束日期不能早于开始日期';
         else if(viewerExact){
             const end=viewerExact.to<viewerReturn.to?beijing(viewerExact.to-1):td;
-            message='已按'+source+'范围（'+fd+' 至 '+end+'）筛选';
-        }else message='自定义范围（'+fd+' 至 '+td+'）';
+            message='已按'+source+'范围（'+fd+'至'+end+'）筛选';
+        }else message='自定义范围（'+fd+'至'+td+'）';
     }
     t('viewer-context-text',message);
     $('viewer-all-time').hidden=!custom;
@@ -1349,17 +1431,18 @@ function viewerRangeParams(){
 }
 function queryViewer(){
     closeSuggestions();
+    state.viewerExport=null;
     const key=$('viewer-key').value.trim();
-    if(!key)throw Error('请输入 UID 或完整昵称');
+    if(!key)throw Error('请输入UID或完整昵称');
     const mode=$('viewer-mode').value,scope=$('viewer-scope').value||'room';
     const range=viewerRangeParams();
     cancelPanel('viewer-result');$('viewer-result').replaceChildren();
-    if(mode==='name'&&scope==='all')throw Error('跨房间画像需要先选择 UID');
+    if(mode==='name'&&scope==='all')throw Error('跨房间画像需要先选择UID');
     return panelRequest('viewer-result',url('/api/viewer',{room:reportScope(),scope,[mode]:key,...range}),d=>{
         const bounds=d.from!=null?{from:d.from,to:d.to}:null;
         if(!d.people.length)return [blank(bounds?'所选时间范围内未找到已归场记录。':'未找到已归场记录。')];
         if(d.matchedOnly&&d.people.length>1)return [analysisCard('同名匹配 · 分开显示',...d.people.map(x=>{
-            const item=node('details',{},node('summary',{},x.user+' · '+(x.uid?'UID '+x.uid:'同场昵称 · '+beijing(x.first))+' · '+x.chats+' 条'));
+            const item=node('details',{},node('summary',{},x.user+' · '+(x.uid?'UID '+x.uid:'同场昵称 · '+beijing(x.first))+' · '+x.chats+'条'));
             item.addEventListener('toggle',()=>{if(item.open&&item.childElementCount===1)item.append(viewerCard(x,true,bounds))});
             return item;
         }))];
@@ -1418,7 +1501,7 @@ function searchViewer(e){
             if(signal.aborted||!d.items.length)return;
             viewerMatches=d.items;
             $('viewer-suggestions').replaceChildren(...viewerMatches.map((x,i)=>node('button',{id:'suggest-'+i,role:'option',
-                tabindex:'-1','aria-selected':'false',onClick:()=>showViewer(x)},x.user+' · '+(x.uid?'UID '+x.uid:'仅昵称')+' · '+x.chats+' 条')));
+                tabindex:'-1','aria-selected':'false',onClick:()=>showViewer(x)},x.user+' · '+(x.uid?'UID '+x.uid:'仅昵称')+' · '+x.chats+'条')));
             $('viewer-suggestions').hidden=false;$('viewer-key').setAttribute('aria-expanded','true');
         }catch(err){if(!signal.aborted)fail(err)}
     },250);
@@ -1441,11 +1524,140 @@ $('viewer-key').addEventListener('keydown',e=>{
     const btn=$('viewer-suggestions').children[suggestionIndex];
     btn.scrollIntoView({block:'nearest'});$('viewer-key').setAttribute('aria-activedescendant',btn.id);
 });
+let termTimer,termSuggestItems=[];
+function setupGlassCombo(inputId,menuId,getItems,onPick,{multi=false}={}){
+ const input=$(inputId),menu=$(menuId);
+ if(!input||!menu)return {refresh(){},close(){}};
+ let active=-1,visible=[];
+ const close=()=>{menu.hidden=true;active=-1;input.setAttribute('aria-expanded','false')};
+ const currentTerm=()=>{
+  const v=input.value;
+  if(!multi)return v.trim().toLowerCase();
+  const parts=v.split(/[,，]/);
+  return (parts.at(-1)||'').trim().toLowerCase();
+ };
+ const applyPick=value=>{
+  if(multi){
+   const parts=input.value.split(/[,，]/);
+   parts[parts.length-1]=value;
+   input.value=parts.map(x=>x.trim()).filter(Boolean).join('，');
+  }else onPick(value);
+  close();
+ };
+ const render=()=>{
+  const q=currentTerm(),all=getItems()||[];
+  visible=all.filter(x=>!q||String(x.label).toLowerCase().includes(q)).slice(0,25);
+  active=-1;
+  if(!visible.length){close();return}
+  menu.replaceChildren(...visible.map((item,i)=>node('button',{type:'button',role:'option','aria-selected':'false',
+   onPointerDown:e=>{e.preventDefault();applyPick(item.value)},
+   onClick:()=>applyPick(item.value)},
+   node('span',{},item.label),item.count!=null?node('small',{},formatter.format(item.count)+'次'):null)));
+  menu.hidden=false;input.setAttribute('aria-expanded','true');
+ };
+ input.addEventListener('focus',render);
+ input.addEventListener('input',render);
+ input.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){close();return}
+  if(menu.hidden||!visible.length)return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+   e.preventDefault();
+   active=(active+(e.key==='ArrowUp'?(active<=0?visible.length-1:-1):1))%visible.length;
+   [...menu.children].forEach((b,i)=>b.setAttribute('aria-selected',String(i===active)));
+   menu.children[active]?.scrollIntoView({block:'nearest'});
+  }else if(e.key==='Enter'&&active>=0&&visible[active]){
+   e.preventDefault();applyPick(visible[active].value);
+  }
+ });
+ input.addEventListener('blur',()=>setTimeout(()=>{if(typeof document==='undefined'||!menu.contains(document.activeElement))close()},120));
+ if(typeof document!=='undefined')document.addEventListener('pointerdown',e=>{if(!input.contains(e.target)&&!menu.contains(e.target))close()});
+ return {refresh:()=>{if(typeof document!=='undefined'&&document.activeElement===input)render()},close};
+}
+const termCombo=setupGlassCombo('terms','term-options',()=>termSuggestItems,()=>{},{multi:true});
+let tagSuggestItems=[];
+const tagCombo=setupGlassCombo('tag-pick','tag-options',()=>tagSuggestItems,val=>{
+ $('tags').value+=($('tags').value?'，':'')+val;$('tag-pick').value='';
+});
+function termJump(kind,r){
+ const emoji=kind==='emoji';
+ $('terms-type').value=emoji?'emoji':'word';
+ $('terms').value=emoji?r.name||r.key:r.word;
+ if(state.tab!=='reports')chooseTab('reports');
+ selectReportTab('trend');void showTrend().catch(fail);
+}
+async function suggestTerms(){
+ const room=$('report-room').value,type=$('terms-type').value;
+ if(!room)return;
+ const d=await api(url('/api/term-suggest',{room}));
+ if(room!==$('report-room').value||type!==$('terms-type').value)return;
+ const list=type==='emoji'?d.emojiRank:d.wordRank;
+ termSuggestItems=list.map(x=>({value:x.word||x.name,label:x.word||x.name,count:x.count}));
+ termCombo.refresh();
+}
+async function showTrend(){
+ clearTimeout(termTimer);termCombo.close();
+ const room=reportScope(),signal=beginPanel('terms-result'),box=$('terms-result');
+ loading('terms-result');
+ const range={};
+ if($('terms-from').value)range.from=Date.parse($('terms-from').value+'T00:00:00+08:00');
+ if($('terms-to').value)range.to=Date.parse($('terms-to').value+'T00:00:00+08:00')+86400000;
+ const params={...range,room,type:$('terms-type').value,q:$('terms').value,granularity:$('terms-unit').value};
+ let d;
+ try{d=await api(url('/api/term-trend',params),{signal})}catch(e){if(!signal.aborted)t('terms-result',e.message);return}
+ if(signal.aborted||room!==$('report-room').value)return;
+ const mode=$('terms-mode').value,colors=['#ee5982','#387cdc','#08a68a','#a376de','#dc8419'];
+ const svg=svgEl('svg',{class:'trend-svg',viewBox:'0 0 840 260','aria-label':'词频趋势'});
+ const peak=d.series.reduce((max,s)=>s.points.reduce((m,b)=>Math.max(m,b[mode]||0),max),1);
+ const detail=node('p',{class:'muted'},'点击曲线节点查看场次 · 按场次开始时间归组'+(d.type==='text'?' · 原文匹配('+(d.searchEngine==='fts5'?'FTS5索引':'顺序扫描')+')':''));
+ const go=x=>{
+  if(x.q){locateScene(room,x.id,x.q);return}
+  locateScene(room,x.id);state.rank=x.rank;state.rankBounds=[];$('clear-rank').hidden=false;
+ };
+ for(let i=0;i<=4;i++){
+  svg.append(svgEl('line',{class:'chart-grid',x1:58,x2:810,y1:220-i*50,y2:220-i*50}),svgEl('text',{class:'chart-axis',x:6,y:223-i*50},metric(peak*i/4)));
+ }
+ const cards=d.series.map((s,i)=>{
+  const xy=s.points.map((b,j)=>[62+j*740/Math.max(1,s.points.length-1),220-(b[mode]||0)/peak*200]);
+  svg.append(svgEl('polyline',{fill:'none',stroke:colors[i],'stroke-width':2.6,points:xy.map(a=>a.join(',')).join(' ')}));
+  s.points.forEach((b,j)=>{
+   const [cx,cy]=xy[j],label=params.granularity==='scene'?reportStamp(b.scene.at):b.label;
+   if(!i&&j%Math.ceil(s.points.length/7)===0)svg.append(svgEl('text',{class:'chart-axis',x:cx,y:250,'text-anchor':'middle'},label));
+   const dot=svgEl('circle',{cx,cy,r:4,fill:colors[i],tabindex:0,role:'button','aria-label':label+' '+s.term+' '+b.count});
+   const show=()=>detail.textContent=label+' · '+s.term+' · '+b.count+'次 · '+metric(b.perMille)+'‰';
+   dot.addEventListener('mouseenter',show);dot.addEventListener('focus',show);
+   dot.addEventListener('click',()=>go(b.scene));dot.addEventListener('keydown',e=>{if(e.key==='Enter')go(b.scene)});
+   svg.append(dot);
+  });
+  const fallback=params.type==='word'&&!s.total?node('button',{type:'button',class:'subtle trend-fallback-btn',onClick:()=>{$('terms-type').value='text';void showTrend().catch(fail)}},'未收录为独立分词 · 按弹幕原文重新检索'):null;
+  return analysisCard(s.term+' · '+s.total+'次',svgEl('svg',{width:38,height:6},svgEl('rect',{width:38,height:6,fill:colors[i]})),
+  s.first?node('button',{onClick:()=>go(s.first)},'首次'+beijing(s.first.at)):blank('没有记录'),
+  s.peak?node('button',{onClick:()=>go(s.peak)},'峰值'+s.peak.count+'次 · '+beijing(s.peak.at)):null,fallback);
+ });
+ box.replaceChildren(svg,detail,analysisGrid(...cards));
+ if(d.pending){box.prepend(node('p',{class:'muted'},'后台补算中 · 剩余'+d.pending+'场'));termTimer=setTimeout(()=>{if(state.tab==='reports'&&reportTab==='trend')void showTrend().catch(fail)},1800)}
+}
+action('terms-go',showTrend);action('terms-mode',showTrend,'change');action('terms-unit',showTrend,'change');
+action('terms',suggestTerms,'focus');action('terms-type',()=>{void suggestTerms().catch(fail);if($('terms').value.trim())void showTrend().catch(fail)},'change');
+for(const id of ['medal','level','history-guard','regex','emoji-only','collapse-repeat'])action(id,()=>loadArchive(),'change');
+async function indexStatus(){
+ if(!state.local||state.tab!=='settings'||document.hidden)return;
+ const d=await api('/api/search-index');
+ const label={idle:'未构建',unsupported:'环境不支持trigram',building:d.running?'构建中':'等待续建',ready:'可用',invalid:'状态异常，需重建'}[d.state]||'未知';
+ const tone=d.state==='ready'?'ok':(d.state==='invalid'||d.state==='unsupported'||d.error)?'warn':'info';
+ $('index-info').replaceChildren(
+  node('span',{class:'status-pill '+tone},'FTS5 · '+label),
+  node('span',{class:'meta-chip'},'已覆盖'+formatter.format(d.covered||0)+'条'),
+  node('span',{class:'meta-chip'},(d.percent||0)+'%'),
+  d.error?node('span',{class:'meta-chip warn'},d.error):null
+ );
+ $('index-start').disabled=d.running||d.state==='unsupported';t('index-start',d.state==='building'?'继续构建':(d.state==='ready'||d.state==='invalid')?'重建索引':'构建全文索引');
+}
+action('index-start',async()=>{await api('/api/search-index',{method:'POST',body:{}});await indexStatus()});
 function chooseTab(tab) {
     const origin=state.tab;state.tab = tab;
     if(tab==='reports')void openReports(origin).catch(fail);else stopReports();
     clearTimeout(archiveTimer);
-    if(tab==='settings'&&state.local){void archivePanel();void storagePanel().catch(fail)}
+    if(tab==='settings'&&state.local){void indexStatus().catch(fail);void health().catch(fail);void archivePanel();void storagePanel().catch(fail)}
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
     for (const button of selectAll('.nav')) {
         const active = button.dataset.tab === tab;
@@ -1548,21 +1760,215 @@ function bindForm(id, handler) {
 function action(id, handler, type = 'click') {
     $(id).addEventListener(type, () => Promise.resolve().then(handler).catch(fail));
 }
+setInterval(()=>indexStatus().catch(fail),3000);
+action('export-report',async()=>{
+ const data=reportTab==='period'?state.periodExport:reportTab==='viewer'?state.viewerExport:compareData;
+ if(!data||data.room&&data.room!==reportScope()||!$(reportTab==='period'?'report-result':reportTab+'-result').children.length||reportTab==='period'&&(!data.retention||!data.wordRank||data.partial))throw Error('请先完成查询，数据发生变化时请重新生成');
+ const kind=reportTab,room=reportScope(),fmt=$('export-format').value;
+ const {model,png,markdown}=await import('./export.mjs'),m=model(kind,room,data);
+ const blob=fmt==='png'?await png(m):new Blob([fmt==='md'?markdown(m):JSON.stringify(m,null,2)],{type:fmt==='md'?'text/markdown;charset=utf-8':'application/json'});
+ saveBlob(blob,'B站-'+kind+'-'+room+'.'+fmt);
+});
+let wallBusy=false;
+async function refreshWall(){
+ const show=$('wall-mode').value==='wall';
+ $('wall-host').hidden=!show;
+ for(let e=$('live-scope');e;e=e.nextElementSibling)e.classList.toggle('wall-away',show);
+ if(!show||wallBusy||state.tab!=='live'||document.hidden)return;
+ wallBusy=true;
+ try{
+  const {rooms}=await api('/api/live-wall'),key=$('wall-sort').value;
+  const cards=rooms.filter(r=>!$('wall-only').checked||r.live).sort((a,b)=>Number(!!b.live)-Number(!!a.live)||(b[key]||0)-(a[key]||0)).map(r=>{
+    const m=r.metrics||{};
+    const name=r.anchorName||r.room;
+    const coverBox=node('div',{class:'wall-cover'});
+    const fallback=node('span',{class:'wall-cover-fallback'},name.slice(0,8));
+    if(r.cover){
+     const img=node('img',{src:r.cover,alt:name+'直播间封面',loading:'lazy',referrerPolicy:'no-referrer'});
+     img.addEventListener('error',()=>img.replaceWith(fallback));
+     coverBox.append(img);
+    }else coverBox.append(fallback);
+    coverBox.append(node('span',{class:'wall-status-pill'+(r.live?' live':'')},r.live?'● 直播中':'○ '+(r.phase||'未开播')));
+    const body=node('div',{class:'wall-body'},
+     node('div',{class:'wall-head'},node('strong',{class:'wall-anchor'},name),node('span',{class:'wall-room-id'},r.room)),
+     node('div',{class:'wall-title'},r.title||'暂无直播标题'),
+     r.live?node('div',{class:'wall-chips'},
+      node('span',{class:'wall-chip'},'已播'+durationLabel(Date.now()-r.startedAt)),
+      node('span',{class:'wall-chip'},'在线'+(m.online??'—')),
+      node('span',{class:'wall-chip'},'高能'+(m.onlineRank??'—')),
+      node('span',{class:'wall-chip muted'},'看过'+(m.watched??'—')),
+      node('span',{class:'wall-chip muted'},'赞'+(m.likeCount??'—'))
+     ):null
+    );
+    const side=node('div',{class:'wall-side'},
+     ...(r.live?[
+      node('span',{class:'wall-rate'},'1分钟'+(r.minute||0)+' · 5分钟'+(r.five||0)+'条/分'),
+      node('span',{class:'wall-revenue'},formatter.format(r.chats||0)+'条 · '+money.format(r.yuan||0)),
+      ...(r.recent||[]).map(x=>node('span',{class:'wall-recent',title:x.user+' · '+x.text+' '+money.format(x.price)},x.user+' · '+x.text+' '+money.format(x.price)))
+     ]:[node('span',{class:'wall-chip muted'},r.phase||'未开播')])
+    );
+    return node('button',{type:'button',class:'glass wall-card'+(r.live?' is-live':''),onClick:()=>{
+     state.room=r.room;state.paused=false;$('wall-mode').value='detail';t('pause','暂停刷新');renderRooms();void refreshWall();void refreshLive(true).catch(fail);
+    }},coverBox,body,side);
+  });
+  $('wall-grid').replaceChildren(...(cards.length?cards:[blank('没有符合条件的监测房间')]));
+ }finally{wallBusy=false}
+}
+for(const id of ['wall-sort','wall-only','wall-mode'])action(id,async()=>{await refreshWall();if(id==='wall-mode')await refreshLive(true)},'change');
+setInterval(()=>{if(state.tab==='live'&&$('wall-mode').value==='wall')void refreshWall().catch(fail)},5000);
+const metaPath=(name,room=state.historyRoom,scene=state.scene)=>url('/api/'+name,{room,scene});
+let noteKey='',editing;
+async function notebook(room,scene,d){
+ const key=metaPath('scene-meta',room,scene);
+ const editable=state.local&&!state.preview;
+ $('bookmark-add').hidden=$('meta-save').hidden=$('tag-pick').hidden=!editable;
+ $('scene-note').readOnly=$('tags').readOnly=!editable;
+ $('marks').replaceChildren(...d.bookmarks.map(m=>node('div',{class:'toolbar'},node('button',{onClick:()=>jumpBin({at:m.at,to:m.at+59999},'chats').catch(fail)},beijing(m.at)+' · '+m.category+' · '+m.label),m.note,
+ editable?node('button',{onClick:()=>editMark(m)},'编辑'):null,editable?node('button',{onClick:async()=>{
+ if(await confirmDialog('删除这条书签？'))await api(metaPath('bookmarks',room,scene),{method:'DELETE',body:{id:m.id}}).then(loadReplay).catch(fail);
+ }},'删除'):null)));
+ if(noteKey===key)return;
+ noteKey='';$('scene-note').value=$('tags').value='';$('meta-save').disabled=true;
+ const [v,list]=await Promise.all([api(key),api(url('/api/scene-tags',{room}))]);
+ if(key!==metaPath('scene-meta'))return;
+ $('tags').value=v.tags.join('，');$('scene-note').value=v.note;noteKey=key;$('meta-save').disabled=false;
+ tagSuggestItems=list.tags.map(x=>({value:x,label:x}));tagCombo.refresh();
+}
+action('meta-save',async()=>{
+ if(noteKey!==metaPath('scene-meta'))throw Error('请等待场次加载');
+ const room=state.historyRoom;
+ await api(noteKey,{method:'PUT',body:{note:$('scene-note').value,tags:$('tags').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean)}});notice('场次笔记已保存');
+ if(room){
+  const list=await api(url('/api/scene-tags',{room}));
+  if(room===state.historyRoom){
+   tagSuggestItems=list.tags.map(x=>({value:x,label:x}));tagCombo.refresh();
+   if(room===$('report-room').value){state.tagRows=list.items;$('tag-filter').replaceChildren(opt('','按标签勾选'),...list.tags.map(x=>opt(x,x)));}
+  }
+ }
+});
+async function tagChoices(room,signal){
+ const d=await api(url('/api/scene-tags',{room}));
+ if(signal.aborted)return;
+ state.tagRows=d.items;$('tag-filter').replaceChildren(opt('','按标签勾选'),...d.tags.map(x=>opt(x,x)));
+}
+action('tag-filter',()=>{
+ const ids=new Set((state.tagRows||[]).filter(x=>x.tags.includes($('tag-filter').value)).map(x=>x.sceneId));
+ for(const box of selectAll('#compare-list input'))box.checked=ids.has(box.value);
+ filterScenes();
+ clearComparison();updateCount();
+},'change');
+function editMark(m){
+ editing={path:metaPath('bookmarks'),id:m.id};
+ $('mark-at').value=localInput(m.at);$('mark-label').value=m.label||'';$('mark-note').value=m.note||'';$('mark-category').value=m.category||'其他';
+ $('mark-editor').showModal();
+}
+action('bookmark-add',()=>editMark({at:state.focusAt}));
+action('mark-close',()=>$('mark-editor').close());
+action('mark-save',async()=>{
+ if(editing.path!==metaPath('bookmarks'))throw Error('场次已切换');
+ await api(editing.path,{method:editing.id?'PUT':'POST',body:{id:editing.id,at:new Date($('mark-at').value).getTime(),label:$('mark-label').value,note:$('mark-note').value,category:$('mark-category').value}});
+ $('mark-editor').close();await loadReplay();
+});
+function saveBlob(blob,name){
+ const href=URL.createObjectURL(blob),a=node('a',{href,download:name});document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(href),2000);
+}
+function cueTime(d,at,skip){
+ let ms=at-d.from;
+ if(skip)for(const [x,y] of d.offline)ms-=Math.max(0,Math.min(at,y)-Math.max(d.from,x));
+ const n=Math.max(0,Math.floor(ms/1000));
+ return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':');
+}
+function cues(){
+ const d=state.replay,on=i=>$('cue-'+i).checked,fmt=$('cue-format').value;
+ const rows=[...d.events.filter(x=>x.group==='title'?on(0):x.group&&on(3)).map(x=>[x.at,x.title+' '+x.detail]),
+ ...(on(1)?d.bookmarks.map(x=>[x.at,x.label+' '+x.note]):[]),
+ ...(on(2)?d.peaks.map(x=>[d.bins[x.i].at,x.metric==='yuan'?'营收峰值':'弹幕峰值']):[]),
+ ...(on(4)?d.scs.filter(x=>x.price>=+$('cue-price').value).map(x=>[x.at,'SC ¥'+x.price+' '+x.user+' '+x.text]):[])];
+ $('cue-text').value=(fmt==='csv'?'Timecode,Name\r\n':fmt==='md'?'# 场次纪要\n\n':'')+rows.sort((a,b)=>a[0]-b[0]).map(([at,label])=>{
+ const ts=cueTime(d,at,on(5)),s=label.replace(/\s+/g,' ').trim();
+ return fmt==='csv'?ts+':00,"'+s.replace(/^[=+@-]/,c=>"'"+c).replaceAll('"','""')+'"':(fmt==='md'?'- ':'')+ts+' '+s;
+ }).join('\r\n');
+}
+action('cue-open',()=>{cues();$('cue-dialog').showModal()});
+action('cue-dialog',cues,'input');action('cue-close',()=>$('cue-dialog').close());
+action('cue-copy',async()=>{
+ const text=$('cue-text').value;
+ try{await navigator.clipboard.writeText(text);notice('已复制');}
+ catch{
+  const area=node('textarea',{readonly:'readonly',class:'sr-only'},text);
+  document.body.append(area);area.select();
+  const copied=document.execCommand?.('copy');
+  area.remove();
+  if(copied)notice('已复制');else throw Error('无法自动复制，请手动全选文本框复制');
+ }
+});
+action('cue-save',()=>saveBlob(new Blob(['\ufeff',$('cue-text').value],{type:'text/plain;charset=utf-8'}),'空降目录.'+$('cue-format').value));
+function estimateSpace(){
+ const n=+$('keep').value;
+ t('space-estimate',state.backupSize?'按最近大小估算'+(n||1)+'份约'+(state.backupSize*(n||1)/1073741824).toFixed(2)+' GiB。':'首次备份后估算空间。');
+}
+action('keep',estimateSpace,'change');
+async function health(){
+ if(!state.local||state.tab!=='settings'||document.hidden)return;
+ const {rooms}=await api('/api/rooms');
+ const list=rooms.filter(r=>r.writeHealth),bad=list.filter(({writeHealth:h})=>h.persistenceFailed||h.spilled||h.dropped||h.rejected||h.failures||h.backoffUntil>Date.now());
+ const rows=list.map(r=>{
+  const h=r.writeHealth,warn=Boolean(h.persistenceFailed||h.spilled||h.dropped||h.rejected||h.failures||h.backoffUntil>Date.now());
+  const anchor=r.anchorName||state.rooms.find(x=>x.room===r.room)?.anchorName||'';
+  const summary='排队'+h.pending+' · 溢写'+h.spilled+' · 拒收'+h.rejected+' · 丢弃'+h.dropped+' · 连败'+h.failures+' · 退避'+(h.backoffUntil>Date.now()?when(h.backoffUntil):'无')+' · 最近成功'+(h.lastWriteOkAt?when(h.lastWriteOkAt):'—');
+  const chips=warn?[
+   node('span',{class:'status-pill warn'},'告警'),
+   h.pending?node('span',{class:'meta-chip warn'},'排队'+h.pending):null,
+   h.spilled?node('span',{class:'meta-chip warn'},'溢写'+h.spilled):null,
+   h.rejected?node('span',{class:'meta-chip warn'},'拒收'+h.rejected):null,
+   h.dropped?node('span',{class:'meta-chip warn'},'丢弃'+h.dropped):null,
+   h.failures?node('span',{class:'meta-chip warn'},'连败'+h.failures):null,
+   h.backoffUntil>Date.now()?node('span',{class:'meta-chip warn'},'退避至'+when(h.backoffUntil)):null,
+   node('span',{class:'meta-chip'},'最近写入'+(h.lastWriteOkAt?when(h.lastWriteOkAt):'—'))
+  ]:[
+   node('span',{class:'status-pill ok'},'正常'),
+   h.pending?node('span',{class:'meta-chip'},'排队'+h.pending):null,
+   node('span',{class:'meta-chip'},'最近写入'+(h.lastWriteOkAt?when(h.lastWriteOkAt):'—'))
+  ];
+  return node('div',{class:'health-row'+(warn?' is-warn':''),title:summary},
+   node('div',{class:'health-anchor'},node('strong',{},anchor||r.room),anchor?node('span',{class:'wall-room-id'},r.room):null),
+   node('div',{class:'health-metrics'},...chips)
+  );
+ });
+ $('health').replaceChildren(analysisCard('写入健康 · '+(bad.length?bad.length+'个房间告警':list.length?'全部正常':'暂无监测'),
+  rows.length?node('div',{class:'health-list'},...rows):blank('暂无正在监测的房间。')));
+}
+setInterval(()=>health().catch(fail),5000);
+function locateScene(room,id,q=''){
+ resetRank();resetRollup();
+ $('medal').value=$('level').value=$('history-guard').value='';$('regex').checked=$('emoji-only').checked=false;
+ state.historyRoom=room;state.scene=id;$('history-room').value=room;
+ $('history-q').value=q;$('history-kind').value='chats';$('history-window').value='all';$('history-dates').hidden=true;
+ chooseTab('history');
+}
+action('diagnose',async()=>{
+ const d=await api('/api/diagnostics/scenes');
+ const names={unendedScenes:'未结束',overlappingScenes:'重叠',coverageBeyondEnd:'覆盖越界',liveBeyondEnd:'直播越界',eventsBeyondEnd:'事件越界',orphanScenes:'孤儿',tombstoneConflicts:'删除冲突'};
+ $('issues').replaceChildren(analysisCard('越界分档 · 30秒以内 / 5分钟内 / 30分钟内 / 更长',...Object.entries(d.buckets).map(([k,n],i)=>analysisLine(['≤30秒','30秒至5分钟','5至30分钟','超过30分钟'][i],String(n)))),
+ analysisCard('未归场',...['total','preStartWaiting','postEndInteraction','needsReview'].map((k,i)=>analysisLine(['总计','开播前等待','下播后互动','待核查'][i],String(d.unassignedSummary[k]))),...d.unassignedSummary.samples.map(x=>node('button',{onClick:()=>locateScene(x.room,'unassigned')},x.room+' · '+({preStartWaiting:'开播前等待',postEndInteraction:'下播后互动',needsReview:'待核查'}[x.category]||x.category)+' · '+beijing(x.time)))),
+ ...Object.entries(names).map(([k,title])=>analysisCard(title+' · '+d[k].length,...d[k].map(x=>node('button',{onClick:()=>locateScene(x.room,x.sceneId||x.firstSceneId||x.id)},x.room+' · '+(x.sceneId||x.firstSceneId||x.id)+' '+(x.bucket||''))))));
+});
 async function storagePanel(body){
     const data=await api('/api/storage',body?{body,method:'POST'}:{});
     $('period').value=String(data.hours);
+ $('keep').value=String(data.keepCount||0);$('capacity').value=String(data.maxTotalGB||0);estimateSpace();
     for(const id of ['move-db','restore-db'])$(id).disabled=data.allowSwitch===false;
     $('db-state').replaceChildren(analysisCard('归档目录',analysisLine('当前目录',data.dir),
         data.previous&&analysisLine('上次目录',data.previous),data.error&&analysisLine('异常',data.error),
         data.pending&&analysisLine(data.pending.file?'待恢复':'待迁移',data.pending.target),
         data.lastAutoError&&analysisLine('自动备份异常',data.lastAutoError)));
 }
-action('save-period',()=>storagePanel({action:'schedule',hours:Number($('period').value)}));
+action('save-period',()=>storagePanel({action:'schedule',hours:Number($('period').value),keepCount:+$('keep').value,maxTotalGB:+$('capacity').value}));
 action('cancel-db',()=>storagePanel({action:'cancel'}));
 for(const mode of ['move','restore'])action(mode+'-db',async()=>{
     const target=$('new-dir').value.trim(),file=$('archive-file').value;
     if(!target||mode==='restore'&&!file)throw Error('请填写新目录，恢复时需选择备份');
-    if(await confirmDialog('下次启动时'+(mode==='restore'?'从 '+file+' 恢复，较新的记录只保留在原库':'迁移当前归档')+'。切换到 '+target+'？',mode==='restore'?'恢复归档':'迁移归档'))
+    if(await confirmDialog('下次启动时'+(mode==='restore'?'从'+file+'恢复，较新的记录只保留在原库':'迁移当前归档')+'。切换到'+target+'？',mode==='restore'?'恢复归档':'迁移归档'))
         return storagePanel({action:mode,target,file,confirm:true});
 });
 action('audit',async()=>{
@@ -1572,8 +1978,8 @@ action('audit',async()=>{
     const objects=d.objects.slice().sort((a,b)=>(b.bytes||0)-(a.bytes||0));
     $('audit-output').replaceChildren(analysisKpis([
         ['数据库大小',size(d.bytes),d.method],['空闲空间',size(d.free)],['空间利用率',percent(d.bytes?1-d.free/d.bytes:null)]],2),
-        analysisCard('表与索引空间 · '+objects.length+' 项',node('div',{class:'audit-list'},...objects.map(x=>analysisLine(x.name,size(x.bytes),x.bytes==null?null:x.bytes/d.bytes)))),
-        analysisCard('查询计划',...d.plans.map((x,i)=>node('details',{},node('summary',{},'查询 '+(i+1)+' · '+x.ms+' ms · '+x.rows+' 行'),
+        analysisCard('表与索引空间 · '+objects.length+'项',node('div',{class:'audit-list'},...objects.map(x=>analysisLine(x.name,size(x.bytes),x.bytes==null?null:x.bytes/d.bytes)))),
+        analysisCard('查询计划',...d.plans.map((x,i)=>node('details',{},node('summary',{},'查询'+(i+1)+' · '+x.ms+' ms · '+x.rows+'行'),
             ...x.plan.map(line=>node('code',{class:'plan-line'},line)),node('code',{class:'plan-line'},x.sql)))));
 });
 let rollupEpoch=0;
@@ -1595,7 +2001,7 @@ action('calculate-rollup',async()=>{
         return;
     }finally{if(epoch===rollupEpoch)$('calculate-rollup').disabled=false}
     if(epoch!==rollupEpoch||room!==state.historyRoom)return;
-    $('rollup-result').replaceChildren(analysisKpis([['场次',r.scenes,'房间 '+room],['弹幕总计',r.total+' 条弹幕'],
+    $('rollup-result').replaceChildren(analysisKpis([['场次',r.scenes,'房间'+room],['弹幕总计',r.total+'条弹幕'],
       ['发言身份',r.uniqueUsers],['昵称估计',r.estimated]],1),analysisGrid(rankCard('全量热词 · Top 20',r.wordRank),rankCard('全量表情 · Top 20',r.emojiRank,'emoji')));
 });
 function resetRank() {
@@ -1615,7 +2021,7 @@ bindForm('room-form', async ({ room }, form) => {
 });
 bindForm('dict-add', async ({ kind, word }, form) => {
     const additions = parseCustomList(word);
-    if (!additions.length) { notice('请输入 1–24 字符的有效词条', true); return; }
+    if (!additions.length) { notice('请输入1–24字符的有效词条', true); return; }
     const key = dictKeys[Number(kind)];
     const merged = normalizeDict([...dictionaryWords(key), ...additions].join('\n'));
     await saveDictionary([edited(key, merged)], additions[0]);
@@ -1627,7 +2033,7 @@ let emoteEpoch=0;
 bindForm('emote-search', async ({ by, value }) => {
     const epoch=++emoteEpoch;$('emote-clear').hidden=false;
     const view = $('emote-results');
-    view.replaceChildren(blank('正在查询 B 站表情目录…'));
+    view.replaceChildren(blank('正在查询B站表情目录…'));
     try {
         const result = await api(url('/api/emotes', { [by]: value.trim() }));
         state.anchorHistory=result.anchorHistory||state.anchorHistory;
@@ -1650,7 +2056,7 @@ bindForm('cookie-form', async ({ cookie }, form) => {
     try {
         state.account = await api('/api/account/cookie', { method: 'POST', body: { cookie } });
         showAccount();
-        notice('B 站账号已保存');
+        notice('B站账号已保存');
     } finally { form.reset(); }
 });
 action('account-logout', async () => {
@@ -1664,8 +2070,8 @@ action('qr-start', async () => {
     const generation = ++qrGeneration;
     const entry = await api('/api/account/qr', { method: 'POST' });
     if (generation !== qrGeneration) return;
-    const info = node('p', { class: 'muted' }, '请用 B 站 App 扫码并确认');
-    $('qr-content').replaceChildren(node('img', { src: entry.image, alt: 'B 站官方登录二维码', width: 180, height: 180 }), info);
+    const info = node('p', { class: 'muted' }, '请用B站App扫码并确认');
+    $('qr-content').replaceChildren(node('img', { src: entry.image, alt: 'B站官方登录二维码', width: 180, height: 180 }), info);
     const poll = async () => {
         if (generation !== qrGeneration || !$('account-dialog').open) return;
         try {
@@ -1686,14 +2092,14 @@ action('lan-toggle', async () => {
     catch (error) { $('lan-toggle').checked = !$('lan-toggle').checked; throw error; }
 }, 'change');
 action('pair-copy', async () => {
-    try { await navigator.clipboard.writeText(token); notice('配对 Token 已复制'); }
+    try { await navigator.clipboard.writeText(token); notice('配对Token已复制'); }
     catch {
         const area = node('textarea', { readonly: 'readonly', class: 'sr-only' }, token);
         document.body.append(area); area.select();
         const copied = document.execCommand?.('copy');
         area.remove();
-        if (copied) notice('配对 Token 已复制');
-        else notice('无法自动复制，请手动选择以下 Token：' + token, false, 15000);
+        if (copied) notice('配对Token已复制');
+        else notice('无法自动复制，请手动选择以下Token：' + token, false, 15000);
     }
 });
 action('pause', () => {
@@ -1775,7 +2181,7 @@ function suggestions(form,input,mode){
     async function removeHistory(event,key,value){
         event.stopPropagation();event.preventDefault();
         if(!state.local||deleting)return;
-        if(key==='all'&&!(typeof confirmDialog==='function'?await confirmDialog('清空全部房间号和主播 UID 输入历史？监测房间及直播归档不受影响。','清空输入历史'):confirm('清空全部房间号和主播 UID 输入历史？监测房间及直播归档不受影响。')))return;
+        if(key==='all'&&!(typeof confirmDialog==='function'?await confirmDialog('清空全部房间号和主播UID输入历史？监测房间及直播归档不受影响。','清空输入历史'):confirm('清空全部房间号和主播UID输入历史？监测房间及直播归档不受影响。')))return;
         deleting=true;
         const controls=menu.querySelectorAll('.history-remove,.history-clear');
         controls.forEach(button=>button.disabled=true);

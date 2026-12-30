@@ -1,4 +1,26 @@
-# v2.0.5 开发交接
+# v2.1.0 开发交接
+
+## 变更地图
+
+- A。server/telemetry.cjs 由 RoomWorker.event 调用，复用已鉴权消息，保存每场最后观测向量。按场次起点分分钟，断连和停机强制提交。每分钟最多 20 条禁言消息进入缓冲，事件 ID 基于房间、场次、事件和平台标识，缺 ID 时按摘要及分钟退化。server/replay.cjs 合并 bins、events、bookmarks、scs。server/reports.cjs 在读取缓存摘要后另查快照峰值，避免把旧峰值长期固化在缓存。
+- A。server/storage.cjs 的 schedule 保存 keepCount 和 maxTotalGB。只有自动调度会把 policy 送入 archive-jobs.cjs。archive-tools.cjs 完整性校验自动快照后发布，按 .automatic.json 身份清单与 archive-auto- 文件名前缀双重筛选，轮转记录写入 rotation.jsonl。复制目录后文件身份改变将保守保留。手动备份沿用既有快速校验。
+- B。GET /api/live-wall 仅列启用房间，live-window.cjs 在 live 通道合并区间统计、场次版本缓存和最近两条高价值记录。GET /api/scene-tags?room=… 给出标签及勾选映射。/api/scene-meta 和 /api/bookmarks 通过 room、scene 指定对象。前者 GET、PUT，后者 GET、POST、PUT、DELETE。更新和删除书签必须匹配 id、房间和场次。annotations.cjs 校验长度、时点、分类。打轴使用回放已合并的 offline 区间，保留采集空档。
+- C。GET /api/search-index 查询本机能力、状态和进度。POST 同路径在维护子进程开始或继续建库，就绪后再次提交为重建。search.cjs 用内存库探测 FTS5 trigram，支持后按需创建 chat_fts 与触发器。每批 5,000 行与 metadata.search-v1 水位原子提交，批间让出 30 ms。不完整索引不参与检索。每个 OR 分支必须至少有一个三字符以上的正向词才能采用 FTS，最后用相同的绑定参数谓词复核。归档弹幕默认使用高级语法，advanced=0 可用旧式字面匹配。正则模式按页在 interactive 子进程限时执行，禁用批量导出。CSV 分页同样经只读通道。
+- C。GET /api/term-trend?room=10201&type=word&q=蓝莓派&granularity=scene 支持重复 q 或逗号分隔，from、to 是可选毫秒左闭右开区间。trend.cjs 按开播时间归组。insights.cjs 在 rollup-v1 增加首次出现时间，缺失或旧格式已结束场次由 background 补齐。pending 为尚未完成的场次数。/api/term-suggest 从最近 30 场有效缓存联想。主进程按场次修订、词典、数据版本校验回写。
+- D。web/export.mjs 经同源 ESM 加载，加入 main.cjs 静态资源表与 build-sidecar.cjs 的 SEA 资源。JSON 包含 version、exportedAt、scope、notes、data。周期导出要求摘要、观众和内容版本一致。Canvas 不请求外部资源。CSP 保持原样。Preview 生成合成指标、天选、书签、标签，禁止持久写入操作。
+- schema.sql 幂等新增 scene_metrics、scene_annotations、scene_bookmarks 及书签索引。db.cjs 处理别名迁移。deletions.cjs 仅在完整场次或整房删除时清理附属表，并在删除前 JSON 备份中附带它们。备份演练延续原八表摘要，额外校验表单列。LAN 写请求除 WebSocket 握手票据外全部拒绝，新增写入继续验证本机 Token 及非 Preview 状态。
+
+## 发布前复检交接
+
+当前检查点 R1。复检修复索引缺表、缺触发器和无效进度导致的误查或写入错误。Archive 在启动时只检查结构和元数据，异常后走扫描，允许在本机重新构建。短房号合并按分钟逐字段保留新值，自动备份拒绝链接目录。完整周期报告的 part 为 full，跨房对比导出包含 period。查询、采集、备份及界面复验结果见 [VALIDATION.md](VALIDATION.md)。
+
+增量测试为 tests/review.test.cjs。大库按顺序使用旧版生成器、scripts/review-large.cjs、scripts/review-http.cjs。仅使用全新临时目录和指定文件名。验证目录 validation/review 下的 manifest.json 记录源码比较范围和产物 SHA-256。隔离预览程序的服务端和 src-tauri/binaries/BiliPreview.exe 保持同一哈希。
+
+## 构建与复验
+
+见 VALIDATION.md。版本字段涉及 package.json、package-lock.json 的根包、Cargo.toml、Cargo.lock、tauri.conf.json、installer.nsi、脚本生成结果、export.mjs 和 tests/v167.test.cjs 中按版本固定的期望值。不要用 src-tauri/target 内的继承缓存作为新构建成果。独立演示目录中 BiliLab.exe 是 isolated-preview 调试构建，BiliLabServer.exe 为预览 SEA。正式后端单独保存在 src-tauri/binaries，不要把两个后端混用。
+
+## v2.0.5 历史交接（下文为旧版口径）
 
 - `web/app.mjs` 的全部记录由大航海和 SC 两个分类合并排序。旧版 highlights 只作回退，保留字段相同的独立交易。
 - `server/viewer.cjs` 判断已结束场次与日期区间是否相交时排除结束于起点的场次。仍在直播的场次保留起点上的在线证据。

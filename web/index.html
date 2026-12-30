@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="toolbox-token" content="%%LOCAL_TOKEN%%">
-  <title>B 站直播工具箱</title>
+  <title>B站直播工具箱</title>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/original-tiers.css">
   <script type="module" src="/app.mjs"></script>
@@ -33,7 +33,7 @@
     </div>
     <div class="sidebar-foot">
       <div class="sync-pill"><span id="sync-dot" class="dot"></span><span id="sync-state">正在连接本地服务</span></div>
-      <button id="account-open" class="subtle account-btn">B 站账号</button>
+      <button id="account-open" class="subtle account-btn">B站账号</button>
     </div>
   </aside>
   <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="左右拖动调节左侧面板宽度" title="左右拖动调节侧边栏宽度 · 双击重置"></div>
@@ -48,7 +48,13 @@
     <div id="alert" class="notice" role="status" hidden></div>
 
     <section id="live" class="view">
-      <div id="live-scope" class="scope glass"></div>
+      <div class="toolbar wall-toolbar">
+        <label class="wall-ctrl"><span>视图</span><select id="wall-mode"><option value="detail">详情流</option><option value="wall">监控墙</option></select></label>
+        <label class="wall-ctrl"><span>排序</span><select id="wall-sort"><option value="minute">弹幕速率</option><option value="yuan">营收</option><option value="startedAt">开播时间</option></select></label>
+        <label class="switch-right wall-ctrl"><span>仅看开播中</span><input id="wall-only" type="checkbox" autocomplete="off"></label>
+      </div>
+      <div id="wall-host" hidden><div id="wall-grid"></div></div>
+<div id="live-scope" class="scope glass"></div>
       <section id="live-kpis" class="kpis revenue-kpis" aria-label="本场营收与弹幕指标"></section>
       <div class="toolbar filter-bar">
         <input id="live-q" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="搜索弹幕、礼物、留言或观众" aria-label="搜索实时记录">
@@ -76,7 +82,7 @@
             <h2 id="record-title">礼物与大航海</h2>
             <div class="toolbar compact">
               <select id="live-amount" aria-label="金额分档"></select>
-              <span id="live-custom" class="amount-custom" hidden><label>最低 ¥ <input id="live-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="live-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
+              <span id="live-custom" class="amount-custom" hidden><label>最低¥<input id="live-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高¥<input id="live-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
             </div>
           </div>
           <div class="toggle-group" id="live-kind" aria-label="记录类型"><button type="button" data-kind="gifts" class="selected">礼物与大航海</button><button type="button" data-kind="gift">礼物</button><button type="button" data-kind="guard">大航海</button><button type="button" data-kind="sc">SC</button><button type="button" data-kind="">全部</button></div>
@@ -91,7 +97,7 @@
           <label>房间 <select id="history-room"></select></label>
           <label>场次 <select id="history-scene"></select></label>
           <button id="manage-scene" type="button" class="danger-outline" hidden>管理/删除本场数据</button>
-          <label>榜单时间 <select id="history-window"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="all" selected>当前范围</option><option value="custom">自定义</option></select></label>
+          <label>榜单时间 <select id="history-window"><option value="5">5分钟</option><option value="10">10分钟</option><option value="30">30分钟</option><option value="all" selected>当前范围</option><option value="custom">自定义</option></select></label>
         </div>
         <div class="toolbar" id="history-dates" hidden>
           <label>开始 <input id="history-from" type="datetime-local" autocomplete="off"></label>
@@ -106,17 +112,22 @@
 <p class="muted">北京时间 · 色深表示当天已归场弹幕量，点日期选择直播。</p>
 <div id="heatmap" class="heatmap"></div><div id="day-scenes" class="toolbar"></div>
 <div id="replay-panel" hidden>
-<div class="section-head"><h2>全场时间轴</h2><select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每 5 分钟</option><option value="15">每 15 分钟</option><option value="30">每 30 分钟</option></select></div>
+<div class="section-head"><h2>全场时间轴</h2><select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每5分钟</option><option value="15">每15分钟</option><option value="30">每30分钟</option></select></div>
+<div class="toolbar"><label>曲线 <select id="pulse-axis"><option value="">弹幕与营收</option><option value="chats">弹幕</option><option value="yuan">营收</option><option value="online">在线</option><option value="onlineRank">高能榜</option><option value="watched">看过</option><option value="likes">点赞增量</option></select></label><span id="pulse-value"></span></div>
 <p class="muted" id="recap-meta"></p>
-<div class="replay-strip" id="replay-strip"></div>
+<div id="pulse-line"></div><div class="replay-strip" id="replay-strip"></div>
 <p id="bin-focus" class="analysis-text" aria-live="polite"></p>
+<div class="toolbar"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
+<details id="notebook" class="sub-details"><summary>场次标签、笔记与书签</summary>
+<div class="toolbar notebook-bar"><input id="tags" autocomplete="off" placeholder="标签，以逗号分隔" aria-label="场次标签"><div class="combo-wrap"><input id="tag-pick" autocomplete="off" placeholder="选择已有标签" aria-label="添加标签" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="tag-options"><div id="tag-options" class="combo-menu" role="listbox" hidden></div></div><button id="meta-save" type="button" class="primary">保存笔记与标签</button></div>
+<textarea id="scene-note" maxlength="50000" aria-label="场次笔记" placeholder="记录这场直播…"></textarea><div id="marks" class="marks-list"></div></details>
 <div id="highlights" class="toolbar"></div>
-<details><summary>采集空档、停播区间和场次事件</summary><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
+<details class="sub-details"><summary>采集空档、停播区间和场次事件</summary><div class="toolbar compact"><label>事件类型 <select id="moment-filter"><option value="">全部</option><option value="state">场次状态</option><option value="title">标题变更</option><option value="lot">天选</option><option value="pk">PK</option><option value="block">禁言</option></select></label></div><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
       <section id="kpis" class="kpis" aria-label="弹幕指标"></section>
-      <article class="glass chart-card"><div class="section-head"><h2>近 10 分钟弹幕</h2><span id="chart-meta" class="muted"></span></div><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div></article>
+      <article class="glass chart-card"><div class="section-head chart-head"><h2>近10分钟弹幕</h2><div id="chart-meta" class="chart-meta-chips"></div></div><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div></article>
       <div class="streams ranks">
-        <article class="glass"><h2>高频词 Top 10</h2><div id="word-rank"></div></article>
-        <article class="glass"><h2>热门表情 Top 10</h2><div id="emoji-rank"></div></article>
+        <article class="glass"><h2>高频词Top10</h2><div id="word-rank"></div></article>
+        <article class="glass"><h2>热门表情Top10</h2><div id="emoji-rank"></div></article>
       </div>
       <article class="glass history-feed">
         <div class="section-head">
@@ -129,16 +140,20 @@
               <span><i class="lg-dot lg-g1"></i>总督</span>
             </div>
           </div>
-          <div class="toolbar compact"><button id="export-chats" type="button">导出弹幕 CSV</button><button id="export-records" type="button">导出礼物与 SC CSV</button></div>
+          <div class="toolbar compact"><button id="export-chats" type="button">导出弹幕CSV</button><button id="export-records" type="button">导出礼物与SC CSV</button></div>
         </div>
         <div class="toolbar filter-bar">
           <input id="history-q" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="按关键词或观众查询" aria-label="查询归档">
-          <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gift">礼物</option><option value="guard">大航海</option><option value="sc">SC</option><option value="gifts">礼物与大航海</option><option value="records">全部礼物与 SC</option></select>
+          <select id="history-kind" aria-label="归档类型"><option value="chats">弹幕</option><option value="gift">礼物</option><option value="guard">大航海</option><option value="sc">SC</option><option value="gifts">礼物与大航海</option><option value="records">全部礼物与SC</option></select>
           <select id="history-amount" aria-label="归档金额分档"></select>
-          <span id="history-custom" class="amount-custom" hidden><label>最低 ¥ <input id="history-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高 ¥ <input id="history-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
+          <span id="history-custom" class="amount-custom" hidden><label>最低¥<input id="history-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高¥<input id="history-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
           <button id="clear-rank" type="button" hidden>取消榜单筛选</button>
         </div>
-        <div id="archive-feed" class="feed"></div>
+        <details class="adv-filter"><summary class="adv-summary"><span class="adv-title">高级筛选</span><span class="adv-hint" title="空格表示同时匹配，|或OR表示任选，-表示排除，双引号保留精确短语">语法：空格同时 · |或OR任选 · -排除 · "短语"</span><span id="engine" class="engine-badge"></span></summary>
+<div class="adv-body"><div class="toolbar adv-row"><input id="medal" autocomplete="off" aria-label="粉丝牌" placeholder="粉丝牌名称"><label class="adv-num"><span>最低等级</span><input id="level" autocomplete="off" type="number" min="0" max="999" placeholder="不限"></label>
+<select id="history-guard" aria-label="大航海等级"><option value="">全部等级</option><option value="any">大航海</option><option value="1">总督</option><option value="2">提督</option><option value="3">舰长</option></select></div>
+<div class="toolbar adv-toggles"><label class="switch-right" title="忽略大小写，每页至多1000条候选，每字段前1024字符，100 ms超时，仅分页查看"><span>正则模式(限时)</span><input id="regex" autocomplete="off" type="checkbox"></label><label class="switch-right"><span>仅含表情</span><input id="emoji-only" autocomplete="off" type="checkbox"></label><label class="switch-right"><span>折叠复读</span><input id="collapse-repeat" autocomplete="off" type="checkbox"></label></div></div></details>
+<div id="archive-feed" class="feed"></div>
         <div class="toolbar compact feed-pager"><button id="archive-more" type="button" hidden>加载更早</button><button id="archive-newer" type="button" hidden>加载更晚</button><button id="archive-order" type="button">正序 ↓</button></div>
       </article>
     </section>
@@ -147,7 +162,8 @@
       <header class="glass analysis-controls">
         <div class="toolbar">
           <label>房间 <select id="report-room"></select></label>
-          <div id="period-controls" class="toolbar">
+          <div id="export-bar" class="toolbar"><select id="export-format" aria-label="导出格式"><option value="png">PNG长图</option><option value="md">Markdown</option><option value="json">JSON</option></select><button id="export-report" type="button">导出</button></div>
+<div id="period-controls" class="toolbar">
             <label>周期 <select id="report-period"><option value="day">日报</option><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
             <label>日期 <input type="date" id="report-date" autocomplete="off"></label>
             <label id="comparison-control">环比 <select id="report-comparison"><option value="natural">上个自然周期</option><option value="elapsed">同期进度</option></select></label>
@@ -158,9 +174,16 @@
           <button id="tab-period" role="tab" aria-controls="period-panel" aria-selected="true">周期报告</button>
           <button id="tab-compare" role="tab" aria-controls="compare-panel" aria-selected="false" tabindex="-1">多场与跨房对比</button>
           <button id="tab-viewer" role="tab" aria-controls="viewer-panel" aria-selected="false" tabindex="-1">观众画像</button>
+<button id="tab-trend" aria-controls="trend-panel" aria-selected="false" tabindex="-1">词频趋势</button>
         </div>
       </header>
-      <section id="period-panel" role="tabpanel" aria-labelledby="tab-period">
+      <section id="trend-panel" role="tabpanel" aria-labelledby="tab-trend" hidden><article class="glass report"><div class="toolbar trend-bar">
+<select id="terms-type" aria-label="类型"><option value="word">热词(分词)</option><option value="text">任意文本</option><option value="emoji">表情</option></select>
+<div class="combo-wrap term-combo"><input id="terms" autocomplete="off" aria-label="对比词" placeholder="1至5个词，以逗号分隔" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="term-options"><div id="term-options" class="combo-menu" role="listbox" hidden></div></div>
+<select id="terms-unit" aria-label="分组"><option value="scene">按场</option><option value="day">按日</option><option value="week">按周</option><option value="month">按月</option></select>
+<select id="terms-mode" aria-label="指标"><option value="count">出现次数</option><option value="perMille">弹幕占比‰</option></select>
+<button id="terms-go" type="button" class="primary">查看趋势</button></div><div class="toolbar compact"><label>开始日期 <input id="terms-from" type="date" autocomplete="off"></label><label>结束日期 <input id="terms-to" type="date" autocomplete="off"></label></div><div id="terms-result"></div></article></section>
+<section id="period-panel" role="tabpanel" aria-labelledby="tab-period">
         <div id="report-result" aria-live="polite"></div>
         <div id="audience-result" aria-live="polite"></div>
         <div id="content-result" aria-live="polite"></div>
@@ -171,8 +194,8 @@
             <label>指标 <select id="compare-metric"><option value="basic">基础指标</option><option value="interaction">互动效率</option><option value="revenue">营收表现</option></select></label>
           </div>
           <div id="scene-picker">
-            <div class="toolbar"><input type="search" id="scene-filter" autocomplete="off" aria-label="搜索场次" placeholder="标题、日期或场次号">
-              <button id="pick-recent">选最近 5 场</button><button id="pick-month">选本月</button><button id="pick-none">清空</button>
+            <div class="toolbar"><select id="tag-filter" aria-label="按标签勾选"><option value="">按标签勾选</option></select><input type="search" id="scene-filter" autocomplete="off" aria-label="搜索场次" placeholder="标题、日期或场次号">
+              <button id="pick-recent">选最近5场</button><button id="pick-month">选本月</button><button id="pick-none">清空</button>
             </div>
             <div id="compare-list" class="analysis-picker"></div>
           </div>
@@ -191,7 +214,7 @@
           <div class="toolbar">
             <select aria-label="查找方式" id="viewer-mode"><option value="uid">UID</option><option value="name">完整昵称</option></select>
             <div class="viewer-combobox">
-              <input id="viewer-key" autocomplete="off" placeholder="输入昵称或 UID，可选择联想结果" maxlength="200" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="viewer-suggestions" aria-label="观众昵称或 UID">
+              <input id="viewer-key" autocomplete="off" placeholder="输入昵称或UID，可选择联想结果" maxlength="200" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="viewer-suggestions" aria-label="观众昵称或UID">
               <div id="viewer-suggestions" role="listbox" hidden></div>
             </div>
             <select aria-label="查询范围" id="viewer-scope"><option value="room">当前房间</option><option value="all">全部房间</option></select>
@@ -201,7 +224,7 @@
             <label>时间范围 <select id="viewer-range" aria-label="画像时间范围"><option value="all">全部历史</option><option value="custom">指定日期</option></select></label>
             <span id="viewer-dates" class="viewer-dates" hidden><input type="date" id="viewer-from" autocomplete="off" aria-label="开始日期"> 至 <input type="date" id="viewer-to" autocomplete="off" aria-label="结束日期"></span>
           </div>
-          <small class="muted">联想限当前房间。跨房间仅按 UID 关联，缺失 UID 的同名记录逐场展示。</small>
+          <small class="muted">联想限当前房间。跨房间仅按UID关联，缺失UID的同名记录逐场展示。</small>
         </article>
         <div id="viewer-result" aria-live="polite"></div>
       </section>
@@ -226,8 +249,8 @@
 
     <section id="emotes" class="view" hidden>
       <form id="emote-search" class="glass" autocomplete="off"><h2>粉丝团与充电表情</h2>
-        <div class="toolbar"><select name="by" aria-label="查询类型"><option value="room">直播间号</option><option value="uid">主播 UID</option></select>
-        <input name="value" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="请输入编号" aria-label="房间号或主播 UID" inputmode="numeric" pattern="[0-9]+" required>
+        <div class="toolbar"><select name="by" aria-label="查询类型"><option value="room">直播间号</option><option value="uid">主播UID</option></select>
+        <input name="value" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="请输入编号" aria-label="房间号或主播UID" inputmode="numeric" pattern="[0-9]+" required>
         <button class="primary">查询表情</button><button type="button" id="emote-clear" class="subtle" hidden>清空结果</button></div>
       </form>
       <div id="emote-results"></div>
@@ -237,10 +260,10 @@
       <div class="settings-top-grid">
         <article class="glass">
           <div class="card-head">
-            <div><h2>脚本猫配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴 Token。</p></div>
+            <div><h2>脚本猫配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴Token。</p></div>
           </div>
           <div class="mono-box" id="pair-address"></div>
-          <div class="card-actions"><button id="pair-copy" type="button" class="primary">复制配对 Token</button></div>
+          <div class="card-actions"><button id="pair-copy" type="button" class="primary">复制配对Token</button></div>
         </article>
 
         <article id="desktop-behavior" class="glass" hidden>
@@ -250,7 +273,7 @@
           <label class="toggle-tile" for="autostart-toggle">
             <span class="toggle-copy">
               <strong>开机自动启动（静默运行到托盘）</strong>
-              <small id="autostart-note" class="muted">登录 Windows 时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。</small>
+              <small id="autostart-note" class="muted">登录Windows时自动在系统托盘后台启动并监测已启用房间，不弹出主窗口。</small>
             </span>
             <input id="autostart-toggle" type="checkbox" disabled>
           </label>
@@ -287,10 +310,22 @@
           <div id="archive-progress" role="progressbar" aria-label="归档进度" class="analysis-meter" hidden><i></i></div>
           <div id="archive-result"></div>
         </div>
-        <details id="storage-options"><summary>自动备份、存储审计与数据目录</summary>
-<div class="toolbar"><label>运行期间自动备份 <select id="period"><option value="0">关闭</option><option value="1">每小时</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="48">每两天</option><option value="168">每周</option></select></label><button id="save-period">保存周期</button><button id="audit">存储审计</button></div>
-<p class="muted">自动备份保留全部快照，请定期检查剩余空间。迁移或恢复只切换归档库，保留原目录及其备份。请先停止其他写入端，重启时执行。</p>
-<div class="toolbar"><input id="new-dir" autocomplete="off" aria-label="新目录" placeholder="尚不存在的新目录绝对路径"><button id="move-db">迁移到新目录</button><button id="restore-db">将所选备份恢复到新目录</button><button id="cancel-db">取消待执行操作</button></div>
+        <div class="archive-subgrid">
+          <div class="archive-subcard">
+            <div class="subcard-head"><h3>全文检索索引</h3><button id="index-start" type="button" class="subtle">构建全文索引</button></div>
+            <div id="index-info" class="index-status-line"></div>
+          </div>
+          <div class="archive-subcard">
+            <div class="subcard-head"><h3>归档异常诊断</h3><button id="diagnose" type="button" class="subtle">开始诊断</button></div>
+            <p class="muted subcard-desc">只读扫描未结束场次、重叠区间、越界记录与未归场事件。</p>
+          </div>
+        </div>
+        <div id="issues" class="diag-panel"></div>
+        <div id="health" class="analysis-region health-panel"></div>
+<details id="storage-options" class="sub-details"><summary>自动备份、存储审计与数据目录</summary>
+<div class="toolbar"><label>运行期间自动备份 <select id="period"><option value="0">关闭</option><option value="1">每小时</option><option value="6">每6小时</option><option value="12">每12小时</option><option value="24">每天</option><option value="48">每两天</option><option value="168">每周</option></select></label><label>保留份数 <select id="keep"><option value="0">不限</option><option value="3">3</option><option value="5">5</option><option value="7">7</option><option value="14">14</option><option value="30">30</option></select></label><label>容量上限 <select id="capacity"><option value="0">不限</option><option value="10">10 GB</option><option value="20">20 GB</option><option value="50">50 GB</option></select></label><button id="save-period" type="button" class="primary">保存策略</button><button id="audit" type="button" class="subtle">存储审计</button></div>
+<p class="muted"><span id="space-estimate"></span>仅轮转新版自动快照，至少保留最新一份，手动备份不受影响。迁移或恢复只切换归档库，保留原目录及其备份。请先停止其他写入端，重启时执行。</p>
+<div class="toolbar"><input id="new-dir" autocomplete="off" aria-label="新目录" placeholder="尚不存在的新目录绝对路径"><button id="move-db" type="button">迁移到新目录</button><button id="restore-db" type="button">将所选备份恢复到新目录</button><button id="cancel-db" type="button" class="subtle">取消待执行操作</button></div>
 <div id="db-state" class="analysis-region" aria-live="polite"></div><div id="audit-output" class="analysis-region" aria-live="polite"></div></details>
 <small class="muted" id="archive-location"></small>
         <small class="muted">备份含弹幕和消费记录，不含登录凭据、配对令牌及尚未入库的消息。演练需额外预留约一份数据库的空间。</small>
@@ -304,8 +339,8 @@
   </main>
 
   <dialog id="token-dialog"><form id="token-form" autocomplete="off">
-    <h2>连接直播工具箱</h2><p class="muted">请在主机的联动设置复制配对 Token。</p>
-    <label class="field-stack"><span>配对 Token</span><input name="token" type="password" minlength="64" maxlength="64" required autocomplete="off"></label>
+    <h2>连接直播工具箱</h2><p class="muted">请在主机的联动设置复制配对Token。</p>
+    <label class="field-stack"><span>配对Token</span><input name="token" type="password" minlength="64" maxlength="64" required autocomplete="off"></label>
     <div class="dialog-actions"><button class="primary">连接</button></div>
   </form></dialog>
 
@@ -320,7 +355,7 @@
     <div class="section-head"><h2 id="delete-title">确认删除历史数据</h2><button type="button" id="delete-dismiss" class="icon-btn" aria-label="取消删除">×</button></div>
     <p id="delete-target" class="delete-target muted"></p>
     <label id="delete-scope-options" class="field-stack" hidden><span>删除范围</span>
-      <select id="delete-kind"><option value="chat">仅清空弹幕</option><option value="gifts">仅清空礼物与大航海</option><option value="sc">仅清空 SC</option><option value="all">删除整场全部数据（含场次本身）</option></select>
+      <select id="delete-kind"><option value="chat">仅清空弹幕</option><option value="gifts">仅清空礼物与大航海</option><option value="sc">仅清空SC</option><option value="all">删除整场全部数据（含场次本身）</option></select>
     </label>
     <p class="delete-counts" id="delete-counts" aria-live="polite"></p>
     <p class="muted" id="delete-warning">删除后无法直接撤销；墓碑将在已配对脚本猫重新连接时同步。</p>
@@ -335,11 +370,25 @@
   </dialog>
 
   <dialog id="account-dialog">
-    <div class="section-head"><h2>B 站账号</h2><button type="button" class="icon-btn" data-close="account-dialog" aria-label="关闭">×</button></div>
+    <div class="section-head"><h2>B站账号</h2><button type="button" class="icon-btn" data-close="account-dialog" aria-label="关闭">×</button></div>
     <div id="account-status" class="muted"></div>
     <div class="toolbar compact"><button id="qr-start" type="button" class="primary">生成官方登录二维码</button><button id="account-logout" type="button" class="danger-outline" hidden>退出已保存账号</button></div>
     <div id="qr-content"></div>
-    <form id="cookie-form" autocomplete="off"><label class="field-stack"><span>手动粘贴 Cookie</span><textarea name="cookie" rows="3" autocomplete="off" spellcheck="false" required></textarea></label><div class="dialog-actions"><button type="submit">验证并保存</button></div></form>
+    <form id="cookie-form" autocomplete="off"><label class="field-stack"><span>手动粘贴Cookie</span><textarea name="cookie" rows="3" autocomplete="off" spellcheck="false" required></textarea></label><div class="dialog-actions"><button type="submit">验证并保存</button></div></form>
   </dialog>
+<dialog id="mark-editor">
+  <div class="section-head"><h2>时间点书签</h2><button id="mark-close" type="button" class="icon-btn" aria-label="关闭">×</button></div>
+  <div class="toolbar"><input type="datetime-local" step="0.001" id="mark-at" autocomplete="off" aria-label="时间"><select id="mark-category" aria-label="分类"><option>其他</option><option>高能</option><option>歌单</option><option>名场面</option><option>金句</option></select></div>
+  <input id="mark-label" autocomplete="off" placeholder="书签名称" aria-label="书签名称" maxlength="200">
+  <textarea id="mark-note" aria-label="书签说明" placeholder="补充说明（可选）" maxlength="5000"></textarea>
+  <div class="dialog-actions"><button type="button" class="subtle" data-close="mark-editor">取消</button><button id="mark-save" type="button" class="primary">保存书签</button></div>
+</dialog>
+<dialog id="cue-dialog">
+  <div class="section-head"><h2>导出空降目录 / 打轴</h2><button id="cue-close" type="button" class="icon-btn" aria-label="关闭">×</button></div>
+  <div class="toolbar cue-options"><label class="switch-right"><span>标题变更</span><input id="cue-0" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>手动书签</span><input id="cue-1" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>高能峰值</span><input id="cue-2" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>大事件</span><input id="cue-3" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>大额SC</span><input id="cue-4" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>扣除停播</span><input id="cue-5" autocomplete="off" type="checkbox" checked></label></div>
+  <div class="toolbar compact"><label>SC最低金额 <input id="cue-price" type="number" autocomplete="off" value="30" min="0"></label><select id="cue-format" aria-label="打轴格式"><option value="txt">B站简介</option><option value="md">Markdown</option><option value="csv">剪辑CSV</option></select></div>
+  <textarea readonly id="cue-text" aria-label="目录预览"></textarea>
+  <div class="dialog-actions"><button id="cue-copy" type="button" class="subtle">复制</button><button id="cue-save" type="button" class="primary">下载</button></div>
+</dialog>
 </body>
 </html>

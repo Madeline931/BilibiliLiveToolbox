@@ -30,4 +30,19 @@ function liveWindow(q,table,p){
  cache.set(scope,{hashes,rev,tag,time:top?.time,key:top?.key});
  return {items,windowTag:tag,replace:!incremental,overflow:!!changed?.next};
 }
-module.exports={liveWindow};
+function wall(a,p){
+ const now=Date.now(),out={};
+ const cache=a.wallCache??=new Map();
+ for(const key of cache.keys())if(!p.has(key))cache.delete(key);
+ for(const [room,id] of p){
+   const count=from=>a.one('SELECT count(*) n FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<=?',room,id,from,now).n;
+   const rev=a.sceneDataVersion(room,id),prior=cache.get(room);
+   const totals=rev&&prior?.id===id&&prior.rev===rev?prior.totals:{
+    chats:a.one('SELECT count(*) n FROM chats WHERE room=? AND sceneId=?',room,id).n,
+    yuan:a.one('SELECT sum(price) n FROM records WHERE room=? AND sceneId=?',room,id).n||0,
+    recent:a.rows("SELECT user,text,price,kind FROM records WHERE room=? AND sceneId=? AND kind IN ('guard','sc') ORDER BY time DESC LIMIT 2",room,id)};
+   cache.set(room,{id,rev,totals});out[room]={minute:count(now-60000),five:count(now-300000)/5,...totals};
+ }
+ return out;
+}
+module.exports={liveWindow,wall};

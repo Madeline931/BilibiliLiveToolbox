@@ -156,7 +156,8 @@ function period(q,p,hydrate=false){
    const cur=windowData(q,room,from,to,kind,version,effectiveTo);
    const old=windowData(q,room,prev,stop,kind,version);
    if(part!=='audience'){
-     Object.assign(result,cur.summary,{previous:old.summary,changes:{}});
+     const peaks=require('./telemetry.cjs').peaks;
+     Object.assign(result,cur.summary,peaks(q.archive,room,cur.summary.speakers,null,from,effectiveTo),{previous:{...old.summary,...peaks(q.archive,room,old.summary.speakers,null,prev,stop)},changes:{}});
      for(const k of ['chats','speakers','yuan','orders','duration']){
        const delta=rounded(cur.summary[k]-old.summary[k]);
        result.changes[k]={delta,rate:ratio(delta,old.summary[k])??(delta?null:0)};
@@ -232,7 +233,7 @@ function compare(q,p){
    return efficiency({...out,id,title:sc.title,startedAt:s.startedAt,estimatedEnd:spanInfo.estimated,duration,
      speakers:users.size,payers:payers.size,peakMinChats,coverageRatio:coverage.durationMs?coverage.ratio:null},duration);
  }));
- return {rows,version};
+ return {rows:rows.map(r=>({...r,...require('./telemetry.cjs').peaks(a,room,r.speakers,r.id)})),version};
 }
 function compareRooms(q,p){
  const a=q.archive,raw=p.getAll('rooms').flatMap(s=>s.split(','));
@@ -243,7 +244,7 @@ function compareRooms(q,p){
  for(const room of rooms){
    const {summary:s,uids}=windowData(q,room,from,to,kind,snapshot(q,[room]));
    const {trend,weekdays,hours,...metrics}=s;
-   rows.push({...metrics,known:uids.length,chatsPerScene:ratio(s.chats,s.starts),chatsPerHour:ratio(s.chats*hour,s.duration)});
+   rows.push({...metrics,...require('./telemetry.cjs').peaks(a,room,s.speakers,null,from,to),known:uids.length,chatsPerScene:ratio(s.chats,s.starts),chatsPerHour:ratio(s.chats*hour,s.duration)});
    sets.push(new Set(uids));
  }
  const pairs=[];
@@ -251,6 +252,6 @@ function compareRooms(q,p){
    const n=[...sets[i]].filter(x=>sets[j].has(x)).length;
    pairs.push({a:rooms[i],b:rooms[j],count:n,jaccard:ratio(n,sets[i].size+sets[j].size-n),shareA:ratio(n,sets[i].size),shareB:ratio(n,sets[j].size)});
  }
- return {from,to,rows,pairs,intersection:[...sets[0]].filter(uid=>sets.every(s=>s.has(uid))).length};
+ return {from,to,period:kind,rows,pairs,intersection:[...sets[0]].filter(uid=>sets.every(s=>s.has(uid))).length};
 }
 module.exports={period,compare,compareRooms,bounds,previousBounds};

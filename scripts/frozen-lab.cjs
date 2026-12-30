@@ -8,7 +8,7 @@ const {dateKey}=require('../server/replay.cjs');
 function check(ok,why){if(!ok)throw Error(why)}
 const elapsed=t=>Math.round((performance.now()-t)*100)/100;
 function inspectSource(file){
- check(typeof file==='string'&&/^archive-\d{8}-\d{6}-[a-f0-9]{12}\.sqlite$/.test(path.basename(file)),'仅接受未改名的独立工具箱备份');
+ check(typeof file==='string'&&/^archive-(?:auto-)?\d{8}-\d{6}-[a-f0-9]{12}\.sqlite$/.test(path.basename(file)),'仅接受未改名的独立工具箱备份');
  check(!/^(?:\\\\|\/\/)/.test(file),'仅支持本机冻结副本');
  const s=fs.lstatSync(file);
  check(s.isFile()&&s.nlink===1&&!['-wal','-shm','-journal'].some(k=>fs.existsSync(file+k)),'拒绝链接和含日志的备份');

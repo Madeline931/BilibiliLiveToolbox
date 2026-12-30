@@ -26,7 +26,8 @@ function csvValues(row, chat) {
 
 const { emojiKey, cleanName, cleanId, normalize, fullEmojiName } = require('./emojis.cjs');
 
-function scope(params, table, filters = true) {
+function scope(params, table, filters = true, ready=false) {
+    let indexed=false;
     const clauses = [];
     const args = [];
     const add = (statement, ...values) => { clauses.push(statement); args.push(...values); };
@@ -40,7 +41,12 @@ function scope(params, table, filters = true) {
         const uid = params.get('uid'), name = params.get('name'), search = params.get('q');
         if (uid) add('uid=?', uid.slice(0, 40));
         else if (name) add('user=?', name.slice(0, 200));
-        if (search) add('(instr(lower(text),lower(?))>0 OR instr(lower(user),lower(?))>0 OR uid=?)',
+        if(table==='chats'&&params.get('advanced')==='1'){
+   if(search?.trim())indexed=require('./search.cjs').filter(search,add,ready);
+   if(params.get('medal'))add("json_extract(payload,'$.medalName')=?",params.get('medal').slice(0,80));
+   if(+params.get('level')>0)add("CAST(json_extract(payload,'$.medalLevel') AS INTEGER)>=?",+params.get('level'));
+   if(params.get('emoji')==='1')add("json_array_length(payload,'$.emojis')>0");
+ }else if (search) add('(instr(lower(text),lower(?))>0 OR instr(lower(user),lower(?))>0 OR uid=?)',
             search.slice(0, 200), search.slice(0, 200), search.slice(0, 40));
         const guard = params.get('guard');
         if (guard === 'any') add('guardLevel>0');
@@ -57,16 +63,16 @@ function scope(params, table, filters = true) {
             }
         }
     }
-    return { where: clauses.length ? ' WHERE ' + clauses.join(' AND ') : '', args };
+    return { indexed,where: clauses.length ? ' WHERE ' + clauses.join(' AND ') : '', args };
 }
 
-function pageStatement(table,params){
-        const { where, args } = scope(params, table);
+function pageStatement(table,params,ready=false){
+        const { where, args,indexed } = scope(params, table,true,ready);
         const asc = params.get('order') === 'asc';
         const before = millis(params.get('before')), after = millis(params.get('after'));
         const page = before || after ? (where ? ' AND ' : ' WHERE ') + (before ? '(time,key)<(?,?)' : '(time,key)>(?,?)') : '';
         if (before || after) args.push(before || after, params.get(before ? 'beforeKey' : 'afterKey') || (before ? '\uffff' : ''));
-        return {sql:'SELECT payload FROM ' + table + where + page + ' ORDER BY time ' + (asc ? 'ASC,key ASC' : 'DESC,key DESC') + ' LIMIT ?',args};
+        return {searchEngine:indexed?'fts5':'scan',sql:'SELECT payload FROM ' + table + where + page + ' ORDER BY time ' + (asc ? 'ASC,key ASC' : 'DESC,key DESC') + ' LIMIT ?',args};
 }
 class Queries {
     constructor(archive, options = {}) {
@@ -119,8 +125,30 @@ class Queries {
         return true;
     }
 
+    regexPage(params){
+        const source=params.get('q');
+        if(source.length>80)throw Object.assign(Error('正则最长 80 字符'),{status:400});
+        const p=new URLSearchParams(params);
+        p.delete('regex');p.delete('q');p.set('limit','1000');
+        const page=this.page('chats',p),limit=pageSize(params);
+        const values=page.items.map(r=>[r.text,r.user,r.uid].map(x=>String(x||'').slice(0,1024)));
+        // Constant program. The pattern and the bounded input are data only.
+        let hits;
+        try{
+          hits=require('node:vm').runInNewContext(
+           "const re=new RegExp(source,'iu');values.map(row=>row.some(x=>re.test(x)))",
+           {source,values},{timeout:100,contextCodeGeneration:{strings:false,wasm:false}});
+        }catch(e){throw Object.assign(Error(e.code==='ERR_SCRIPT_EXECUTION_TIMEOUT'?'正则超出 100 ms 预算':'正则表达式无效'),{status:400})}
+        const items=page.items.filter((_,i)=>hits[i]);
+        if(items.length<=limit)return {...page,items};
+        const last=items[limit-1];
+        return {...page,items:items.slice(0,limit),next:[last.time,last.key],exhausted:false};
+    }
+
     page(table, params) {
-        const {sql,args}=pageStatement(table,params);
+        if(table==='chats'&&params.get('regex')==='1'&&params.get('q'))return this.regexPage(params);
+        const ready=table==='chats'&&params.get('advanced')==='1'&&require('./search.cjs').status(this.archive.db).state==='ready';
+        const {sql,args,searchEngine}=pageStatement(table,params,ready);
         const rank = table === 'chats' ? params.get('rank') : null;
         const limit = pageSize(params);
         const budget = this.pageScanBudget;
@@ -133,14 +161,14 @@ class Queries {
             const row = dataOf(raw);
             if (items.length === limit || ++visited > budget) {
                 cursor = items.length === limit ? items.at(-1) : cursor;
-                return { items, next: cursor ? [cursor.time, cursor.key] : null, scanned: visited - 1, exhausted: false };
+                return { searchEngine,items, next: cursor ? [cursor.time, cursor.key] : null, scanned: visited - 1, exhausted: false };
             }
             cursor = row;
             if (!this.matchRank(row, rank)) continue;
             if (row.emojis) row.emojis = row.emojis.map(normalize);
             items.push(row);
         }
-        return { items, next: null, scanned: visited, exhausted: true };
+        return { searchEngine,items, next: null, scanned: visited, exhausted: true };
     }
 
     timeline(params) {
@@ -451,4 +479,23 @@ class Queries {
     }
 }
 
-module.exports = { pageStatement, Queries, emojiKey, csvValues, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };
+async function exportPages(reader,table,params,response){
+ const chat=table==='chats',p=new URLSearchParams(params);
+ for(const k of ['liveWindow','before','beforeKey','after','afterKey'])p.delete(k);
+ p.set('order','asc');p.set('limit','1000');
+ response.write('\uFEFF'+(chat?chatColumns:recordColumns).map(cell).join(',')+'\r\n');
+ while(!response.destroyed){
+  const {items,next}=await reader.run(table,p);
+  const block=items.map(row=>csvValues(row,chat).map(cell).join(',')+'\r\n').join('');
+  if(response.destroyed)return;
+  if(block&&!response.write(block)){
+    const controller=new AbortController(),options={signal:controller.signal};
+    try{await Promise.race([once(response,'drain',options),once(response,'close',options)])}
+    finally{controller.abort()}
+  }
+  if(!next)break;
+  p.set('after',next[0]);p.set('afterKey',next[1]);
+ }
+ response.end();
+}
+module.exports = { exportPages,pageStatement, Queries, emojiKey, csvValues, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };
