@@ -42,7 +42,14 @@ function scope(params, table, filters = true, ready=false) {
         if (uid) add('uid=?', uid.slice(0, 40));
         else if (name) add('user=?', name.slice(0, 200));
         if(table==='chats'&&params.get('advanced')==='1'){
-   if(search?.trim())indexed=require('./search.cjs').filter(search,add,ready);
+   if(search?.trim()){
+     const engine=require('./search.cjs');
+     if(params.get('literal')==='1'){
+       const literal=engine.messageLiteral(search,ready);
+       add(literal.sql,...literal.args);
+       indexed=literal.indexed;
+     }else indexed=engine.filter(search,add,ready);
+   }
    if(params.get('medal'))add("json_extract(payload,'$.medalName')=?",params.get('medal').slice(0,80));
    if(+params.get('level')>0)add("CAST(json_extract(payload,'$.medalLevel') AS INTEGER)>=?",+params.get('level'));
    if(params.get('emoji')==='1')add("json_array_length(payload,'$.emojis')>0");

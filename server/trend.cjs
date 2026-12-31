@@ -25,23 +25,16 @@ function textTrend(a, room, unit, terms, scenes) {
   const ftsReady = ready && terms.every((t) => [...t].length >= 3);
   const hitMaps = terms.map((term) => {
     const map = new Map();
-    const useFts = ready && [...term].length >= 3;
-    let rows;
-    if (useFts) {
-      const match = '"' + term.replaceAll('"', '""') + '"';
-      rows = a.rows(
-        "SELECT sceneId,count(*) n,min(time) firstAt FROM chats WHERE room=? AND sceneId!='unassigned' AND rowid IN (SELECT rowid FROM chat_fts WHERE chat_fts MATCH ?) AND instr(lower(text),lower(?))>0 GROUP BY sceneId",
-        room,
-        match,
-        term,
-      );
-    } else {
-      rows = a.rows(
-        "SELECT sceneId,count(*) n,min(time) firstAt FROM chats WHERE rowid IN (SELECT rowid FROM chats INDEXED BY chats_room_text_time WHERE room=? AND instr(lower(text),lower(?))>0) AND sceneId!='unassigned' GROUP BY sceneId",
-        room,
-        term,
-      );
-    }
+    const filter = search.messageLiteral(term, ready);
+    const where = filter.indexed
+      ? 'room=? AND ' + filter.sql
+      : 'rowid IN (SELECT rowid FROM chats INDEXED BY chats_room_text_time WHERE room=? AND ' + filter.sql + ')';
+    const rows = a.rows(
+      "SELECT sceneId,count(*) n,min(time) firstAt FROM chats WHERE " + where +
+        " AND sceneId!='unassigned' GROUP BY sceneId",
+      room,
+      ...filter.args,
+    );
     for (const r of rows) if (sceneSet.has(r.sceneId)) map.set(r.sceneId, r);
     return map;
   });
@@ -94,7 +87,7 @@ function trend(q, p, fill = false) {
     !['scene', 'day', 'week', 'month'].includes(unit) ||
     !terms.length ||
     terms.length > 5 ||
-    terms.some((x) => x.length > 200) ||
+    terms.some((x) => x.length > 200 || x.includes('\0')) ||
     !Number.isSafeInteger(from) ||
     !Number.isSafeInteger(to) ||
     from < 0 ||

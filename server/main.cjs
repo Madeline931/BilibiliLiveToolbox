@@ -433,7 +433,11 @@ if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room
         if (method === 'GET' && path === '/api/export') {
             const table = params.get('type') === 'chats' ? 'chats' : 'records';
             if(params.get('regex')==='1')throw errorOf('正则模式仅支持分页查看，请关闭后导出');
-            if(params.get('advanced')==='1'&&params.get('q')?.trim())require('./search.cjs').parse(params.get('q'));
+            if(params.get('advanced')==='1'&&params.get('q')?.trim()){
+                const search=require('./search.cjs'), q=params.get('q');
+                if(table==='chats'&&params.get('literal')==='1')search.messageLiteral(q,false);
+                else search.parse(q);
+            }
             res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8',
                 'Content-Disposition': 'attachment; filename="bilibili-' + table + '.csv"' });
             await require('./query.cjs').exportPages(reader,table,params,res);

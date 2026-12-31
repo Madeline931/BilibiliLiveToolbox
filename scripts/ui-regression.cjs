@@ -90,7 +90,7 @@ async function test(){
  await page.locator('#compare-result button.sort-column').first().click();
  await el('compare-mode').selectOption('rooms');
  await page.locator('#compare-rooms input[value="90202"]').check();
- await el('compare-go').click();await wait('compare-result','全部交集 1 人');
+ await el('compare-go').click();await wait('compare-result','全部交集1人');
  await wait('compare-result','50.0%');await wait('compare-result','100.0%');
  await el('tab-period').click();await wait('audience-result','发言榜');
  await page.locator('#audience-result button.user').first().click();await wait('viewer-result','UID 701');
@@ -131,8 +131,8 @@ async function test(){
  await page.locator('.highlight-more button').click();
  assert.equal(await highlightRows.count(),56);
  await el('viewer-to').fill('2026-12-07');
- await wait('viewer-result','统计范围 2026-12-06 至 2026-12-07');
- assert.match(await el('viewer-context-text').innerText(),/自定义范围（2026-12-06 至 2026-12-07）/);
+ await wait('viewer-result','统计范围2026-12-06至2026-12-07');
+ assert.match(await el('viewer-context-text').innerText(),/自定义范围（2026-12-06至2026-12-07）/);
  await el('viewer-back').click();
  await page.waitForFunction(old=>Math.abs(window.scrollY-old)<2,y);
  await page.locator('#audience-result button.user').last().click();

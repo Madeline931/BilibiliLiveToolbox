@@ -671,12 +671,14 @@ async function refreshHistory(updateFeed=true) {
 function archiveFilters(forcedKind = null) {
     const params = historyParams();
     const kind = forcedKind || $('history-kind').value;
+    const q = $('history-q').value.trim();
+    const literal = kind === 'chats' && q && q === state.trendText && !$('regex').checked;
     let { from, to } = params;
     if (state.rank && JSON.stringify(params) === state.rankBounds[2]) {
         from = state.rankBounds[0] || from;
         to = state.rankBounds[1] || to;
     }
-    return { ...params, from, to, ...(kind==='chats'?{advanced:1,regex:$('regex').checked?1:'',medal:$('medal').value.trim(),level:$('level').value,guard:$('history-guard').value,emoji:$('emoji-only').checked?1:0}:{}), q: $('history-q').value.trim(), kind,
+    return { ...params, from, to, ...(kind==='chats'?{advanced:1,regex:$('regex').checked?1:'',medal:$('medal').value.trim(),level:$('level').value,guard:$('history-guard').value,emoji:$('emoji-only').checked?1:0}:{}), q, kind, ...(literal ? {literal:1} : {}),
         ...limits('history'), rank: state.rank };
 }
 async function pagedFeed(prefix,target,path,args,epoch,mode,message){
@@ -695,7 +697,7 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
         const badge=$('engine');
         badge.className='engine-badge'+(args.regex?' regex':data.searchEngine==='fts5'?' fts':'');
         badge.title=args.regex?'每页至多1000条候选，单字段前1024字，限时100 ms':data.searchEngine==='fts5'?'已命中SQLite FTS5全文索引':'按索引范围顺序扫描';
-        badge.textContent=args.regex?'正则模式(限时100 ms)':data.searchEngine==='fts5'?'FTS5全文索引':'普通扫描';
+        badge.textContent=args.regex?'正则模式(限时100 ms)':(args.literal?'原文匹配 · ':'')+(data.searchEngine==='fts5'?'FTS5全文索引':'普通扫描');
     }
  const scope=JSON.stringify([args,state[prefix+'Order']]);
     const emptyMsg=!data.items.length&&data.next?(later?'当前扫描窗口内暂无匹配，点击「加载更晚」继续搜索。':'当前扫描窗口内暂无匹配，点击「加载更早」继续搜索。'):message;
@@ -1997,13 +1999,13 @@ async function refreshWall(){
      coverBox.append(img);
     }else coverBox.append(fallback);
     coverBox.append(node('span',{class:'wall-status-pill'+(r.live?' live':'')},r.live?'● 直播中':'○ '+(r.phase||'未开播')));
-    const showRank=m.onlineRank!=null&&(m.online==null||m.onlineRank!==m.online);
+    const showRank=m.onlineRank!=null&&m.onlineRank!==m.online;
     const body=node('div',{class:'wall-body'},
      node('div',{class:'wall-head'},node('strong',{class:'wall-anchor'},name),node('span',{class:'wall-room-id'},r.room)),
      node('div',{class:'wall-title'},r.title||'暂无直播标题'),
      r.live?node('div',{class:'wall-chips'},
       node('span',{class:'wall-chip'},'已播'+durationLabel(Date.now()-r.startedAt)),
-      node('span',{class:'wall-chip',title:m.onlineRank!=null?'在线人数（B站高能用户同口径：'+fmtNum(m.onlineRank)+'）':'实时在线人数'},'在线'+fmtNum(m.online??m.onlineRank)),
+      node('span',{class:'wall-chip',title:m.online==null?'未收到实时在线人数':m.online===m.onlineRank?'实时在线人数与高能人数相同':'实时在线人数'},'在线'+fmtNum(m.online)),
       showRank?node('span',{class:'wall-chip',title:'B站高能用户榜人数'},'高能'+fmtNum(m.onlineRank)):null,
       node('span',{class:'wall-chip muted'},'看过'+fmtNum(m.watched)),
       node('span',{class:'wall-chip muted'},'赞'+fmtNum(m.likeCount))
@@ -2172,6 +2174,7 @@ async function health(){
 setInterval(()=>health().catch(fail),5000);
 function locateScene(room,id,q=''){
  resetRank();resetRollup();
+ state.trendText=q;
  $('medal').value=$('level').value=$('history-guard').value='';$('regex').checked=$('emoji-only').checked=false;
  state.historyRoom=room;state.scene=id;$('history-room').value=room;
  $('history-q').value=q;$('history-kind').value='chats';$('history-window').value='all';$('history-dates').hidden=true;
@@ -2239,6 +2242,7 @@ action('calculate-rollup',async()=>{
 });
 function resetRank() {
     state.rank = '';
+    state.trendText = '';
     $('clear-rank').hidden = true;
 }
 bindForm('token-form', async ({ token: value }, form) => {
@@ -2374,7 +2378,9 @@ action('history-kind', () => {
 }, 'change');
 action('history-amount', () => loadArchive(), 'change');
 let historySearch;
+$('regex').addEventListener('change', () => { state.trendText = ''; });
 $('history-q').addEventListener('input', () => {
+    state.trendText = '';
     clearTimeout(historySearch);
     historySearch = setTimeout(() => void loadArchive().catch(fail), 160);
 });

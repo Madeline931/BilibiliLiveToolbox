@@ -23,7 +23,7 @@ async function run() {
         sceneId: ids[0],
         startedAt: start,
         title: '测试中',
-        metrics: { online: 55 },
+        metrics: { online: 55, onlineRank: 55 },
         writeHealth: { pending: 1, failures: 1 },
       },
       {
@@ -32,7 +32,7 @@ async function run() {
         live: true,
         startedAt: start + 1000,
         title: '稍后开播',
-        metrics: { online: 3 },
+        metrics: { onlineRank: 22 },
       },
       { room: '10203', enabled: true, live: false, title: '已下播' },
       { room: '10204', enabled: false, live: false, title: '停用房间' },
@@ -108,7 +108,11 @@ async function run() {
     }
     await page.goto(addr);
     await el('wall-mode').selectOption('wall');
-    await wait('wall-grid', '在线 55');
+    await wait('wall-grid', '在线55');
+    const rankOnly = page.locator('.wall-card').filter({ hasText: '稍后开播' });
+    assert.match(await rankOnly.innerText(), /在线—/);
+    assert.match(await rankOnly.innerText(), /高能22/);
+    assert.doesNotMatch(await page.locator('.wall-card').filter({ hasText: '测试中' }).innerText(), /高能55/);
     assert.equal(await page.locator('.wall-card').count(), 3);
     await el('wall-only').check();
     await page.waitForFunction(() => document.querySelectorAll('.wall-card').length === 2);
@@ -199,6 +203,33 @@ async function run() {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     await page.locator('#terms-result button').first().click();
     await el('clear-rank').waitFor();
+    // Add these after the exports so their original fixture totals remain unchanged.
+    const phrase = '蓝莓 派对';
+    const messages = [phrase, '派对 欢迎 蓝莓', '无关弹幕'];
+    const added = app.archive.push({
+      chats: messages.map((text, i) => ({
+        room, sceneId: ids[0], key: room + ':dmid:phrase' + i, time: start + 500 + i,
+        user: i === 2 ? phrase : '甲', uid: '902', text,
+      })),
+    });
+    assert.deepEqual(added.rejected, []);
+    await tab('reports');
+    await click('tab-trend');
+    await el('terms').fill(phrase);
+    await el('terms-type').selectOption('text');
+    await wait('terms-result', phrase + ' · 1次');
+    const historyResponse = (term) => page.waitForResponse(r => {
+      const u = new URL(r.url());
+      return u.pathname === '/api/chats' && u.searchParams.get('q') === term;
+    });
+    const [history] = await Promise.all([
+      historyResponse(phrase), page.locator('#terms-result button').first().click(),
+    ]);
+    assert.deepEqual((await history.json()).items.map(x => x.text), [phrase]);
+    await wait('engine', '原文匹配');
+    const [edited] = await Promise.all([historyResponse('派对 蓝莓'), el('history-q').fill('派对 蓝莓')]);
+    assert.ok((await edited.json()).items.some(x => x.text === phrase));
+    console.log('PASS literal trend drill-down, manual AND search, missing online and equal-count deduplication');
     assert.deepEqual(errors, []);
     console.log('PASS wall, diagnostics, FTS, notes, bookmark, cues, tags, twelve downloads, trend and CSP');
   } finally {

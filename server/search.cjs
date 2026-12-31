@@ -159,6 +159,18 @@ function parse(q) {
   if (groups.some((g) => !g.length) || groups.flat().length > 20) throw badInput('表达式不完整或超过 20 词');
   return groups;
 }
+// A trend counts messages containing a contiguous substring. Never match a nickname or UID.
+function messageLiteral(term, ready) {
+  if (term.length > 200 || term.includes('\0')) throw badInput('原文检索最多 200 字且不能包含空字符');
+  const indexed = ready && [...term].length >= 3;
+  const match = 'rowid IN (SELECT rowid FROM chat_fts WHERE chat_fts MATCH ?) AND ';
+  return {
+    indexed,
+    sql: (indexed ? match : '') + 'instr(lower(text),lower(?))>0',
+    args: indexed ? ['"' + term.replaceAll('"', '""') + '"', term] : [term],
+  };
+}
+
 // The index only narrows candidates. Identical literal checks decide all results.
 function filter(q, add, ready) {
   const groups = parse(q);
@@ -191,4 +203,4 @@ function filter(q, add, ready) {
   add('(' + sql + ')', ...values);
   return !!indexed;
 }
-module.exports = { supported, status, reconcile, build, detach, filter, parse };
+module.exports = { supported, status, reconcile, build, detach, filter, parse, messageLiteral };
