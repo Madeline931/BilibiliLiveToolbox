@@ -55,7 +55,7 @@ function notice(message, failed = false, duration = failed ? 10000 : 4100) {
     clearTimeout(noticeTimeout);
     noticeTimeout = setTimeout(() => { alert.hidden = true; }, duration);
 }
-function fail(error) { notice(error.message || String(error), true); }
+function fail(error) { if (error?.name === 'AbortError') return; notice(error.message || String(error), true); }
 
 async function api(path, options = {}) {
     const { method = 'GET', body, binary = false } = options;
@@ -281,9 +281,11 @@ function renderRooms() {
             if (state.tab === 'live') void refreshLive().catch(fail);
             else if (state.tab === 'history') {
                 resetRollup();
+                resetRank();
                 state.historyRoom = item.room;
+                state.scene = '';
                 $('history-room').value = item.room;
-                void loadScenes().catch(fail);
+                void loadScenes(true).catch(fail);
             } else chooseTab('live');
         } }, node('span', { class: 'dot' + cls }), item.anchorName || item.room);
         const edit = !state.local||state.preview?null:node('div', { class: 'room-controls' },
@@ -322,10 +324,12 @@ function liveScope() {
 }
 setInterval(()=>{if(state.tab==='live'&&!state.paused&&!document.hidden&&livePages.size)void refreshLive(true).catch(fail)},30000);
 const livePages=new Map();
-async function deltaPage(table,params,reset,epoch){
+let liveController=null;
+function cancelLive(){liveController?.abort();liveController=null;}
+async function deltaPage(table,params,reset,epoch,signal){
     const scope=JSON.stringify(params),old=livePages.get(table);
     const top=!reset&&old?.scope===scope&&Date.now()-old.synced<30000&&old.items[0];
-    const data=await api(url('/api/'+table,top?{...params,liveWindow:1,after:top.time,afterKey:top.key,order:'asc',windowTag:old.tag}:{...params,liveWindow:1}));
+    const data=await api(url('/api/'+table,top?{...params,liveWindow:1,after:top.time,afterKey:top.key,order:'asc',windowTag:old.tag}:{...params,liveWindow:1}),{signal});
     const append=top&&!data.replace;
     const items=append?[...new Map([...data.items.slice().reverse(),...old.items].map(v=>[v.key,v])).values()].slice(0,params.limit):data.items;
     if(epoch===state.liveEpoch)livePages.set(table,{scope,items,tag:data.windowTag,synced:append?old.synced:Date.now()});
@@ -335,6 +339,7 @@ async function refreshLive(force = false) {
     if($('wall-mode').value==='wall')return;
     const room = liveScope();
     if (state.paused && !force) return;
+    cancelLive();
     const epoch = ++state.liveEpoch;
     if (!room?.sceneId || !room.live) {
         renderRevenue('live-kpis',null);
@@ -342,14 +347,24 @@ async function refreshLive(force = false) {
         feed('live-records', [], '本场记录将在直播期间显示。');
         return;
     }
+    const controller = liveController = new AbortController();
+    const signal = controller.signal;
     const q = $('live-q').value.trim();
     const common = { room: room.room, scene: room.sceneId, q };
-    const [chat, records, summary] = await Promise.all([
-        deltaPage('chats',{ ...common, guard: $('live-guard').value, limit: 1000 },force,epoch),
-        deltaPage('records',{ ...common, kind: state.kind, ...limits('live'), limit: 100 },force,epoch),
-        state.paused&&!force?Promise.resolve(null):api(url('/api/stats',{room:room.room,scene:room.sceneId,summary:1}))
-    ]);
-    if (epoch !== state.liveEpoch || state.tab !== 'live' || state.paused && !force) return;
+    let chat, records, summary;
+    try {
+        [chat, records, summary] = await Promise.all([
+            deltaPage('chats',{ ...common, guard: $('live-guard').value, limit: 1000 },force,epoch,signal),
+            deltaPage('records',{ ...common, kind: state.kind, ...limits('live'), limit: 100 },force,epoch,signal),
+            state.paused&&!force?Promise.resolve(null):api(url('/api/stats',{room:room.room,scene:room.sceneId,summary:1}),{signal})
+        ]);
+    } catch (e) {
+        if (signal.aborted || e?.name === 'AbortError') return;
+        throw e;
+    } finally {
+        if (liveController === controller) liveController = null;
+    }
+    if (signal.aborted || epoch !== state.liveEpoch || state.tab !== 'live' || state.paused && !force) return;
     if(chat.overflow||records.overflow)notice('新增消息超过实时显示上限，已跳到最新记录。完整内容可在历史页查看。');
     if(summary&&(!state.paused||force))renderRevenue('live-kpis',summary);
     feed('live-chats',chat.items,q?'没有匹配的弹幕。':'本场尚未收到弹幕。','replace',JSON.stringify([common,$('live-guard').value]));
@@ -373,12 +388,14 @@ async function jumpBin(b,kind){
 async function loadCalendar(){
     const room=state.historyRoom,month=$('recap-month').value,epoch=++monthEpoch;
     $('heatmap').replaceChildren();$('day-scenes').replaceChildren();
-    if(!room||!month){historyProgress.clear('calendar');return;}
+    if(!room||!month){cancelHistory('calendar');return;}
+    const signal=beginHistory('calendar');
     historyProgress.set('calendar','正在加载月度开播热力图…',null,'',epoch);
     let days;
-    try{({days}=await api(url('/api/calendar',{room,month})));}
+    try{({days}=await api(url('/api/calendar',{room,month}),{signal}));}
+    catch(e){if(signal.aborted||e?.name==='AbortError')return;throw e;}
     finally{historyProgress.clear('calendar',epoch);}
-    if(epoch!==monthEpoch||room!==state.historyRoom)return;
+    if(signal.aborted||epoch!==monthEpoch||room!==state.historyRoom)return;
     const max=Math.max(1,...days.map(x=>x.chats));
     const tiles=days.map((d,i)=>{
         const desc=d.day+' · '+d.chats+'条 · '+money.format(d.yuan);
@@ -402,12 +419,14 @@ async function loadReplay(){
     $('replay-panel').hidden=!enabled;
     for(const id of ['bin-focus','highlights','recap-events','replay-strip','recap-meta'])$(id).replaceChildren();
     $('bookmark-add').disabled=$('cue-open').disabled=true;
-    if(!enabled){historyProgress.clear('replay');return;}
+    if(!enabled){cancelHistory('replay');return;}
+    const signal=beginHistory('replay');
     historyProgress.set('replay','正在加载全场时间轴与场次事件…',null,'',epoch);
     let d;
-    try{d=await api(url('/api/replay',{room,scene,minutes:$('recap-step').value}));}
+    try{d=await api(url('/api/replay',{room,scene,minutes:$('recap-step').value}),{signal});}
+    catch(e){if(signal.aborted||e?.name==='AbortError')return;throw e;}
     finally{historyProgress.clear('replay',epoch);}
-    if(epoch!==replayEpoch||state.scene!==scene||room!==state.historyRoom)return;
+    if(signal.aborted||epoch!==replayEpoch||state.scene!==scene||room!==state.historyRoom)return;
     const maxC=Math.max(1,...d.bins.map(x=>x.chats)),maxY=Math.max(.0001,...d.bins.map(x=>x.yuan));
     const desc=b=>beijing(b.at)+' — '+beijing(b.to)+' · '+b.chats+'条弹幕 · 发言'+b.speakers+'人（缺UID按昵称估计） · '+money.format(b.yuan)+' · 采集空档'+(b.gapMs/1000)+'秒';
     const bar=value=>{const n=node('i');n.style.height=value*100+'%';return n};
@@ -562,23 +581,26 @@ function sceneLabel(scene){
     return fmt(scene.startedAt)+' ~ '+end+' · '+(scene.title||'直播场次');
 }
 let scenesEpoch=0;
-async function loadScenes() {
+async function loadScenes(autoLatest = false) {
     const expectedRoom = state.historyRoom;
     const menu = $('history-scene');
     const epoch = ++scenesEpoch;
+    const signal = beginHistory('scenes');
     let scenes = [];
     if (expectedRoom) {
         historyProgress.set('scenes', '正在读取房间场次列表…', 20, '', epoch);
-        try { scenes = (await api(url('/api/scenes', { room: expectedRoom }))).scenes; }
+        try { scenes = (await api(url('/api/scenes', { room: expectedRoom }), { signal })).scenes; }
+        catch (e) { if (signal.aborted || e?.name === 'AbortError') return; throw e; }
         finally { historyProgress.clear('scenes', epoch); }
     } else historyProgress.clear('scenes');
-    if (expectedRoom !== state.historyRoom || epoch !== scenesEpoch) return;
+    if (signal.aborted || expectedRoom !== state.historyRoom || epoch !== scenesEpoch) return;
     state.historyScenes = scenes;
     if(!expectedRoom||state.scene&&state.scene!=='unassigned'&&!scenes.some(scene=>scene.id===state.scene))state.scene='';
     menu.replaceChildren(opt('', '跨场次'), ...scenes.map(scene => opt(scene.id,
         sceneLabel(scene))),
         ...(expectedRoom ? [opt('unassigned', '未归入场次')] : []));
-    if(state.previewFirst&&scenes.length){state.scene=scenes[0].id;state.previewFirst=false}
+    if((state.previewFirst||autoLatest)&&!state.scene&&scenes.length){state.scene=scenes[0].id;state.previewFirst=false}
+    else if(state.previewFirst&&scenes.length){state.scene=scenes[0].id;state.previewFirst=false}
     menu.value = state.scene;
     $('recap').hidden=!expectedRoom;
     $('recap-month').value=new Date((scenes[0]?.startedAt||Date.now())+28800000).toISOString().slice(0,7);
@@ -660,11 +682,13 @@ async function refreshHistory(updateFeed=true) {
     if(updateFeed)void loadReplay().catch(fail);
     const epoch = ++state.historyEpoch;
     const params = historyParams();
+    const signal = beginHistory('stats');
     if(updateFeed)historyProgress.set('stats', '正在统计弹幕、营收与榜单…', null, '', epoch);
     let data;
-    try { data = await api(url('/api/stats', params)); }
+    try { data = await api(url('/api/stats', params), { signal }); }
+    catch (e) { if (signal.aborted || e?.name === 'AbortError') return; throw e; }
     finally { if(updateFeed)historyProgress.clear('stats', epoch); }
-    if (state.tab !== 'history' || epoch !== state.historyEpoch) return;
+    if (signal.aborted || state.tab !== 'history' || epoch !== state.historyEpoch) return;
     renderStats(data, JSON.stringify(params));
     if(updateFeed)await loadArchive();
 }
@@ -681,7 +705,7 @@ function archiveFilters(forcedKind = null) {
     return { ...params, from, to, ...(kind==='chats'?{advanced:1,regex:$('regex').checked?1:'',medal:$('medal').value.trim(),level:$('level').value,guard:$('history-guard').value,emoji:$('emoji-only').checked?1:0}:{}), q, kind, ...(literal ? {literal:1} : {}),
         ...limits('history'), rank: state.rank };
 }
-async function pagedFeed(prefix,target,path,args,epoch,mode,message){
+async function pagedFeed(prefix,target,path,args,epoch,mode,message,signal=null){
     const old=feedStates.get(target);
     const ascending=state[prefix+'Order']==='asc';
     const sorted=old?.rows||[];
@@ -691,8 +715,8 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
     const params={...args,limit:80,order:later?'asc':'desc'};
     if(earlier){const cursor=state[prefix+'Earlier']||(edge?[edge.time,edge.key]:null);if(cursor){params.before=cursor[0];params.beforeKey=cursor[1];}}
     if(later){const cursor=state[prefix+'Later']||(edge?[edge.time,edge.key]:null);if(cursor){params.after=cursor[0];params.afterKey=cursor[1];}}
-    const data=await api(url(path,params));
-    if(epoch!==state[prefix+'Epoch'])return;
+    const data=await api(url(path,params),signal?{signal}:{});
+    if(signal?.aborted||epoch!==state[prefix+'Epoch'])return;
     if(prefix==='archive'&&data.searchEngine){
         const badge=$('engine');
         badge.className='engine-badge'+(args.regex?' regex':data.searchEngine==='fts5'?' fts':'');
@@ -710,11 +734,13 @@ async function pagedFeed(prefix,target,path,args,epoch,mode,message){
 async function loadArchive(mode='') {
     const epoch=++state.archiveEpoch,args=archiveFilters(),chats=args.kind==='chats';
     if(state.tab!=='history')return;
+    const signal=beginHistory('archive');
     const label=mode==='earlier'?'正在加载更早的归档记录…':mode==='later'?'正在加载更晚的归档记录…':'正在检索归档记录…';
     historyProgress.set('archive',label,null,'',epoch);
     try{
-        return await pagedFeed('archive','archive-feed',chats?'/api/chats':'/api/records',{...args,kind:['chats','records'].includes(args.kind)?'':args.kind},epoch,mode,'当前筛选条件下暂无归档。');
-    }finally{historyProgress.clear('archive',epoch);}
+        return await pagedFeed('archive','archive-feed',chats?'/api/chats':'/api/records',{...args,kind:['chats','records'].includes(args.kind)?'':args.kind},epoch,mode,'当前筛选条件下暂无归档。',signal);
+    }catch(e){if(signal.aborted||e?.name==='AbortError')return;throw e;}
+    finally{historyProgress.clear('archive',epoch);}
 }
 async function download(type) {
     const params = archiveFilters(type === 'chats' ? 'chats' : null);
@@ -1030,6 +1056,22 @@ function createViewProgress(hostId){
 }
 const historyProgress=createViewProgress('history-progress');
 const reportsProgress=createViewProgress('reports-progress');
+const historyRequests=new Map();
+function cancelHistory(id){
+    historyRequests.get(id)?.abort();
+    historyRequests.delete(id);
+    historyProgress.clear(id);
+}
+function beginHistory(id){
+    cancelHistory(id);
+    const controller=new AbortController();
+    historyRequests.set(id,controller);
+    return controller.signal;
+}
+function stopHistory(){
+    for(const id of [...historyRequests.keys()])cancelHistory(id);
+    historyProgress.clear();
+}
 function analysisLine(label,value,fraction=null){
     return node('div',{class:'analysis-line'},node('span',{},label),node('strong',{},value),
         fraction==null?null:analysisMeter(fraction));
@@ -1864,7 +1906,8 @@ action('index-start',async()=>{await api('/api/search-index',{method:'POST',body
 function chooseTab(tab) {
     const origin=state.tab;state.tab = tab;
     if(tab==='reports')void openReports(origin).catch(fail);else stopReports();
-    if(tab!=='history')historyProgress.clear();
+    if(tab!=='history')stopHistory();
+    if(tab!=='live'){cancelLive();wallController?.abort();wallController=null;}
     clearTimeout(archiveTimer);
     if(tab==='settings'&&state.local){void indexStatus().catch(fail);void health().catch(fail);void archivePanel();void storagePanel().catch(fail)}
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
@@ -1875,8 +1918,13 @@ function chooseTab(tab) {
         else button.removeAttribute('aria-current');
     }
     t('page-title', tabs[tab][0]); t('page-info', tabs[tab][1]);
-    if (tab === 'history') void loadScenes().catch(fail);
-    else scheduleRefresh(0);
+    if (tab === 'history') {
+        if (!state.historyRoom) {
+            const pick = [state.room, state.rooms.find(r => r.live)?.room, state.rooms[0]?.room, state.archiveRooms[0]].find(Boolean) || '';
+            if (pick) { state.historyRoom = pick; $('history-room').value = pick; }
+        }
+        void loadScenes(true).catch(fail);
+    } else scheduleRefresh(0);
 }
 let timer;
 function historyViewingEnded() {
@@ -1978,15 +2026,18 @@ action('export-report',async()=>{
  const blob=fmt==='png'?await png(m):new Blob([fmt==='md'?markdown(m):JSON.stringify(m,null,2)],{type:fmt==='md'?'text/markdown;charset=utf-8':'application/json'});
  saveBlob(blob,'B站-'+kind+'-'+room+'.'+fmt);
 });
-let wallBusy=false;
+let wallBusy=false,wallController=null;
 async function refreshWall(){
  const show=$('wall-mode').value==='wall';
  $('wall-host').hidden=!show;
  for(let e=$('live-scope');e;e=e.nextElementSibling)e.classList.toggle('wall-away',show);
- if(!show||wallBusy||state.tab!=='live'||document.hidden)return;
+ if(!show){wallController?.abort();wallController=null;return;}
+ if(wallBusy||state.tab!=='live'||document.hidden)return;
  wallBusy=true;
+ const controller=wallController=new AbortController();
  try{
-  const {rooms}=await api('/api/live-wall'),key=$('wall-sort').value;
+  const {rooms}=await api('/api/live-wall',{signal:controller.signal}),key=$('wall-sort').value;
+  if(controller.signal.aborted||state.tab!=='live'||$('wall-mode').value!=='wall')return;
   const cards=rooms.filter(r=>!$('wall-only').checked||r.live).sort((a,b)=>Number(!!b.live)-Number(!!a.live)||(b[key]||0)-(a[key]||0)).map(r=>{
     const m=r.metrics||{};
     const fmtNum=v=>v==null?'—':formatter.format(v);
@@ -2045,7 +2096,8 @@ async function refreshWall(){
     }},coverBox,body,side);
   });
   $('wall-grid').replaceChildren(...(cards.length?cards:[blank('没有符合条件的监测房间')]));
- }finally{wallBusy=false}
+ }catch(e){if(!controller.signal.aborted&&e?.name!=='AbortError')throw e;}
+ finally{if(wallController===controller)wallController=null;wallBusy=false}
 }
 for(const id of ['wall-sort','wall-only','wall-mode'])action(id,async()=>{await refreshWall();if(id==='wall-mode')await refreshLive(true)},'change');
 setInterval(()=>{if(state.tab==='live'&&$('wall-mode').value==='wall')void refreshWall().catch(fail)},5000);
@@ -2219,7 +2271,7 @@ action('audit',async()=>{
 let rollupEpoch=0;
 function resetRollup(){
     rollupEpoch++;
-    historyProgress.clear('rollup');
+    cancelHistory('rollup');
     t('rollup-result','');
     $('calculate-rollup').disabled=false;
 }
@@ -2227,16 +2279,17 @@ action('calculate-rollup',async()=>{
     const room=state.historyRoom;
     if(!room)throw Error('请先选择房间');
     const epoch=++rollupEpoch;
+    const signal=beginHistory('rollup');
     $('rollup-result').replaceChildren(progressCard('正在合并全部场次并统计全量热词与表情…'));
     historyProgress.set('rollup','正在合并该房间全部场次统计…',null,'',epoch);
     $('calculate-rollup').disabled=true;
     let r;
-    try{r=await api(url('/api/aggregate',{room}))}
+    try{r=await api(url('/api/aggregate',{room}),{signal})}
     catch(e){
-        if(epoch===rollupEpoch&&room===state.historyRoom)t('rollup-result',e.message);
+        if(!signal.aborted&&e?.name!=='AbortError'&&epoch===rollupEpoch&&room===state.historyRoom)t('rollup-result',e.message);
         return;
     }finally{historyProgress.clear('rollup',epoch);if(epoch===rollupEpoch)$('calculate-rollup').disabled=false}
-    if(epoch!==rollupEpoch||room!==state.historyRoom)return;
+    if(signal.aborted||epoch!==rollupEpoch||room!==state.historyRoom)return;
     $('rollup-result').replaceChildren(analysisKpis([['场次',r.scenes,'房间'+room],['弹幕总计',r.total+'条弹幕'],
       ['发言身份',r.uniqueUsers],['昵称估计',r.estimated]],1),analysisGrid(rankCard('全量热词 · Top 20',r.wordRank),rankCard('全量表情 · Top 20',r.emojiRank,'emoji')));
 });
@@ -2357,7 +2410,7 @@ action('history-room', () => {
     resetRollup();
     state.scene = '';
     resetRank();
-    return loadScenes();
+    return loadScenes(Boolean(state.historyRoom));
 }, 'change');
 action('history-scene', () => {
     state.scene = $('history-scene').value;

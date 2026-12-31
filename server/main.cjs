@@ -155,7 +155,7 @@ function createApp(options = {}) {
             response.setHeader('Referrer-Policy', 'no-referrer');
             response.setHeader('X-Content-Type-Options', 'nosniff');
             Promise.resolve(handle(request, response, localListener)).catch(error => {
-                if (response.destroyed) return;
+                if (response.destroyed || error?.code === 'ABORT_ERR' || error?.status === 499) return;
                 if (response.headersSent) { response.destroy(); return; }
                 if (!error.status && (error.code?.startsWith('SQLITE') || error instanceof TypeError)) {
                     console.error('Local request failed:', error.message);
@@ -262,9 +262,12 @@ if(path==='/api/storage'){
             }
             return reply(res,store.status());
         }
+        const reqAbort = new AbortController();
+        res.once('close', () => { if (!res.writableEnded) reqAbort.abort(); });
+        const runRead = (kind, q) => reader.run(kind, q, reqAbort.signal);
         if(path==='/api/audit'&&method==='GET'){
             if(!local)throw errorOf('仅限本机',403);
-            return reply(res,await reader.run('audit',url.searchParams));
+            return reply(res,await runRead('audit',url.searchParams));
         }
         if (path === '/api/archive-maintenance') {
             if (!local) throw errorOf('归档维护仅限本机',403);
@@ -357,7 +360,7 @@ if(path==='/api/storage'){
             }
             return reply(res, result);
         }
-        if (method === 'GET' && path === '/api/diagnostics/scenes') return reply(res, await reader.run('diagnostics',url.searchParams));
+        if (method === 'GET' && path === '/api/diagnostics/scenes') return reply(res, await runRead('diagnostics',url.searchParams));
         if(path==='/api/autostart'){
             if(method==='GET')return reply(res,await autostart.status({fresh:url.searchParams.get('fresh')==='1'}));
             if(method==='POST'){
@@ -405,7 +408,7 @@ if(path==='/api/storage'){
         const room = roomId(params.get('room'));
         if (room) params.set('room', archive.canonical(room));
         if(['/api/scene-tags','/api/scene-meta','/api/bookmarks'].includes(path)){
- if(method==='GET')return reply(res,await reader.run(path.slice(5),params));
+ if(method==='GET')return reply(res,await runRead(path.slice(5),params));
  if(!local||options.preview)throw errorOf('仅限本机写入',403);
  const data=method==='DELETE'&&params.has('id')?{}:await body(req);
  return reply(res,require('./annotations.cjs').handle(archive,path.slice(5),method,params,data));
@@ -414,21 +417,21 @@ if(method==='GET'&&path==='/api/live-wall'){
  const list=rooms.statuses(true).filter(x=>x.enabled);
  const args=new URLSearchParams();
  for(const x of list)if(x.live&&x.sceneId)args.append(x.room,x.sceneId);
- const totals=args.size?await reader.run('wall',args):{};
+ const totals=args.size?await runRead('wall',args):{};
  return reply(res,{rooms:list.map(({room,live,title,anchorName,cover,startedAt,metrics,phase})=>({room,live,title,anchorName,cover:cover||'',startedAt,metrics,phase,...totals[room]}))});
 }
 if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
-        if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await reader.run(path.slice(5),params));
-        if(method==='GET'&&path==='/api/aggregate')return reply(res,await reader.run('aggregate',params));
-        if(method==='GET'&&path==='/api/stats')return reply(res,await reader.run('stats',params));
+        if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await runRead(path.slice(5),params));
+        if(method==='GET'&&path==='/api/aggregate')return reply(res,await runRead('aggregate',params));
+        if(method==='GET'&&path==='/api/stats')return reply(res,await runRead('stats',params));
         if (method === 'GET' && path === '/api/chats'){
  if(!params.has('advanced')&&!params.has('liveWindow'))params.set('advanced','1');
- return reply(res,await reader.run('chats',params));
+ return reply(res,await runRead('chats',params));
 }
-        if (method === 'GET' && path === '/api/records') return reply(res, await reader.run('records',params));
+        if (method === 'GET' && path === '/api/records') return reply(res, await runRead('records',params));
         if (method === 'GET' && path === '/api/timeline') {
             if (!params.get('uid') && !params.get('name')) throw errorOf('请选择要查询的观众');
-            return reply(res, await reader.run('timeline',params));
+            return reply(res, await runRead('timeline',params));
         }
         if (method === 'GET' && path === '/api/export') {
             const table = params.get('type') === 'chats' ? 'chats' : 'records';

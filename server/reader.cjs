@@ -63,23 +63,34 @@ function priority(kind,p){
  if(kind==='period'&&p.get('part')==='content')return 2;
  return 1;
 }
-function lane(a,file,lowPriority=false){
+function abortErr(){return Object.assign(Error('查询已取消'),{status:499,code:'ABORT_ERR'})}
+function lane(a,file,lowPriority=false,abortable=false){
  let proc,active,closed=false;
  const queue=[];
+ function detach(job){
+    if(job?.signal&&job.onAbort){job.signal.removeEventListener('abort',job.onAbort);job.onAbort=null;}
+ }
  function finish(error,value){
     if(!active)return;
     clearTimeout(active.timer);
     const job=active;active=null;
+    detach(job);
     if(error)job.reject(error);else job.resolve(value);
     pump();
  }
  function lost(child,err){
     if(proc!==child)return;
-    proc=null;child.kill();finish(err);
+    proc=null;try{child.kill()}catch{}finish(err);
  }
  function pump(){
-   if(active||closed||!queue.length)return;
-   active=queue.shift();
+   if(active||closed)return;
+   while(queue.length){
+     const next=queue.shift();
+     if(next.signal?.aborted){detach(next);next.reject(abortErr());continue;}
+     active=next;
+     break;
+   }
+   if(!active)return;
    if(!proc){
      const c=proc=spawn(process.execPath,isSea()?['--reader']:[join(__dirname,'main.cjs'),'--reader'],{windowsHide:true,stdio:['ignore','ignore','ignore','ipc']});
      if(lowPriority)c.once('spawn',()=>{
@@ -97,17 +108,32 @@ function lane(a,file,lowPriority=false){
    }
    const child=proc;
    active.timer=setTimeout(()=>lost(child,Error('查询超时')),300000);
-   child.send({file,version:a.mutationVersion,kind:active.kind,args:active.args},e=>{if(e&&proc===child)lost(child,e)});
+   try{
+     child.send({file,version:a.mutationVersion,kind:active.kind,args:active.args},e=>{if(e&&proc===child)lost(child,e)});
+   }catch(e){if(proc===child)lost(child,e)}
  }
- function run(kind,p){
+ function run(kind,p,signal=null){
+   if(signal?.aborted)return Promise.reject(abortErr());
    if(closed||queue.length>48)return Promise.reject(Object.assign(Error('查询队列繁忙'),{status:503}));
-   return new Promise((resolve,reject)=>{const rank=priority(kind,p);
+   return new Promise((resolve,reject)=>{
+     const rank=priority(kind,p);
+     const job={kind,rank,args:p.toString(),resolve,reject,signal,onAbort:null};
+     if(signal){
+       job.onAbort=()=>{
+         const pos=queue.indexOf(job);
+         if(pos>=0){queue.splice(pos,1);detach(job);reject(abortErr());return;}
+         if(abortable&&active===job&&proc)lost(proc,abortErr());
+       };
+       signal.addEventListener('abort',job.onAbort,{once:true});
+     }
      const index=queue.findIndex(x=>x.rank>rank);
-     queue.splice(index<0?queue.length:index,0,{kind,rank,args:p.toString(),resolve,reject});pump()});
+     queue.splice(index<0?queue.length:index,0,job);
+     pump();
+   });
  }
  return {run,busy:()=>!!active||!!queue.length,close(){
    closed=true;
-   for(const job of queue.splice(0))job.reject(Error('服务关闭'));
+   for(const job of queue.splice(0)){detach(job);job.reject(Error('服务关闭'))}
    if(proc)lost(proc,Error('服务关闭'));
  }};
 }
@@ -115,12 +141,12 @@ function reader(a,file,{autoWarm=true}={}){
  // Retain only final Top 10 results. A foreground snapshot validates the key
  // on every poll. Background work never occupies the live or interactive lane.
  const ready=new Map(),pending=new Set();
- const live=lane(a,file),interactive=lane(a,file),background=lane(a,file,true);
+ const live=lane(a,file),interactive=lane(a,file,false,true),background=lane(a,file,true);
  let closed=false;
- function run(kind,p){
+ function run(kind,p,signal=null){
    const fast=kind==='wall'||(kind==='stats'&&p.get('summary')==='1')||
      (['chats','records'].includes(kind)&&!p.has('regex')&&!p.has('advanced')&&p.get('liveWindow')==='1');
-   const job=(fast?live:interactive).run(kind,p);
+   const job=(fast?live:interactive).run(kind,p,signal);
    if(kind==='term-trend')return job.then(result=>{
  const key='trend:'+result.room;
  if(result.pending&&!closed&&!pending.has(key)&&pending.size<8){

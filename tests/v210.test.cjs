@@ -184,3 +184,32 @@ test('210 UI polish: arbitrary text trend (scan & FTS5), room covers, and UI con
   assert.match(html, /<span>仅看开播中<\/span><input id="wall-only"/);
   assert.ok(html.includes('<option value="text">任意文本</option>'));
 });
+
+test('210 reader abort & history cancellation prevent socket starvation', async (t) => {
+  const { r, p } = fixture(t);
+
+  // Pre-aborted signal rejects immediately without spawning or queuing work
+  const pre = new AbortController();
+  pre.abort();
+  await assert.rejects(() => r.run('calendar', p({ month: '2026-12' }), pre.signal), err => err.code === 'ABORT_ERR');
+
+  // Aborting an active and a queued interactive job cleanly recovers the lane
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = r.run('stats', p({}), ac1.signal);
+  const p2 = r.run('calendar', p({ month: '2026-12' }), ac2.signal);
+  ac2.abort();
+  ac1.abort();
+  await assert.rejects(() => p2, err => err.code === 'ABORT_ERR');
+  await assert.rejects(() => p1, err => err.code === 'ABORT_ERR');
+
+  // Lane remains healthy immediately after cancellation
+  const cal = await r.run('calendar', p({ month: '2026-12' }));
+  assert.ok(Array.isArray(cal.days) && cal.days.length === 31);
+
+  // Frontend guards: history requests abort on tab leave & auto-pick room/scene
+  const appSrc = fs.readFileSync(path.join(__dirname, '../web/app.mjs'), 'utf8');
+  assert.ok(appSrc.includes("if(tab!=='history')stopHistory();"));
+  assert.ok(appSrc.includes("if(tab!=='live'){cancelLive();"));
+  assert.ok(appSrc.includes('void loadScenes(true).catch(fail);'));
+});
