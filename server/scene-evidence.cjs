@@ -12,6 +12,7 @@ const RECEIVED_SOURCE_ORDER = ['desktop-ws', 'userscript-ws', 'userscript-dom', 
 
 const evMillis = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 && Number(value) <= MAX_TIME_MS ? Number(value) : 0;
 const evStr = (value, max = 400) => String(value ?? '').slice(0, max);
+const isShutdownInferredId = id => typeof id === 'string' && id.startsWith('desktop-shutdown:');
 
 function evRangesUnion(ranges) {
     const grouped = [];
@@ -406,12 +407,13 @@ function validateAndMergeScene(rawOld, rawIncoming, ctx = {}) {
     const priorIds = new Set(existing.map(p => p.recoveryId));
     const derivedOffline = [];
     for (const p of history) {
-        derivedOffline.push([p.targetEndAt, p.from]);
+        if (!isShutdownInferredId(p.targetEndId)) derivedOffline.push([p.targetEndAt, p.from]);
         if (priorIds.has(p.recoveryId)) continue;
         events.push({
             eventId: 'reopen:' + incoming.id + ':' + p.targetEndAt + ':' + p.to,
             sceneId: incoming.id, room: incoming.room, type: 'REOPENED',
-            reason: 'verified_recovery', source: p.source, observedAt: p.to, occurredAt: null,
+            reason: isShutdownInferredId(p.targetEndId) ? 'shutdown_reconciled' : 'verified_recovery',
+            source: p.source, observedAt: p.to, occurredAt: null,
             details: { from: p.from, to: p.to, targetEndAt: p.targetEndAt, targetEndId: p.targetEndId, recoveryId: p.recoveryId }
         });
     }
@@ -474,7 +476,10 @@ function validateAndMergeScene(rawOld, rawIncoming, ctx = {}) {
     let mergedInferred = oldInferred;
     let mergedInferredSource = old?.inferredSource || '';
     let mergedInferredId = old?.inferredId || '';
-    if (incomingInferred > mergedInferred) {
+    if (incomingInferred > mergedInferred || (
+        incomingInferred > 0 && incomingInferred === mergedInferred &&
+        mergedInferredSource === 'desktop-shutdown' && incoming.inferredSource && incoming.inferredSource !== 'desktop-shutdown'
+    )) {
         mergedInferred = incomingInferred;
         mergedInferredSource = incoming.inferredSource || src;
         mergedInferredId = incoming.inferredId || ('inf:' + incoming.id + ':' + incomingInferred);
@@ -536,9 +541,12 @@ function validateAndMergeScene(rawOld, rawIncoming, ctx = {}) {
             details: { endEvidenceId: mergedEndId, prevState: oldState }
         });
     }
-    if (mergedInferred > oldInferred) {
+    if (mergedInferred > oldInferred || (
+        mergedInferred > 0 && mergedInferred === oldInferred &&
+        old?.inferredSource === 'desktop-shutdown' && mergedInferredSource && mergedInferredSource !== 'desktop-shutdown'
+    )) {
         events.push({
-            eventId: 'inferred:' + incoming.id + ':' + mergedInferred,
+            eventId: 'inferred:' + incoming.id + ':' + mergedInferred + (mergedInferredSource !== 'desktop-shutdown' && old?.inferredSource === 'desktop-shutdown' && mergedInferred === oldInferred ? ':reconciled' : ''),
             sceneId: incoming.id, room: incoming.room, type: 'INFERRED_END',
             reason: mergedInferredSource || 'inferred', source: mergedInferredSource || src,
             observedAt: mergedInferred, occurredAt: null,
@@ -553,6 +561,10 @@ function validateAndMergeScene(rawOld, rawIncoming, ctx = {}) {
     delete base.titleAt;
     delete base.evidenceSource;
     delete base.endOccurredAt;
+    if (mergedEndSource !== 'manual') {
+        delete base.manualEndAt;
+        delete base.manualEndUpdatedAt;
+    }
 
     const merged = {
         ...base,
@@ -614,5 +626,6 @@ module.exports = {
     normalizeLegacyScene,
     validateRecoveryProof,
     validateAndMergeScene,
-    isInOfflineInterval
+    isInOfflineInterval,
+    isShutdownInferredId
 };

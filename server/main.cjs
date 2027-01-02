@@ -413,6 +413,23 @@ if(path==='/api/storage'){
  const data=method==='DELETE'&&params.has('id')?{}:await body(req);
  return reply(res,require('./annotations.cjs').handle(archive,path.slice(5),method,params,data));
 }
+if(path==='/api/scene-end'){
+ if(method!=='PUT')throw errorOf('方法不支持',405);
+ if(!local||options.preview)throw errorOf('仅限本机写入',403);
+ const targetRoom=room?archive.canonical(room):'';
+ const sceneId=String(params.get('scene')||'').slice(0,100);
+ if(!targetRoom||!sceneId)throw errorOf('请选择要补录的场次');
+ if(rooms.statuses().some(r=>r.room===targetRoom&&r.live===true&&r.sceneId===sceneId)){
+   throw errorOf('本场仍在直播或正在同步，请等待下播后再补录',409);
+ }
+ const data=await body(req);
+ const updated=archive.setManualSceneEnd(targetRoom,sceneId,data);
+ rooms.syncScene(targetRoom,updated);
+ queries.statsCache.clear();
+ queries.rankCache.clear();
+ change('archive',targetRoom,[sceneId]);
+ return reply(res,{ok:true,scene:updated});
+}
 if(method==='GET'&&path==='/api/live-wall'){
  const list=rooms.statuses(true).filter(x=>x.enabled);
  const args=new URLSearchParams();
@@ -489,7 +506,7 @@ if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room
         close() {
             if (stopped) return;
             stopped = true;
-            const stopReport = rooms.stop();
+            const stopReport = rooms.stop({ markShutdown: true });
             if (stopReport?.unsavedCount > 0) {
                 console.error(`[BilibiliLiveToolbox] 退出时仍有 ${stopReport.unsavedCount} 条待落盘记录（已备用落盘 ${stopReport.spilledCount || 0}，可能丢失 ${stopReport.droppedCount || 0}）`);
             }

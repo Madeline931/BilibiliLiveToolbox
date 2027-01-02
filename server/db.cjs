@@ -1127,6 +1127,117 @@ class Archive {
         return [...list];
     }
 
+    setManualSceneEnd(roomInput, sceneId, opts = {}) {
+        const supplied = roomId(roomInput);
+        if (!supplied) throw Object.assign(Error('请选择房间'), { status: 400 });
+        const room = this.canonical(supplied);
+        const sid = String(sceneId || '').slice(0, 100);
+        if (!sid || sid === 'unassigned') throw Object.assign(Error('请选择单场直播'), { status: 400 });
+        const row = this.one('SELECT id,startedAt,lastLiveAt,endedAt,payload FROM scenes WHERE room=? AND id=?', room, sid);
+        if (!row) throw Object.assign(Error('未找到本房间对应场次'), { status: 404 });
+        const scene = SE.normalizeLegacyScene(dataOf(row));
+        if (!scene) throw Object.assign(Error('场次数据无效'), { status: 400 });
+        const now = this.now();
+        if (this.active(scene, now)) throw Object.assign(Error('本场仍在直播或正在同步，请等待下播后再补录'), { status: 409 });
+
+        const prevState = SE.deriveSceneState(scene);
+        const maxCov = (scene.coverage || []).reduce((m, r) => Math.max(m, millis(r?.[1])), 0);
+        const minEnd = Math.max(scene.startedAt, maxCov, millis(scene.lastLiveAt));
+
+        if (opts && opts.clear === true) {
+            if (scene.endEvidenceSource !== 'manual') throw Object.assign(Error('仅手动补录的下播时间支持恢复为下播未知'), { status: 400 });
+            const hasInferred = millis(scene.inferredAt) >= millis(scene.lastLiveAt) && millis(scene.inferredAt) > 0;
+            const restoredInferredAt = hasInferred ? millis(scene.inferredAt) : Math.max(now, minEnd);
+            const restoredSource = hasInferred ? (scene.inferredSource || 'desktop-init-poll') : 'manual-cleared';
+            const restoredId = hasInferred && scene.inferredId ? scene.inferredId : ('desktop-inf:' + sid + ':' + restoredInferredAt);
+            const restoredEst = Math.min(restoredInferredAt, Math.max(millis(scene.estimatedEndedAt), minEnd));
+            const next = {
+                ...scene,
+                endedAt: 0,
+                endEvidenceAt: 0,
+                endEvidenceSource: '',
+                endEvidenceId: '',
+                inferredAt: restoredInferredAt,
+                inferredSource: restoredSource,
+                inferredId: restoredId,
+                estimatedEndedAt: restoredEst,
+                sceneState: 'INFERRED_ENDED',
+                protocolVersion: Math.max(scene.protocolVersion || 1, SE.PROTOCOL_VERSION)
+            };
+            delete next.manualEndAt;
+            delete next.manualEndUpdatedAt;
+            delete next.endOccurredAt;
+            return this.atomic(() => {
+                this.run(
+                    'UPDATE scenes SET endedAt=?,revision=?,payload=? WHERE id=?',
+                    0, ++this.change, JSON.stringify(next), sid
+                );
+                this.recordSceneEvent({
+                    eventId: 'manual-end-clear:' + sid + ':' + now + ':' + this.change,
+                    sceneId: sid,
+                    room,
+                    type: 'MANUAL_END_CLEARED',
+                    reason: 'manual-cleared',
+                    source: 'manual',
+                    observedAt: now,
+                    occurredAt: null,
+                    details: { prevEndedAt: scene.endedAt || 0, estimatedEndedAt: restoredEst }
+                });
+                this.bumpSceneDataVersion(room, sid);
+                this.dataVersion++;
+                this.mutationVersion++;
+                this.bumpRoom(room);
+                this.invalidateSceneCache(room, sid);
+                return next;
+            });
+        }
+
+        let targetEnd = millis(opts?.endedAt);
+        if (!targetEnd) throw Object.assign(Error('请填写有效的下播时间'), { status: 400 });
+        if (targetEnd > now + 60000) throw Object.assign(Error('下播时间不能晚于当前时间'), { status: 400 });
+        if (targetEnd < minEnd && minEnd - targetEnd < 1000) targetEnd = minEnd;
+        if (targetEnd < minEnd) throw Object.assign(Error('下播时间不能早于最后采集或在线时间'), { status: 400 });
+        const nextScene = this.one('SELECT startedAt FROM scenes WHERE room=? AND startedAt>? ORDER BY startedAt ASC LIMIT 1', room, scene.startedAt);
+        if (nextScene && targetEnd > nextScene.startedAt) throw Object.assign(Error('下播时间不能晚于下一场开播时间'), { status: 400 });
+
+        const endId = 'manual-end:' + sid + ':' + targetEnd;
+        const next = {
+            ...scene,
+            endedAt: targetEnd,
+            endEvidenceAt: targetEnd,
+            endEvidenceSource: 'manual',
+            endEvidenceId: endId,
+            sceneState: 'ENDED',
+            manualEndAt: targetEnd,
+            manualEndUpdatedAt: now,
+            protocolVersion: Math.max(scene.protocolVersion || 1, SE.PROTOCOL_VERSION)
+        };
+        delete next.endOccurredAt;
+        return this.atomic(() => {
+            this.run(
+                'UPDATE scenes SET endedAt=?,revision=?,payload=? WHERE id=?',
+                targetEnd, ++this.change, JSON.stringify(next), sid
+            );
+            this.recordSceneEvent({
+                eventId: 'manual-end:' + sid + ':' + targetEnd + ':' + this.change,
+                sceneId: sid,
+                room,
+                type: 'MANUAL_END',
+                reason: 'manual',
+                source: 'manual',
+                observedAt: now,
+                occurredAt: targetEnd,
+                details: { prevState, prevEndedAt: scene.endedAt || 0, endedAt: targetEnd, endEvidenceId: endId }
+            });
+            this.bumpSceneDataVersion(room, sid);
+            this.dataVersion++;
+            this.mutationVersion++;
+            this.bumpRoom(room);
+            this.invalidateSceneCache(room, sid);
+            return next;
+        });
+    }
+
     scenes(room) {
         return this.rows('SELECT payload FROM scenes WHERE room=? ORDER BY startedAt DESC', room).map(dataOf);
     }

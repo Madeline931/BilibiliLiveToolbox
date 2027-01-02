@@ -96,6 +96,7 @@
         <div class="toolbar compact">
           <label>房间 <select id="history-room"></select></label>
           <label>场次 <select id="history-scene"></select></label>
+          <button id="edit-scene-end" type="button" class="subtle" hidden>补录下播时间</button>
           <button id="manage-scene" type="button" class="danger-outline" hidden>管理/删除本场数据</button>
           <label>榜单时间 <select id="history-window"><option value="5">5分钟</option><option value="10">10分钟</option><option value="30">30分钟</option><option value="all" selected>当前范围</option><option value="custom">自定义</option></select></label>
         </div>
@@ -370,6 +371,19 @@
     <div class="section-head"><h2 id="confirm-title">确认操作</h2><button type="button" id="confirm-dismiss" class="icon-btn" aria-label="取消">×</button></div>
     <p id="confirm-message" class="delete-target"></p>
     <div class="toolbar delete-actions"><button type="button" id="confirm-cancel" autofocus>取消</button><button type="button" id="confirm-ok" class="danger">确认</button></div>
+  </dialog>
+
+  <dialog id="scene-end-dialog" aria-labelledby="scene-end-title">
+    <div class="section-head"><h2 id="scene-end-title">补录真实下播时间</h2><button type="button" id="scene-end-close" class="icon-btn" aria-label="关闭">×</button></div>
+    <p id="scene-end-meta" class="muted"></p>
+    <p id="scene-end-hint" class="muted"></p>
+    <label class="field-stack"><span>真实下播时间</span><input id="scene-end-at" type="datetime-local" step="1" autocomplete="off" required></label>
+    <p class="muted">补录后将按真实下播时间重算本场采集覆盖率，停采至真实下播之间的时段会记为采集缺失。</p>
+    <div class="dialog-actions">
+      <button type="button" id="scene-end-clear" class="danger-outline" hidden>恢复为下播未知</button>
+      <button type="button" id="scene-end-cancel" class="subtle">取消</button>
+      <button type="button" id="scene-end-save" class="primary">保存并重算</button>
+    </div>
   </dialog>
 
   <dialog id="account-dialog">

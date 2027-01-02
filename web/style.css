@@ -728,6 +728,10 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
 .section-head:has(.amount-custom){flex-wrap:wrap}
 .coverage-chip{display:inline-block;margin:4px;padding:5px 11px;border-radius:999px;font-size:.82rem;background:color-mix(in srgb,var(--ok) 15%,var(--card));color:var(--ok);border:1px solid color-mix(in srgb,var(--ok) 25%,transparent)}
 .coverage-chip.gap{color:var(--gold);background:color-mix(in srgb,var(--gold) 15%,var(--card));border-color:color-mix(in srgb,var(--gold) 25%,transparent)}
+.coverage-chip.uncertain{color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,var(--card));border:1px dashed color-mix(in srgb,var(--accent) 42%,transparent)}
+#scene-end-dialog p{margin:6px 0}
+#scene-end-dialog .field-stack{margin:10px 0}
+#scene-end-clear{margin-right:auto}
 .chip-delete{min-height:0;padding:0 3px;margin-left:4px;border:0;background:transparent;color:var(--muted)}
 .delete-row{flex:none;min-height:24px;height:24px;width:24px;padding:0;font-size:1rem;line-height:1;opacity:.45;color:var(--danger);background:transparent;border-color:transparent;border-radius:6px}
 .row:hover .delete-row,.delete-row:focus-visible{opacity:1;border-color:color-mix(in srgb,var(--danger) 55%,transparent);background:color-mix(in srgb,var(--danger) 10%,transparent)}

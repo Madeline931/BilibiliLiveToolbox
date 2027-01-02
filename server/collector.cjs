@@ -279,9 +279,12 @@ class RoomWorker {
                 if (this.live === true) {
                     // Direct observation of live -> offline or PREPARING produces confirmed end evidence.
                     this.endSceneConfirmed(now, fromPreparing ? 'desktop-ws-preparing' : 'desktop-poll');
-                } else if (SE.deriveSceneState(this.scene) === 'LIVE') {
-                    // Init / offline discovery of an unended scene produces inferred end evidence, never fabricated endEvidenceAt.
-                    this.endSceneInferred(now, 'desktop-init-poll');
+                } else {
+                    const st = SE.deriveSceneState(this.scene);
+                    if (st === 'LIVE' || (st === 'INFERRED_ENDED' && this.scene.inferredSource === 'desktop-shutdown')) {
+                        // Init / offline discovery of an unended or shutdown-inferred scene produces boot-verified inferred end evidence.
+                        this.endSceneInferred(now, 'desktop-init-poll');
+                    }
                 }
             }
             this.live = false; this.phase = '未开播'; this.lastError = '';
@@ -302,7 +305,12 @@ class RoomWorker {
                 // Never revive an older scene when a newer scene already exists.
                 this._resetVerifying();
                 this.liveConfirmedSceneId = '';
-                if (this.scene && SE.deriveSceneState(this.scene) === 'LIVE') this.endSceneInferred(now, 'desktop-newer-exists');
+                if (this.scene) {
+                    const st = SE.deriveSceneState(this.scene);
+                    if (st === 'LIVE' || (st === 'INFERRED_ENDED' && this.scene.inferredSource === 'desktop-shutdown')) {
+                        this.endSceneInferred(now, 'desktop-newer-exists');
+                    }
+                }
                 this.scene = null; this.coveredFrom = 0; this.live = true; this.phase = '待核实';
                 void this.refreshCatalog();
                 if (!this.socket && !this.retryTimer && !this.connecting) void this.connect();
@@ -354,8 +362,11 @@ class RoomWorker {
                 const ready = span >= SE.RECOVERY_MIN_SPAN_MS && this.verifying.samples >= 2 && wsVerified;
 
                 if (!ready) {
-                    if (this.scene && this.scene.id !== id && SE.deriveSceneState(this.scene) === 'LIVE') {
-                        this.endSceneInferred(now, 'desktop-verifying-other');
+                    if (this.scene && this.scene.id !== id) {
+                        const st = SE.deriveSceneState(this.scene);
+                        if (st === 'LIVE' || (st === 'INFERRED_ENDED' && this.scene.inferredSource === 'desktop-shutdown')) {
+                            this.endSceneInferred(now, 'desktop-verifying-other');
+                        }
                     }
                     this.scene = null; this.live = true; this.phase = '核实恢复中';
                     void this.refreshCatalog();
@@ -413,7 +424,8 @@ class RoomWorker {
             // Normal live scene transition or continuation.
             this._resetVerifying();
             if (this.scene && this.scene.id !== id) {
-                if (SE.deriveSceneState(this.scene) === 'LIVE') {
+                const st = SE.deriveSceneState(this.scene);
+                if (st === 'LIVE' || (st === 'INFERRED_ENDED' && this.scene.inferredSource === 'desktop-shutdown')) {
                     this.endSceneInferred(now, 'desktop-next-scene', meta.startedAt);
                 }
                 this.scene = null;
@@ -475,15 +487,17 @@ class RoomWorker {
     endSceneInferred(at, source = 'desktop-init-poll', nextStartedAt = 0) {
         if (!this.scene || !at) return;
         const maxCov = (this.scene.coverage || []).reduce((m, r) => Math.max(m, millis(r?.[1])), 0);
-        const upper = nextStartedAt > 0 ? Math.min(at, nextStartedAt) : at;
+        const effectiveAt = Math.max(millis(at), millis(this.scene.lastLiveAt), maxCov, this.scene.startedAt);
+        const upper = nextStartedAt > 0 ? Math.min(effectiveAt, nextStartedAt) : effectiveAt;
         const est = Math.min(upper, Math.max(this.scene.lastLiveAt || this.scene.startedAt, maxCov));
+        const prefix = source === 'desktop-shutdown' ? 'desktop-shutdown:' : 'desktop-inf:';
         const payload = {
             ...this.scene,
             protocolVersion: SE.PROTOCOL_VERSION,
             endedAt: 0,
-            inferredAt: at,
+            inferredAt: effectiveAt,
             inferredSource: source,
-            inferredId: 'desktop-inf:' + this.scene.id + ':' + at,
+            inferredId: prefix + this.scene.id + ':' + effectiveAt,
             estimatedEndedAt: est,
             coverage: []
         };
@@ -868,7 +882,7 @@ class RoomWorker {
         this.owner.change('rooms', this.room);
     }
 
-    stop() {
+    stop({ markShutdown = false } = {}) {
         this.controller.abort();
         clearInterval(this.writer);
         if (this.heartbeat != null) this.owner.clearInterval(this.heartbeat); this.heartbeat = null;
@@ -879,6 +893,10 @@ class RoomWorker {
         try { socket?.terminate(); } catch {}
         if (this.authenticated && !this.verifying) {
             try { this.saveScene(this.lastFrame); }
+            catch (error) { this.report(error); }
+        }
+        if (markShutdown && this.live === true && this.scene && !this.verifying && SE.deriveSceneState(this.scene) === 'LIVE') {
+            try { this.endSceneInferred(this.owner.now(), 'desktop-shutdown'); }
             catch (error) { this.report(error); }
         }
         if(!this.queue.length&&(this.samples?.size||this.moments?.size))this.flush({force:true});
@@ -923,6 +941,95 @@ class RoomManager {
         for (const row of this.archive.watched()) if (row.enabled) this.enable(row);
         this.pollTimer = this.setInterval(() => void this.poll(), POLL_INTERVAL);
         void this.poll();
+        void this.reconcilePendingScenes();
+    }
+
+    async reconcilePendingScenes() {
+        const controller = this.pollController;
+        if (!controller || controller.signal.aborted || this.reconcilingPending) return;
+        const canBatch = typeof this.bilibili?.statusesByUids === 'function';
+        const canSingle = typeof this.bilibili?.room === 'function';
+        if (!canBatch && !canSingle) return;
+        this.reconcilingPending = true;
+        try {
+            const latestRows = this.archive.rows(
+                'SELECT s.room, s.payload FROM scenes s INNER JOIN (SELECT room, MAX(startedAt) AS maxStart FROM scenes GROUP BY room) m ON s.room=m.room AND s.startedAt=m.maxStart ORDER BY s.startedAt DESC LIMIT 50'
+            );
+            const pending = [];
+            for (const row of latestRows) {
+                if (this.workers.has(row.room)) continue;
+                const sc = dataOf(row);
+                if (!sc) continue;
+                const st = SE.deriveSceneState(sc);
+                if (st === 'LIVE' || (st === 'INFERRED_ENDED' && sc.inferredSource === 'desktop-shutdown')) {
+                    pending.push({ room: row.room, scene: sc });
+                }
+            }
+            if (!pending.length) return;
+            const uidByRoom = new Map();
+            for (const r of this.archive.watched()) if (batchUid(r.uid)) uidByRoom.set(r.room, batchUid(r.uid));
+            for (const r of this.archive.history()) if (r.room && batchUid(r.uid) && !uidByRoom.has(r.room)) uidByRoom.set(r.room, batchUid(r.uid));
+            let statuses = null;
+            const uids = [...new Set(pending.map(p => uidByRoom.get(p.room)).filter(Boolean))];
+            if (canBatch && uids.length) {
+                try {
+                    statuses = await this.bilibili.statusesByUids(uids, controller.signal);
+                } catch {}
+            }
+            if (controller.signal.aborted || this.pollController !== controller) return;
+            for (const item of pending) {
+                if (controller.signal.aborted || this.pollController !== controller) return;
+                if (this.workers.has(item.room)) continue;
+                const uid = uidByRoom.get(item.room);
+                let meta = uid ? (statuses instanceof Map ? statuses.get(uid) : statuses?.[uid]) : null;
+                if ((!meta || meta.room !== item.room || (meta.live === true && !millis(meta.startedAt))) && canSingle) {
+                    try { meta = await this.bilibili.room(item.room, controller.signal); }
+                    catch { meta = null; }
+                }
+                if (controller.signal.aborted || this.pollController !== controller) return;
+                if (!meta || meta.room !== item.room || typeof meta.live !== 'boolean' || this.workers.has(item.room)) continue;
+                const current = this.archive.scenes(item.room)[0];
+                if (!current || current.id !== item.scene.id) continue;
+                const curState = SE.deriveSceneState(current);
+                if (!(curState === 'LIVE' || (curState === 'INFERRED_ENDED' && current.inferredSource === 'desktop-shutdown'))) continue;
+                const now = this.now();
+                const maxCov = (current.coverage || []).reduce((m, r) => Math.max(m, millis(r?.[1])), 0);
+                const effectiveAt = Math.max(now, millis(current.lastLiveAt), maxCov, current.startedAt);
+                if (!meta.live) {
+                    const est = Math.min(effectiveAt, Math.max(current.lastLiveAt || current.startedAt, maxCov));
+                    const payload = {
+                        ...current,
+                        protocolVersion: SE.PROTOCOL_VERSION,
+                        endedAt: 0,
+                        inferredAt: effectiveAt,
+                        inferredSource: 'desktop-init-poll',
+                        inferredId: 'desktop-inf:' + current.id + ':' + effectiveAt,
+                        estimatedEndedAt: est,
+                        coverage: []
+                    };
+                    this.archive.push({ scenes: [payload], client: 'desktop' });
+                    this.change('archive', item.room, [current.id]);
+                } else if (millis(meta.startedAt) > current.startedAt) {
+                    const nextStart = millis(meta.startedAt);
+                    const boundedAt = Math.max(Math.min(effectiveAt, nextStart), millis(current.lastLiveAt), maxCov, current.startedAt);
+                    const est = Math.min(boundedAt, Math.max(current.lastLiveAt || current.startedAt, maxCov));
+                    const payload = {
+                        ...current,
+                        protocolVersion: SE.PROTOCOL_VERSION,
+                        endedAt: 0,
+                        inferredAt: boundedAt,
+                        inferredSource: 'desktop-next-scene',
+                        inferredId: 'desktop-inf:' + current.id + ':' + boundedAt,
+                        estimatedEndedAt: est,
+                        coverage: []
+                    };
+                    this.archive.push({ scenes: [payload], client: 'desktop' });
+                    this.change('archive', item.room, [current.id]);
+                }
+            }
+        } catch {} finally {
+            this.reconcilingPending = false;
+        }
     }
 
     async poll() {
@@ -1013,19 +1120,24 @@ class RoomManager {
         });
     }
 
+    syncScene(room, scene) {
+        const worker = this.workers.get(room);
+        if (worker && scene && worker.scene?.id === scene.id) worker.scene = scene;
+    }
+
     restart() {
         this.stop();
         this.start();
     }
 
-    stop() {
+    stop({ markShutdown = false } = {}) {
         this.pollController?.abort(); this.pollController = null;
         this.clearInterval(this.pollTimer); this.pollTimer = null; this.polling = false;
         let unsavedCount = 0, spilledCount = 0, droppedCount = 0;
         const errors = [];
         for (const worker of this.workers.values()) {
             try {
-                const report = worker.stop();
+                const report = worker.stop({ markShutdown });
                 if (report?.unsavedCount) unsavedCount += report.unsavedCount;
                 if (report?.spilledCount) spilledCount += report.spilledCount;
                 if (report?.droppedCount) droppedCount += report.droppedCount;

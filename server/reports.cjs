@@ -231,7 +231,11 @@ function compare(q,p){
      record(row,out);const who=identity(row);if(who&&row.price>0)payers.add(who);
    }
    return efficiency({...out,id,title:sc.title,startedAt:s.startedAt,estimatedEnd:spanInfo.estimated,duration,
-     speakers:users.size,payers:payers.size,peakMinChats,coverageRatio:coverage.durationMs?coverage.ratio:null},duration);
+     speakers:users.size,payers:payers.size,peakMinChats,
+     coverageRatio:coverage.endUncertain?null:(coverage.durationMs?coverage.ratio:null),
+     observedCoverageRatio:coverage.durationMs?coverage.observedRatio:null,
+     minCoverageRatio:coverage.minRatio,
+     coverageUncertain:Boolean(coverage.endUncertain)},duration);
  }));
  return {rows:rows.map(r=>({...r,...require('./telemetry.cjs').peaks(a,room,r.speakers,r.id)})),version};
 }

@@ -332,6 +332,7 @@ class Queries {
 
     coverage(scene, end, nextSceneStartedAt = 0) {
         const state = SE.deriveSceneState(scene);
+        const endUncertain = state === 'INFERRED_ENDED' && !scene.endedAt;
         const rawStop = scene.endedAt || (state === 'INFERRED_ENDED' && scene.estimatedEndedAt ? scene.estimatedEndedAt : end);
         const stop = nextSceneStartedAt > 0 && rawStop > nextSceneStartedAt ? nextSceneStartedAt : rawStop;
 
@@ -348,7 +349,26 @@ class Queries {
         }
         if (exactRanges.length && stop > exactRanges.at(-1)[1]) exactGaps.push([exactRanges.at(-1)[1], stop]);
         const exactCovered = exactRanges.reduce((sum, [a, b]) => sum + (b - a), 0);
-        const ratio = stop > scene.startedAt ? exactCovered / (stop - scene.startedAt) : 0;
+        const durationMs = Math.max(0, stop - scene.startedAt);
+        const observedRatio = durationMs > 0 ? exactCovered / durationMs : 0;
+
+        let uncertainTail = null;
+        let minRatio = endUncertain ? null : observedRatio;
+        const pendingVerify = Boolean(endUncertain && scene.inferredSource === 'desktop-shutdown');
+        if (endUncertain) {
+            let upper = pendingVerify ? 0 : Math.max(stop, millis(scene.inferredAt));
+            if (nextSceneStartedAt > 0) {
+                upper = upper > 0 ? Math.min(upper, nextSceneStartedAt) : nextSceneStartedAt;
+            }
+            if (upper > stop) {
+                uncertainTail = [stop, upper];
+                const maxDurationMs = Math.max(0, upper - scene.startedAt);
+                minRatio = maxDurationMs > 0 ? exactCovered / maxDurationMs : 0;
+            } else if (pendingVerify && stop > 0) {
+                uncertainTail = [stop, 0];
+            }
+        }
+        const ratio = endUncertain ? null : observedRatio;
 
         // Display-folded intervals (<=60s folded for compact UI chips without altering exact ratio).
         const ranges = [];
@@ -366,14 +386,20 @@ class Queries {
         return {
             ...scene,
             sceneState: state,
+            endUncertain,
+            pendingVerify,
             coverage: ranges,
             rawCoverage: exactRanges,
             exactGaps,
             initial,
             gaps,
+            uncertainTail,
             coveredMs: exactCovered,
-            durationMs: Math.max(0, stop - scene.startedAt),
-            ratio
+            durationMs,
+            ratio,
+            observedRatio,
+            minRatio,
+            nextSceneStartedAt: nextSceneStartedAt || 0
         };
     }
 

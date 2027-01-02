@@ -33,7 +33,7 @@ function replay(a,p){
  if(!raw)throw badInput('未找到本房间场次');
  const sc=JSON.parse(raw.payload),from=sc.startedAt;
  const last=table=>a.one('SELECT max(time) t FROM '+table+' WHERE room=? AND sceneId=?',room,id).t||0;
- const events=a.sceneEvents(room,id).map(e=>({...JSON.parse(e.details||'{}'),type:e.type,at:e.occurredAt||e.observedAt,observed:!e.occurredAt}));
+ const events=a.sceneEvents(room,id).map(e=>({...JSON.parse(e.details||'{}'),type:e.type,reason:e.reason||'',at:e.occurredAt||e.observedAt,observed:!e.occurredAt}));
  for(const {title,at} of sc.titleHistory||[])events.push({type:'TITLE',group:'title',title:'标题变更',detail:title,at});
  events.sort((x,y)=>x.at-y.at);
  const samples=a.rows('SELECT * FROM scene_metrics WHERE room=? AND sceneId=? ORDER BY bucketAt',room,id);

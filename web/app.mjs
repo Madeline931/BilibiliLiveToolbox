@@ -529,7 +529,8 @@ async function loadReplay(){
         const b=d.bins[i],chat=metric==='chats';
         return node('button',{title:desc(b),onClick:()=>jumpBin(b,chat?'chats':'records').catch(fail)},beijing(b.at).split(' ').at(-1)+' · '+(chat?b.chats+'条':money.format(b.yuan)));
     }));
-    const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
+    const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',MANUAL_END:'补录下播',MANUAL_END_CLEARED:'撤销补录下播',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
+    const stateReasons={'desktop-shutdown':'停采推测下播(待开机校验)','desktop-init-poll':'开机校验已下播(下播时间未知)','desktop-next-scene':'校验发现已开下一场','shutdown_reconciled':'开机校验仍在播，已撤销停采推测','manual':'手动补录真实下播时间','manual-cleared':'已恢复为下播未知'};
     const intervals=(name,list)=>analysisCard(name+' · '+list.length,
         ...(list.length?list.map(([a,b])=>analysisLine(beijing(a)+' — '+beijing(b),durationLabel(b-a), (b-a)/(d.stop-d.from))):[blank('无记录')]));
     const filteredEvents=d.events.filter(e=>!$('moment-filter').value||$('moment-filter').value===(e.group||'state'));
@@ -537,7 +538,7 @@ async function loadReplay(){
       const grp=e.group||'state';
       const label=e.title||types[e.type]||e.type;
       const clock=beijing(e.at).split(' ').at(-1);
-      const rawDetail=String(e.detail||'').trim();
+      const rawDetail=String(e.detail||'').trim()||(grp==='state'?(stateReasons[e.reason]||''):'');
       let mainText=rawDetail,winners=[];
       if(e.type==='ANCHOR_LOT_AWARD'&&rawDetail.includes(' · ')){
         const parts=rawDetail.split(' · ').map(x=>x.trim()).filter(Boolean);
@@ -574,8 +575,10 @@ function sceneLabel(scene){
     const sameDay=v=>new Date(scene.startedAt).toDateString()===new Date(v).toDateString();
     const st=scene.sceneState||(scene.endedAt>0?'ENDED':scene.inferredAt>0?'INFERRED_ENDED':scene.lastLiveAt>0?'LIVE':'UNKNOWN');
     const active=st==='LIVE'&&(state.rooms.some(r=>r.sceneId===scene.id&&r.live)||(!scene.endedAt&&Date.now()-(scene.coverage?.at(-1)?.[1]||0)<=60000));
-    const end=st==='ENDED'&&scene.endedAt?fmt(scene.endedAt,!sameDay(scene.endedAt))
-        :st==='INFERRED_ENDED'?(scene.estimatedEndedAt?'推断结束'+fmt(scene.estimatedEndedAt,!sameDay(scene.estimatedEndedAt)):'推断结束')
+    const end=st==='ENDED'&&scene.endedAt?fmt(scene.endedAt,!sameDay(scene.endedAt))+(scene.endEvidenceSource==='manual'?'(补录)':'')
+        :st==='INFERRED_ENDED'?(scene.inferredSource==='desktop-shutdown'
+            ?(scene.estimatedEndedAt?'停采'+fmt(scene.estimatedEndedAt,!sameDay(scene.estimatedEndedAt))+'(待校验)':'停采(待校验)')
+            :(scene.estimatedEndedAt?'停采'+fmt(scene.estimatedEndedAt,!sameDay(scene.estimatedEndedAt))+'(下播未知)':'下播未知'))
         :st==='UNKNOWN'?'状态待核实'
         :active?'直播中':'结束时间未记录（待核实）';
     return fmt(scene.startedAt)+' ~ '+end+' · '+(scene.title||'直播场次');
@@ -667,14 +670,38 @@ function renderStats(data, scopeKey) {
     $('word-rank').replaceChildren(...rankList(data.wordRank, false));
     $('emoji-rank').replaceChildren(...rankList(data.emojiRank, true));
     const scene = data.coverage;
+    state.currentSceneCoverage = scene || null;
+    updateSceneEndButton();
     $('scene-details').hidden = !scene;
     if (scene) {
-        t('coverage', '开播' + when(scene.startedAt) + ' · 采集覆盖' + (scene.ratio * 100).toFixed(1) + '%');
-        $('title-history').replaceChildren(...(scene.titleHistory||[]).map((item,i)=>node('li',{},(i?'标题变更':'初始记录标题')+'（'+when(item.at)+'） '+item.title)));
+        if (scene.endUncertain) {
+            const stopAt = scene.estimatedEndedAt || scene.lastLiveAt;
+            const obsPct = (Number(scene.observedRatio || 0) * 100).toFixed(1) + '%';
+            if (scene.pendingVerify) {
+                t('coverage', '开播' + when(scene.startedAt) + ' · 下播时间待下次启动校验（截至停采' + when(stopAt) + '覆盖' + obsPct + '，停采后漏采未知）');
+            } else if (scene.minRatio != null) {
+                t('coverage', '开播' + when(scene.startedAt) + ' · 下播时间未知（截至停采' + when(stopAt) + '覆盖' + obsPct + '，按校验区间下限' + (scene.minRatio * 100).toFixed(1) + '%）');
+            } else {
+                t('coverage', '开播' + when(scene.startedAt) + ' · 下播时间未知（截至停采' + when(stopAt) + '覆盖' + obsPct + '，停采后漏采未知）');
+            }
+        } else {
+            const manualTag = scene.endEvidenceSource === 'manual' && scene.endedAt ? ' · 补录下播' + when(scene.endedAt) : '';
+            t('coverage', '开播' + when(scene.startedAt) + manualTag + ' · 采集覆盖' + (Number(scene.ratio || 0) * 100).toFixed(1) + '%');
+        }
+        $('title-history').replaceChildren(...(scene.titleHistory||[]).map((item,i)=>node('li',{},(i?'标题变更':'初始记录标题')+'（'+when(item.at)+'）'+item.title)));
         const period=([a,b])=>when(a)+'–'+when(b);
+        const tailChips = [];
+        if (scene.endUncertain && Array.isArray(scene.uncertainTail)) {
+            if (scene.uncertainTail[1] > scene.uncertainTail[0]) {
+                tailChips.push(node('li', { class: 'coverage-chip uncertain' }, '停采后未观测（' + period(scene.uncertainTail) + '，下播时间未知）'));
+            } else if (scene.uncertainTail[0] > 0) {
+                tailChips.push(node('li', { class: 'coverage-chip uncertain' }, '停采于' + when(scene.uncertainTail[0]) + '（下播时间待下次启动校验）'));
+            }
+        }
         $('coverage-gaps').replaceChildren(...(scene.initial?[node('li',{class:'coverage-chip gap'},'开播后尚未开始采集（'+period(scene.initial)+'）')]:[]),
             ...(scene.coverage||[]).map(r=>node('li',{class:'coverage-chip ok'},'已采集时段'+period(r))),
-            ...scene.gaps.map(r=>node('li',{class:'coverage-chip gap'},'中途采集断开/缺失'+period(r))));
+            ...scene.gaps.map(r=>node('li',{class:'coverage-chip gap'},'中途采集断开/缺失'+period(r))),
+            ...tailChips);
     } else t('coverage', '选择单场直播可查看采集覆盖率与标题历史。');
 }
 async function refreshHistory(updateFeed=true) {
@@ -757,6 +784,62 @@ function updateDeleteAvailability(){
     $('manage-scene').hidden=!(state.local&&state.historyRoom);
     if(state.preview)$('manage-scene').hidden=true;
     t('manage-scene',state.scene?'管理/删除本场数据':'删除该房间全部归档');
+    updateSceneEndButton();
+}
+function selectedHistoryScene(){
+    if(!state.historyRoom||!state.scene||state.scene==='unassigned')return null;
+    if(state.currentSceneCoverage&&state.currentSceneCoverage.id===state.scene)return state.currentSceneCoverage;
+    return (state.historyScenes||[]).find(s=>s.id===state.scene)||null;
+}
+function updateSceneEndButton(){
+    const btn=$('edit-scene-end');
+    if(!btn)return;
+    const sc=selectedHistoryScene();
+    const liveNow=Boolean(sc&&state.rooms.some(r=>r.room===state.historyRoom&&r.live===true&&r.sceneId===sc.id));
+    const st=sc?(sc.sceneState||(sc.endedAt>0?'ENDED':sc.inferredAt>0?'INFERRED_ENDED':sc.lastLiveAt>0?'LIVE':'UNKNOWN')):'';
+    const editable=Boolean(state.local&&!state.preview&&sc&&!liveNow&&(st==='INFERRED_ENDED'||st==='UNKNOWN'||st==='LIVE'||sc.endEvidenceSource==='manual'));
+    btn.hidden=!editable;
+    if(editable)t('edit-scene-end',sc.endEvidenceSource==='manual'?'修改补录下播':'补录下播时间');
+}
+let sceneEndBusy=false;
+function openSceneEndDialog(){
+    const sc=selectedHistoryScene();
+    if(!sc||!state.local||state.preview||sceneEndBusy)return;
+    const maxCov=(sc.rawCoverage||sc.coverage||[]).reduce((m,r)=>Math.max(m,Number(r?.[1])||0),0);
+    const minEnd=Math.max(Number(sc.startedAt)||0,maxCov,Number(sc.lastLiveAt)||0);
+    const nextCap=Number(sc.nextSceneStartedAt)||0;
+    const refUpper=sc.inferredSource!=='desktop-shutdown'&&sc.inferredAt>minEnd?(nextCap?Math.min(sc.inferredAt,nextCap):sc.inferredAt):0;
+    const initialMs=sc.endEvidenceSource==='manual'&&sc.endedAt?sc.endedAt:Math.max(minEnd,Number(sc.estimatedEndedAt)||0);
+    const ceiled=Math.ceil(initialMs/1000)*1000;
+    $('scene-end-at').value=localInput(ceiled).slice(0,19);
+    t('scene-end-meta','开播'+when(sc.startedAt)+' · 最后采集/在线'+when(minEnd)+(sc.endEvidenceSource==='manual'&&sc.endedAt?' · 当前补录'+when(sc.endedAt):''));
+    if(refUpper>minEnd){
+        t('scene-end-hint','校验参考区间：'+when(minEnd)+'–'+when(refUpper)+(nextCap?'（不可晚于下场开播'+when(nextCap)+'）':''));
+    }else if(nextCap){
+        t('scene-end-hint','允许范围：'+when(minEnd)+'–'+when(nextCap)+'（不可晚于下场开播）');
+    }else{
+        t('scene-end-hint','允许范围：不早于'+when(minEnd)+'且不晚于当前时间');
+    }
+    $('scene-end-clear').hidden=sc.endEvidenceSource!=='manual';
+    if(!$('scene-end-dialog').open)$('scene-end-dialog').showModal();
+    $('scene-end-at').focus();
+}
+async function submitSceneEnd(clear=false){
+    const sc=selectedHistoryScene();
+    if(!sc||!state.local||state.preview||sceneEndBusy)return;
+    const body=clear?{clear:true}:{endedAt:new Date($('scene-end-at').value).getTime()};
+    if(!clear&&!Number.isFinite(body.endedAt))throw Error('请填写有效的下播时间');
+    sceneEndBusy=true;
+    for(const id of ['scene-end-save','scene-end-clear','scene-end-cancel','scene-end-close'])$(id).disabled=true;
+    try{
+        await api(url('/api/scene-end',{room:state.historyRoom,scene:sc.id}),{method:'PUT',body});
+        $('scene-end-dialog').close();
+        notice(clear?'已恢复为下播未知并重算覆盖率':'已补录下播时间并重算采集覆盖率');
+        await loadScenes();
+    }finally{
+        sceneEndBusy=false;
+        for(const id of ['scene-end-save','scene-end-clear','scene-end-cancel','scene-end-close'])$(id).disabled=false;
+    }
 }
 let deleteSpec=null,deletePreview=null,deleteEpoch=0,deleteBusy=false;
 const numberOfDeleted=counts=>Object.values(counts||{}).reduce((sum,value)=>sum+Number(value||0),0);
@@ -1599,10 +1682,12 @@ function compareView(d){
         cross?roomLabel(r.room):beijing(r.startedAt)+' · '+(r.title||'未记录标题'),
         ...columns.map(([,k,fmt=metric])=>{
             const max=Math.max(0,...rows.map(v=>v[k]||0)),v=r[k];
-            const text=v==null?'—':(k==='duration'&&r.estimatedEnd?'约 ':'')+fmt(v);
-            return node('span',{class:'compare-value'+(max>0&&v===max?' column-best':'')},text,analysisMeter(max?v/max:0));
+            const uncertainCov=k==='coverageRatio'&&r.coverageUncertain;
+            const text=uncertainCov?(r.observedCoverageRatio!=null?'未知(≤'+percent(r.observedCoverageRatio)+')':'未知'):v==null?'—':(k==='duration'&&r.estimatedEnd?'约':'')+fmt(v);
+            const tip=uncertainCov?('未观测到真实下播，无法确定整场采集覆盖率'+(r.observedCoverageRatio!=null?'（截至停采覆盖'+percent(r.observedCoverageRatio)+(r.minCoverageRatio!=null?'，按校验区间下限'+percent(r.minCoverageRatio):'')+'）':'')):undefined;
+            return node('span',{class:'compare-value'+(max>0&&v!=null&&v===max?' column-best':''),title:tip},text,analysisMeter(max&&v!=null?v/max:0));
         })]));
-    return [analysisCard(cross?'房间对比':'场次对比',table,node('small',{class:'muted'},'点击列标题排序。发言人数含昵称估计，未确定时长的速率显示为 —。')),cross?overlapMatrix(d):null].filter(Boolean);
+    return [analysisCard(cross?'房间对比':'场次对比',table,node('small',{class:'muted'},'点击列标题排序。发言人数含昵称估计，未确定时长的速率显示为—，下播未知场次的整场覆盖率不参与最高值标注。')),cross?overlapMatrix(d):null].filter(Boolean);
 }
 action('compare-metric',()=>{sortKey='';if(compareData)$('compare-result').replaceChildren(...compareView(compareData))},'change');
 action('compare-go',()=>{
@@ -2510,6 +2595,11 @@ function suggestions(form,input,mode){
 suggestions($('room-form'),$('room-form').elements.room,()=> 'room');
 suggestions($('emote-search'),$('emote-search').elements.value,()=> $('emote-search').elements.by.value);
 action('manage-scene',()=>openDeletion(state.scene?{scope:'scene',room:state.historyRoom,sceneId:state.scene}:{scope:'room',room:state.historyRoom}));
+action('edit-scene-end',openSceneEndDialog);
+action('scene-end-save',()=>submitSceneEnd(false));
+action('scene-end-clear',()=>submitSceneEnd(true));
+for(const id of ['scene-end-cancel','scene-end-close'])action(id,()=>{if(!sceneEndBusy)$('scene-end-dialog').close();});
+$('scene-end-dialog').addEventListener('cancel',event=>{if(sceneEndBusy)event.preventDefault();});
 action('delete-kind',previewDeletion,'change');
 action('delete-confirm',confirmDeletion);
 for(const id of ['delete-cancel','delete-dismiss'])action(id,()=>{if(!deleteBusy)$('delete-dialog').close();});
