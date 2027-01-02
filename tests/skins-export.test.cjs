@@ -23,12 +23,14 @@ test('UI skins, split settings sections, and replay UI contracts satisfy strict 
     assert.doesNotMatch(html, /<progress\b|\sstyle=|<script(?![^>]*\bsrc=)/i);
     assert.equal((html.match(/role="tab"/g) || []).length, 3);
 
-    // Settings clearly separates Desktop Local Settings vs ScriptCat Sync Settings
+    // Settings clearly separates Desktop Local Settings vs Browser Script Sync Settings
     assert.ok(html.includes('桌面端本地设置'));
-    assert.ok(html.includes('脚本猫联动与同步设置'));
+    assert.ok(html.includes('浏览器脚本联动与同步设置'));
     assert.ok(html.indexOf('桌面端本地设置') < html.indexOf('id="skin-open"'));
-    assert.ok(html.indexOf('id="skin-open"') < html.indexOf('脚本猫联动与同步设置'));
-    assert.ok(html.indexOf('脚本猫联动与同步设置') < html.indexOf('id="settings-form"'));
+    assert.ok(html.indexOf('id="skin-open"') < html.indexOf('浏览器脚本联动与同步设置'));
+    assert.ok(html.indexOf('浏览器脚本联动与同步设置') < html.indexOf('id="settings-form"'));
+    assert.ok(!html.includes('脚本猫联动') && !html.includes('脚本猫配对') && !html.includes('脚本猫插件'));
+    assert.ok(!js.includes('脚本猫'));
 
     // Skin dialog & all 8 dedicated skins + auto skin tokens
     assert.ok(html.includes('id="skin-dialog"'));

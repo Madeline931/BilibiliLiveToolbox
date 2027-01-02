@@ -57,7 +57,7 @@ function plan(a,spec,{remote=false,allowActive=false}={}) {
     const selected={};
     let sceneId='',targetKey='',cutoffTime=now, scene=null,row=null,rangeFrom=0,rangeTo=0;
     if(scope==='room'){
-        if(remote)throw fail('脚本猫不支持整房删除');
+        if(remote)throw fail('浏览器脚本不支持整房删除');
         if(!['all','chat','gifts','sc'].includes(kind))throw fail('无效删除类型');
         if(kind==='all'&&!allowActive&&a.scenes(room).some(scene=>a.active(scene,now)))throw fail('该房间有正在直播或近期同步中的场次，请先暂停双端采集并等待下播，或改用单场分类清空',409);
         if(kind==='all')selected.scenes={where:'room=?',args:[room]};
@@ -73,14 +73,14 @@ function plan(a,spec,{remote=false,allowActive=false}={}) {
         }
         scene=sceneId==='unassigned'?null:payload(a.one('SELECT payload FROM scenes WHERE room=? AND id=?',room,sceneId));
         if(sceneId!=='unassigned'&&!scene&&!remote)throw fail('该场次已不存在，请重新选择',409);
-        if(kind==='all'&&sceneId!=='unassigned'&&scene&&!scene.endedAt&&!allowActive&&a.active(scene))throw fail('该场次仍在直播或近期正在采集。请先暂停桌面和脚本猫采集，等待场次结束，或选择按分类清空。',409);
+        if(kind==='all'&&sceneId!=='unassigned'&&scene&&!scene.endedAt&&!allowActive&&a.active(scene))throw fail('该场次仍在直播或近期正在采集。请先暂停桌面端和浏览器脚本采集，等待场次结束，或选择按分类清空。',409);
         cutoffTime=spec.cutoffTime!=null?Number(spec.cutoffTime):sceneId!=='unassigned'&&kind==='all'?MAX_TIME:scene?.endedAt?MAX_TIME:now;
         if(spec.cutoffTime==null&&sceneId==='unassigned'){
             const latest=a.one("SELECT MAX(time) AS time FROM (SELECT MAX(time) AS time FROM chats WHERE room=? AND sceneId='unassigned' UNION ALL SELECT MAX(time) AS time FROM records WHERE room=? AND sceneId='unassigned')",room,room)?.time;
             cutoffTime=Math.max(cutoffTime,latest||0);
         }
         if(!validTime(cutoffTime))throw fail('无效删除时间');
-        if(remote&&(scope!=='scene'||!['gifts','sc'].includes(kind)||cutoffTime>now+120000))throw fail('无效脚本猫删除命令');
+        if(remote&&(scope!=='scene'||!['gifts','sc'].includes(kind)||cutoffTime>now+120000))throw fail('无效浏览器脚本删除命令');
         if(kind==='all'&&sceneId!=='unassigned'){
             cutoffTime=MAX_TIME;
             rangeFrom=scene?.startedAt||Number(sceneId.slice(room.length+1));
@@ -93,7 +93,7 @@ function plan(a,spec,{remote=false,allowActive=false}={}) {
         if(kind==='chat'||kind==='all')selected.chats={where,args};
         if(kind!=='chat')selected.records={where:where+(kind==='gifts'?" AND kind IN ('gift','guard')":kind==='sc'?" AND kind='sc'":''),args};
     }else if(scope==='chat'||scope==='record'){
-        if(remote)throw fail('脚本猫仅支持按场分类删除');
+        if(remote)throw fail('浏览器脚本仅支持按场分类删除');
         const table=scope==='chat'?'chats':'records';
         const given=String(spec.targetKey||'');
         if(!given||given.length>2048||!validId(keyRoom(given))||a.canonical(keyRoom(given))!==room)throw fail('无效记录标识');

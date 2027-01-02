@@ -2119,7 +2119,7 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
   .replay-yaxis-right{display:none!important}
 }
 
-/* Settings Section Split: Desktop Local vs ScriptCat Sync */
+/* Settings Section Split: Desktop Local vs Browser Script Sync */
 .settings-section-head{
   display:flex;align-items:center;justify-content:space-between;gap:12px;
   padding:4px 2px 10px;margin-bottom:4px;border-bottom:1px solid var(--line);
@@ -2139,7 +2139,7 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
   background:color-mix(in srgb,var(--pink) 14%,var(--surface-solid));
   border:1px solid color-mix(in srgb,var(--pink) 32%,var(--line));
 }
-.scriptcat-pair-card{display:grid;gap:12px;margin:14px 0}
+.script-pair-card{display:grid;gap:12px;margin:14px 0}
 .export-dir-box{font-size:.82rem;padding:8px 11px;line-height:1.45;color:var(--muted)}
 .export-dir-box.has-dir{color:var(--text)}
 

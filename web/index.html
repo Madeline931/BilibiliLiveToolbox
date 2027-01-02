@@ -334,7 +334,7 @@
 
         <article id="desktop-behavior" class="glass" hidden>
           <div class="card-head">
-            <div><h2>桌面端行为</h2><p class="muted">控制 Windows 启动与系统托盘驻留方式。</p></div>
+            <div><h2>桌面端行为</h2><p class="muted">控制Windows启动与系统托盘驻留方式。</p></div>
           </div>
           <label class="toggle-tile" for="autostart-toggle">
             <span class="toggle-copy">
@@ -402,21 +402,21 @@
 
       <div class="settings-section-head settings-section-sync">
         <div>
-          <span class="settings-scope-badge sync">脚本猫联动与同步设置</span>
-          <p class="muted">以下配对令牌与网页行为开关会与浏览器ScriptCat联动脚本双向同步，与上方桌面端本地设置相互独立。</p>
+          <span class="settings-scope-badge sync">浏览器脚本联动与同步设置</span>
+          <p class="muted">以下配对令牌与网页行为开关会与浏览器脚本（支持篡改猴/脚本猫等脚本管理器）双向同步，与上方桌面端本地设置相互独立。</p>
         </div>
       </div>
 
-      <article class="glass scriptcat-pair-card">
+      <article class="glass script-pair-card">
         <div class="card-head">
-          <div><h2>脚本猫配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴Token。</p></div>
+          <div><h2>浏览器脚本配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴Token。</p></div>
           <button id="pair-copy" type="button" class="primary">复制配对Token</button>
         </div>
         <div class="mono-box" id="pair-address"></div>
       </article>
 
       <form id="settings-form" class="glass" autocomplete="off">
-        <div class="section-head"><h2>脚本同步设置</h2><span class="muted">修改后实时同步至已配对的脚本猫插件</span></div>
+        <div class="section-head"><h2>脚本同步设置</h2><span class="muted">修改后实时同步至已配对的浏览器脚本</span></div>
         <div id="settings-fields" class="settings-grid"></div>
       </form>
     </section>
@@ -442,7 +442,7 @@
       <select id="delete-kind"><option value="chat">仅清空弹幕</option><option value="gifts">仅清空礼物与大航海</option><option value="sc">仅清空SC</option><option value="all">删除整场全部数据（含场次本身）</option></select>
     </label>
     <p class="delete-counts" id="delete-counts" aria-live="polite"></p>
-    <p class="muted" id="delete-warning">删除后无法直接撤销；墓碑将在已配对脚本猫重新连接时同步。</p>
+    <p class="muted" id="delete-warning">删除后无法直接撤销；墓碑将在已配对的浏览器脚本重新连接时同步。</p>
     <label class="delete-backup inline-switch"><input type="checkbox" id="delete-backup"><span>删除前先备份受影响数据</span></label>
     <div class="toolbar delete-actions"><button type="button" id="delete-cancel" autofocus>取消</button><button type="button" id="delete-confirm" class="danger" disabled>确认永久删除</button></div>
   </dialog>

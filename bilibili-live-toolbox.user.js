@@ -132,7 +132,7 @@
     const LOG_PREFIX = '[B站综合增强面板]';
 
     // =========================================================================
-    // 1. 双向同步配置中心（与脚本猫 ==UserConfig== 共享存储键）
+    // 1. 双向同步配置中心（兼容篡改猴/脚本猫等脚本管理器存储键）
     // =========================================================================
     const CONFIG_SCHEMA = {
         autoLikeEnabled:        { key: '点赞设置.autoLikeEnabled',        type: 'boolean', default: true },
@@ -2176,7 +2176,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
         function request(connection, path, payload, epoch = syncEpoch) {
             return new Promise((resolve, reject) => {
                 if (epoch !== syncEpoch) { reject(Error('本次请求已取消')); return; }
-                if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本猫未开启本地网络请求权限')); return; }
+                if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本管理器未开启本地网络请求权限')); return; }
                 let settled = false, handle = null;
                 const finish = (err, val) => {
                     if (settled) return;
@@ -2193,7 +2193,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                 activeAbort = cancel;
                 const hardTimer = setTimeout(() => {
                     try { handle?.abort?.(); } catch {}
-                    finish(Error('桌面端连接超时（脚本猫未返回响应），请确认桌面端已运行且已放行 127.0.0.1'));
+                    finish(Error('桌面端连接超时（脚本管理器未返回响应），请确认桌面端已运行且已放行127.0.0.1'));
                 }, 8000);
                 try {
                     handle = GM_xmlhttpRequest({
@@ -2214,7 +2214,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
                         onabort: () => finish(Error('本次请求已取消'))
                     });
                 } catch (error) {
-                    finish(Error('脚本猫网络请求异常：' + String(error?.message || error).slice(0, 80)));
+                    finish(Error('浏览器脚本网络请求异常：' + String(error?.message || error).slice(0, 80)));
                 }
             });
         }
@@ -9099,7 +9099,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
         let panelOpen = false;
 
         const roomChip = el('span', { className: 'room-chip' }, IS_LIVE_HOST ? '直播间' : '主站');
-        const brandSub = el('div', { className: 'brand-sub' }, '参数实时生效 · 双向同步脚本猫配置');
+        const brandSub = el('div', { className: 'brand-sub' }, '参数实时生效 · 双向同步浏览器脚本配置');
         const resetSizeBtn = el('button', {
             className: 'icon-btn',
             type: 'button',
@@ -13208,7 +13208,7 @@ details.fold[open] summary { margin-bottom: 8px; color: var(--pink); }
     }
 
     // =========================================================================
-    // 9. 脚本猫扩展菜单管理与启动入口
+    // 9. 浏览器脚本扩展菜单管理与启动入口
     // =========================================================================
     let menuIds = [];
     let panelApi = null;

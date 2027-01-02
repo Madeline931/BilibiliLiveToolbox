@@ -10,7 +10,7 @@ const tabs = {
     history: ['历史复盘', '按房间、场次或时间范围查看归档'],
     dictionary: ['专属分词表', '调整高频词榜单使用的全局词库'],
     emotes: ['表情预览', '查询主播相关表情包和账号解锁状态'],
-    settings: ['联动设置', '管理脚本猫配对、显示设置和采集选项']
+    settings: ['联动设置', '管理桌面端本地设置、浏览器脚本配对与采集选项']
 };
 const labels = {
     autoLikeEnabled: '网页自动点赞', likeClickDelayMinRange: '点赞最短间隔（毫秒）',
@@ -1318,7 +1318,7 @@ async function previewDeletion(){
         const item=p.row?(' · '+(p.row.user||'未知用户')+' · '+when(p.row.time)+' · '+String(p.row.text||'').slice(0,220)):'';
         t('delete-target',target+' · '+scene+item);
         const roomNote=p.scope==='room'?' 不影响该房间未来新开播的正常采集。'+(p.kind!=='all'?' 整房分类清理会屏蔽已有场次该类别的后续数据，直播中请改用单场分类清空。':'')+(p.watched?' 该房间仍在左侧监测列表中，如需彻底移出下拉框请同时从监测列表移除。':''):'';
-        t('delete-counts','将永久删除'+deleteCounts(p.counts)+'，并同步移除已配对的脚本猫归档。'+roomNote);
+        t('delete-counts','将永久删除'+deleteCounts(p.counts)+'，并同步移除已配对的浏览器脚本归档。'+roomNote);
         $('delete-confirm').disabled=!numberOfDeleted(p.counts);
     }catch(error){if(epoch===deleteEpoch){t('delete-counts',error.message);$('delete-confirm').disabled=true;}}
 }
@@ -2530,7 +2530,7 @@ async function connectEvents() {
         socket.onopen = () => {
             retry = 800;
             $('sync-dot').className = 'dot ok';
-            t('sync-state', state.lastSync ? '本地服务 · 脚本猫近期已同步' : '本地服务已连接');
+            t('sync-state', state.lastSync ? '本地服务 · 浏览器脚本近期已同步' : '本地服务已连接');
         };
         socket.onmessage = event => {
             const message = JSON.parse(event.data);

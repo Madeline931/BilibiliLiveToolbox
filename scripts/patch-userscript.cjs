@@ -1134,4 +1134,16 @@ replace(
                                         outboxStore.delete(['records', other.key]);
                                     }`
 );
+replace(
+`    // 1. 双向同步配置中心（与脚本猫 ==UserConfig== 共享存储键）`,
+`    // 1. 双向同步配置中心（兼容篡改猴/脚本猫等脚本管理器存储键）`
+);
+replace(
+`        const brandSub = el('div', { className: 'brand-sub' }, '参数实时生效 · 双向同步脚本猫配置');`,
+`        const brandSub = el('div', { className: 'brand-sub' }, '参数实时生效 · 双向同步浏览器脚本配置');`
+);
+replace(
+`    // 9. 脚本猫扩展菜单管理与启动入口`,
+`    // 9. 浏览器脚本扩展菜单管理与启动入口`
+);
 writeFileSync(process.argv[3] || join(__dirname, '..', 'bilibili-live-toolbox.user.js'), js);

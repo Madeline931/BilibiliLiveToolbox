@@ -36,7 +36,7 @@
         function request(connection, path, payload, epoch = syncEpoch) {
             return new Promise((resolve, reject) => {
                 if (epoch !== syncEpoch) { reject(Error('本次请求已取消')); return; }
-                if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本猫未开启本地网络请求权限')); return; }
+                if (typeof GM_xmlhttpRequest !== 'function') { reject(Error('脚本管理器未开启本地网络请求权限')); return; }
                 let settled = false, handle = null;
                 const finish = (err, val) => {
                     if (settled) return;
@@ -53,7 +53,7 @@
                 activeAbort = cancel;
                 const hardTimer = setTimeout(() => {
                     try { handle?.abort?.(); } catch {}
-                    finish(Error('桌面端连接超时（脚本猫未返回响应），请确认桌面端已运行且已放行 127.0.0.1'));
+                    finish(Error('桌面端连接超时（脚本管理器未返回响应），请确认桌面端已运行且已放行127.0.0.1'));
                 }, 8000);
                 try {
                     handle = GM_xmlhttpRequest({
@@ -74,7 +74,7 @@
                         onabort: () => finish(Error('本次请求已取消'))
                     });
                 } catch (error) {
-                    finish(Error('脚本猫网络请求异常：' + String(error?.message || error).slice(0, 80)));
+                    finish(Error('浏览器脚本网络请求异常：' + String(error?.message || error).slice(0, 80)));
                 }
             });
         }
