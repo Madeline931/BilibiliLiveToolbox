@@ -12,6 +12,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 const { maintenance, workerMain } = require('./archive-jobs.cjs');
 const { Archive, roomId, millis } = require('./db.cjs');
 const { createExportManager, createSplashManager } = require('./export-prefs.cjs');
+const { createNotificationManager, createDesktopPrefsManager, consumePendingFocus, checkLatestRelease } = require('./notifications.cjs');
 
 const SE = require('./scene-evidence.cjs');
 const { Bilibili } = require('./bilibili.cjs');
@@ -95,7 +96,23 @@ function createApp(options = {}) {
             if (sid) entry.scenes.add(sid);
         }
     };
-    const rooms = new RoomManager(archive, bilibili, change, { spillDir: join(dataDir, 'spill') });
+    const notifications = createNotificationManager(dataDir, {
+        preview: !!options.preview,
+        disableOs: options.disableNotifications,
+        forceOs: options.forceOsNotifications,
+        sender: options.notifySender,
+        now: options.now,
+        getPort: () => port || 18765
+    });
+    const desktopPrefs = createDesktopPrefsManager(dataDir);
+    const rooms = new RoomManager(archive, bilibili, change, {
+        spillDir: join(dataDir, 'spill'),
+        onLiveTransition(ev) {
+            if (!ev) return;
+            if (ev.kind === 'liveStart') void notifications.notifyLiveStart(ev);
+            else if (ev.kind === 'liveEnd') void notifications.notifyLiveEnd(ev);
+        }
+    });
     const exporter = createExportManager(dataDir, { dialogs: options.dialogs });
     const splasher = createSplashManager(dataDir, { dialogs: options.dialogs });
     const autostart=options.autostart||new Autostart();
@@ -241,7 +258,7 @@ function createApp(options = {}) {
             return;
         }
         if (!local && path==='/api/autostart')throw errorOf('开机自启仅限本机',403);
-        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('删除与备份仅限本机',403);
+        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || path === '/api/notifications' || path.startsWith('/api/notifications/') || path === '/api/desktop-prefs' || path === '/api/ui-focus' || path === '/api/check-update' || path === '/api/tray-summary' || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('仅限本机访问',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
@@ -515,11 +532,57 @@ if(path==='/api/storage'){
             }
             return reply(res, { ...exporter.markSaved(resolved.path), bytes: statSync(resolved.path).size, mode: 'snapshot' });
         }
+        if (path === '/api/notifications') {
+            if (!local) throw errorOf('仅限本机', 403);
+            if (method === 'GET') return reply(res, notifications.status());
+            if (method === 'POST') {
+                try { return reply(res, notifications.update(await body(req))); }
+                catch (e) { throw errorOf(e.message, 400); }
+            }
+            throw errorOf('方法不支持', 405);
+        }
+        if (path === '/api/notifications/test' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            const input = await body(req);
+            try { return reply(res, await notifications.sendTest(input)); }
+            catch (e) { throw errorOf(e.message, 502); }
+        }
+        if (path === '/api/desktop-prefs') {
+            if (!local) throw errorOf('仅限本机', 403);
+            if (method === 'GET') return reply(res, desktopPrefs.status());
+            if (method === 'POST') {
+                try { return reply(res, desktopPrefs.update(await body(req))); }
+                catch (e) { throw errorOf(e.message, 400); }
+            }
+            throw errorOf('方法不支持', 405);
+        }
+        if (path === '/api/ui-focus' && method === 'GET') {
+            if (!local) throw errorOf('仅限本机', 403);
+            return reply(res, { focus: consumePendingFocus(dataDir) });
+        }
+        if (path === '/api/check-update' && method === 'GET') {
+            if (!local) throw errorOf('仅限本机', 403);
+            try { return reply(res, await checkLatestRelease(VERSION, { fetch: options.updateFetch })); }
+            catch (e) { throw errorOf(e.message, 502); }
+        }
+        if (path === '/api/tray-summary' && method === 'GET') {
+            if (!local) throw errorOf('仅限本机', 403);
+            const list = rooms.statuses(true);
+            return reply(res, {
+                liveCount: list.filter(x => x.live === true).length,
+                totalCount: list.length,
+                notificationsEnabled: notifications.status().enabled,
+                closeAction: desktopPrefs.status().closeAction
+            });
+        }
         if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
             rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
             lastSync, local, preview:!!options.preview, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null,
             exportPrefs: local ? exporter.status() : null,
             splash: local ? splasher.status() : null,
+            notifications: local ? notifications.status() : null,
+            desktopPrefs: local ? desktopPrefs.status() : null,
+            version: VERSION,
             ...(local?{autostart:await autostartStatus()}: {})
         });
         if (method === 'GET' && path === '/api/network') return reply(res, network());
@@ -540,11 +603,28 @@ if(path==='/api/storage'){
             if (!roomId(item.room)) throw errorOf('请输入有效的数字房间号');
             return reply(res, await rooms.add(String(item.room)));
         }
+        if (path === '/api/rooms/reorder' && method === 'POST') {
+            const item = await body(req);
+            rooms.reorder(item.items);
+            return reply(res, { ok: true, rooms: rooms.statuses() });
+        }
+        if (path === '/api/rooms/group-rename' && method === 'POST') {
+            const item = await body(req);
+            const result = rooms.renameGroup(item.from, item.to);
+            return reply(res, { ok: true, ...result, rooms: rooms.statuses() });
+        }
         const roomRoute = path.match(/^\/api\/rooms\/([1-9]\d{0,17})$/);
         if (roomRoute && method === 'PATCH') {
             const item = await body(req);
-            if (typeof item.enabled !== 'boolean') throw errorOf('无效的监测开关');
-            rooms.set(roomRoute[1], item.enabled);
+            const hasEnabled = item.enabled !== undefined;
+            const hasPrefs = item.groupName !== undefined || item.pinned !== undefined || item.notifyMuted !== undefined || item.sortOrder !== undefined;
+            if (!hasEnabled && !hasPrefs) throw errorOf('无效的监测开关');
+            if (hasEnabled && typeof item.enabled !== 'boolean') throw errorOf('无效的监测开关');
+            if (item.pinned !== undefined && typeof item.pinned !== 'boolean') throw errorOf('无效的置顶开关');
+            if (item.notifyMuted !== undefined && typeof item.notifyMuted !== 'boolean') throw errorOf('无效的静音开关');
+            if (item.groupName !== undefined && typeof item.groupName !== 'string') throw errorOf('无效的分组名称');
+            if (hasEnabled) rooms.set(roomRoute[1], item.enabled);
+            if (hasPrefs) rooms.updatePrefs(roomRoute[1], item);
             return reply(res, { ok: true });
         }
         if (roomRoute && method === 'DELETE') {
@@ -582,7 +662,7 @@ if(method==='GET'&&path==='/api/live-wall'){
  const args=new URLSearchParams();
  for(const x of list)if(x.live&&x.sceneId)args.append(x.room,x.sceneId);
  const totals=args.size?await runRead('wall',args):{};
- return reply(res,{rooms:list.map(({room,live,title,anchorName,cover,startedAt,metrics,phase})=>({room,live,title,anchorName,cover:cover||'',startedAt,metrics,phase,...totals[room]}))});
+ return reply(res,{rooms:list.map(({room,live,title,anchorName,cover,startedAt,metrics,phase,groupName,pinned,sortOrder,notifyMuted})=>({room,live,title,anchorName,cover:cover||'',startedAt,metrics,phase,groupName:groupName||'',pinned:Boolean(pinned),sortOrder:Number(sortOrder||0),notifyMuted:Boolean(notifyMuted),...totals[room]}))});
 }
 if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
         if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await runRead(path.slice(5),params));

@@ -24,11 +24,12 @@
       <button class="nav" data-tab="settings"><span class="nav-icon">⚙</span><span>联动设置</span></button>
     </nav>
     <div class="sidebar-section">
-      <h2>监测房间 <span id="room-count" class="count-badge"></span></h2>
+      <h2><span>监测房间 <span id="room-count" class="count-badge"></span></span><button id="room-group-manage" type="button" class="mini-link-btn" title="管理房间分组与排序" hidden>分组</button></h2>
       <form id="room-form" autocomplete="off">
         <input name="room" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="添加房间号" placeholder="输入直播间号" inputmode="numeric" required pattern="[0-9]+">
         <button class="primary square" aria-label="添加房间" title="添加监测房间">＋</button>
       </form>
+      <div id="room-group-bar" class="room-group-bar" hidden></div>
       <div id="room-list"></div>
     </div>
     <div class="sidebar-foot">
@@ -43,13 +44,17 @@
         <button id="sidebar-expand" type="button" class="icon-btn sidebar-expand" aria-label="展开侧边栏" title="展开侧边栏（Ctrl+B）" hidden>☰</button>
         <div><h1 id="page-title">实时监控</h1><p id="page-info">多房间直播数据采集与归档</p></div>
       </div>
-      <a class="button top-action" id="browser-open" href="http://127.0.0.1:18765/" target="_blank" rel="noopener" hidden>打开网页端 ↗</a>
+      <div class="topbar-actions">
+        <button id="cmd-open" type="button" class="cmd-trigger" title="快捷跳转（Ctrl+K）"><span>快捷跳转</span><kbd>Ctrl+K</kbd></button>
+        <a class="button top-action" id="browser-open" href="http://127.0.0.1:18765/" target="_blank" rel="noopener" hidden>打开网页端 ↗</a>
+      </div>
     </header>
     <div id="alert" class="notice" role="status" hidden></div>
 
     <section id="live" class="view">
       <div class="toolbar wall-toolbar">
         <label class="wall-ctrl"><span>视图</span><select id="wall-mode"><option value="detail">详情流</option><option value="wall">监控墙</option></select></label>
+        <label class="wall-ctrl" id="wall-group-wrap" hidden><span>分组</span><select id="wall-group"><option value="">全部分组</option></select></label>
         <label class="wall-ctrl"><span>排序</span><select id="wall-sort"><option value="minute">弹幕速率</option><option value="yuan">营收</option><option value="startedAt">开播时间</option></select></label>
         <label class="switch-right wall-ctrl"><span>仅看开播中</span><input id="wall-only" type="checkbox" autocomplete="off"></label>
       </div>
@@ -334,7 +339,7 @@
 
         <article id="desktop-behavior" class="glass" hidden>
           <div class="card-head">
-            <div><h2>桌面端行为</h2><p class="muted">控制Windows启动与系统托盘驻留方式。</p></div>
+            <div><h2>桌面端行为与版本</h2><p class="muted">控制Windows启动、托盘驻留、窗口记忆与手动检查更新。</p></div>
           </div>
           <label class="toggle-tile" for="autostart-toggle">
             <span class="toggle-copy">
@@ -343,6 +348,24 @@
             </span>
             <input id="autostart-toggle" type="checkbox" disabled>
           </label>
+          <label class="field-stack">
+            <span>点击关闭按钮（×）时</span>
+            <select id="desktop-close-action" aria-label="点击关闭按钮行为">
+              <option value="tray">最小化到系统托盘（推荐，后台继续采集）</option>
+              <option value="exit">直接退出程序</option>
+            </select>
+            <small class="muted">自动记住上次窗口位置与大小；左键单击系统托盘图标可快速切换主窗口显隐。</small>
+          </label>
+          <div class="splash-setting-row" id="update-check-row">
+            <div class="splash-setting-info">
+              <strong>当前版本 <span id="app-version-tag">v2.2.0</span></strong>
+              <small id="update-status" class="muted">手动检查GitHub最新Release，不进行后台联网上报。</small>
+            </div>
+            <div class="card-actions">
+              <button id="check-update-btn" type="button" class="subtle">检查更新</button>
+              <a id="update-download-link" class="button primary" href="https://github.com/Madeline931/BilibiliLiveToolbox/releases" target="_blank" rel="noopener" hidden>前往下载</a>
+            </div>
+          </div>
         </article>
 
         <article class="glass">
@@ -359,6 +382,44 @@
           </label>
         </article>
       </div>
+
+      <article class="glass notify-settings-card" id="notify-settings" hidden>
+        <div class="card-head">
+          <div>
+            <h2>Windows原生提醒</h2>
+            <p class="muted">通过系统通知弹窗推送主播动态，弹窗支持一键打开桌面端或直达直播间。</p>
+          </div>
+          <button id="notify-test" type="button" class="subtle">发送测试通知</button>
+        </div>
+        <div class="notify-switch-grid">
+          <label class="toggle-tile" for="notify-enabled">
+            <span class="toggle-copy"><strong>启用系统通知总开关</strong><small class="muted">关闭后暂停全部弹窗，系统托盘右键亦可快速切换。</small></span>
+            <input id="notify-enabled" type="checkbox" autocomplete="off">
+          </label>
+          <label class="toggle-tile" for="notify-live-start">
+            <span class="toggle-copy"><strong>主播开播提醒</strong><small class="muted">检测到监测房间新开播时推送，附带直播间标题。</small></span>
+            <input id="notify-live-start" type="checkbox" autocomplete="off">
+          </label>
+          <label class="toggle-tile" for="notify-live-end">
+            <span class="toggle-copy"><strong>主播下播提醒（可选）</strong><small class="muted">默认关闭；开启后在直播结束时提示本场时长。</small></span>
+            <input id="notify-live-end" type="checkbox" autocomplete="off">
+          </label>
+          <label class="toggle-tile" for="notify-sound">
+            <span class="toggle-copy"><strong>通知提示音</strong><small class="muted">关闭后以静音横幅弹出，不打断声音播放。</small></span>
+            <input id="notify-sound" type="checkbox" autocomplete="off">
+          </label>
+        </div>
+        <div class="notify-dnd-bar">
+          <label class="inline-switch"><input id="notify-dnd-enabled" type="checkbox" autocomplete="off"><span>免打扰时段</span></label>
+          <div class="notify-time-pair">
+            <input id="notify-dnd-start" type="time" autocomplete="off" aria-label="免打扰开始时间" value="00:00">
+            <span class="muted">至</span>
+            <input id="notify-dnd-end" type="time" autocomplete="off" aria-label="免打扰结束时间" value="08:00">
+          </div>
+          <label class="wall-ctrl"><span>防刷屏冷却</span><select id="notify-cooldown" aria-label="防刷屏冷却间隔"><option value="30">30秒</option><option value="60">60秒</option><option value="180">3分钟</option><option value="300">5分钟</option></select></label>
+        </div>
+        <small class="muted" id="notify-hint">可在左侧监测房间点击「⋯」单独关闭某个房间的开播提醒；同一场次自动去重不会重复刷屏。</small>
+      </article>
 
       <article class="glass archive-tools" id="archive-tools" hidden>
         <div class="card-head">
@@ -494,6 +555,48 @@
   </div>
   <div id="skin-picker-body" class="skin-picker-body"></div>
   <div class="dialog-actions"><button type="button" class="primary" data-close="skin-dialog">完成</button></div>
+</dialog>
+<dialog id="cmd-dialog" class="cmd-dialog" aria-labelledby="cmd-dialog-label">
+  <form id="cmd-form" class="cmd-search-bar" autocomplete="off">
+    <span id="cmd-dialog-label" class="cmd-search-icon" aria-hidden="true">⌕</span>
+    <input id="cmd-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="搜索监测房间、分组、功能页、UI皮肤或输入UID查画像…" aria-label="快捷跳转搜索">
+    <kbd class="cmd-esc">Esc</kbd>
+  </form>
+  <div id="cmd-list" class="cmd-list" role="listbox" aria-label="快捷跳转候选"></div>
+  <div class="cmd-foot muted"><span>↑↓选择 · Enter直达 · Esc关闭</span><span>快捷键：Ctrl+K</span></div>
+</dialog>
+<dialog id="room-org-dialog" class="room-org-dialog" aria-labelledby="room-org-title">
+  <div class="section-head">
+    <div><h2 id="room-org-title">房间分组与提醒</h2><p id="room-org-sub" class="muted"></p></div>
+    <button type="button" class="icon-btn" data-close="room-org-dialog" aria-label="关闭">×</button>
+  </div>
+  <form id="room-org-form" class="room-org-form" autocomplete="off">
+    <label class="field-stack">
+      <span>所属分组（留空为未分组）</span>
+      <input id="room-org-group" type="text" maxlength="24" autocomplete="off" placeholder="如：主推、歌回、挂机归档">
+      <div id="room-org-group-chips" class="room-group-bar" hidden></div>
+    </label>
+    <label class="toggle-tile" for="room-org-pinned">
+      <span class="toggle-copy"><strong>置顶该房间</strong><small class="muted">置顶房间始终排在分组最上方并标记星标。</small></span>
+      <input id="room-org-pinned" type="checkbox" autocomplete="off">
+    </label>
+    <label class="toggle-tile" for="room-org-muted">
+      <span class="toggle-copy"><strong>静音该房间提醒</strong><small class="muted">仅后台静默采集，不弹出该房间的开播/下播通知。</small></span>
+      <input id="room-org-muted" type="checkbox" autocomplete="off">
+    </label>
+    <div class="dialog-actions">
+      <button type="button" class="subtle" data-close="room-org-dialog">取消</button>
+      <button type="submit" class="primary">保存设置</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="room-group-dialog" class="room-group-dialog" aria-labelledby="room-group-title">
+  <div class="section-head">
+    <div><h2 id="room-group-title">管理房间分组</h2><p class="muted">重命名分组或解散分组（解散后房间自动回到未分组，不会移除监测）；列表内可直接拖拽房间卡片排序或跨组移动。</p></div>
+    <button type="button" class="icon-btn" data-close="room-group-dialog" aria-label="关闭">×</button>
+  </div>
+  <div id="room-group-manager-list" class="room-group-manager-list"></div>
+  <div class="dialog-actions"><button type="button" class="primary" data-close="room-group-dialog">完成</button></div>
 </dialog>
 </body>
 </html>

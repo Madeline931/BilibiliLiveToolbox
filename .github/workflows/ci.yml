@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node Tests & Rust Check (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify userscript syntax & build parity
+        shell: pwsh
+        run: |
+          node --check bilibili-live-toolbox.user.js
+          $tmp = Join-Path $env:RUNNER_TEMP 'userscript-check.js'
+          node scripts/patch-userscript.cjs original-v1.5.3.user.js $tmp
+          $h1 = (Get-FileHash bilibili-live-toolbox.user.js -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash $tmp -Algorithm SHA256).Hash
+          if ($h1 -ne $h2) { throw "bilibili-live-toolbox.user.js is out of sync with patch-userscript.cjs" }
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Cargo check (desktop shell)
+        run: cargo check --manifest-path src-tauri/Cargo.toml

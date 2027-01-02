@@ -174,6 +174,11 @@ class RoomWorker {
             room: this.room,
             uid: this.entry.uid || '',
             enabled: true,
+            watched: true,
+            groupName: this.entry.groupName || '',
+            sortOrder: Number(this.entry.sortOrder || 0),
+            pinned: Boolean(this.entry.pinned),
+            notifyMuted: Boolean(this.entry.notifyMuted),
             live: this.live,
             phase: this.phase,
             title: this.entry.title,
@@ -267,6 +272,9 @@ class RoomWorker {
         if (!input || input.room !== this.room || typeof input.live !== 'boolean' || (input.live && !millis(input.startedAt))) return false;
         this.metaEpoch++;
         const now = this.owner.now();
+        const prevLive = this.live;
+        const prevSceneId = this.scene?.id || '';
+        const prevStartedAt = this.scene?.startedAt || 0;
         const meta = { ...input, uid: roomId(input.uid) || this.entry.uid || '', title: input.title || this.entry.title || '', anchorName: input.anchorName || this.entry.anchorName || '', cover: input.cover || this.entry.cover || '' };
         this.entry = { ...this.entry, ...meta };
         this.owner.archive.updateWatchedMeta(this.room, meta);
@@ -290,6 +298,18 @@ class RoomWorker {
             this.live = false; this.phase = '未开播'; this.lastError = '';
             this.owner.clearTimeout(this.retryTimer); this.retryTimer = null; this.fastReconnect = false;
             this.socket?.terminate();
+            if (prevLive === true) {
+                this.owner.onLiveTransition?.({
+                    kind: 'liveEnd',
+                    room: this.room,
+                    anchorName: meta.anchorName,
+                    title: meta.title,
+                    sceneId: prevSceneId,
+                    startedAt: prevStartedAt,
+                    endedAt: now,
+                    muted: Boolean(this.entry.notifyMuted)
+                });
+            }
         } else {
             meta.startedAt = millis(meta.startedAt);
             const id = this.room + ':' + meta.startedAt;
@@ -446,6 +466,17 @@ class RoomWorker {
             };
             this.saveScene(this.authenticated ? Math.min(now, this.lastFrame) : 0);
             if (!this.socket && !this.retryTimer && !this.connecting) void this.connect();
+            if (prevLive === false || (prevLive === true && prevSceneId && prevSceneId !== id)) {
+                this.owner.onLiveTransition?.({
+                    kind: 'liveStart',
+                    room: this.room,
+                    anchorName: meta.anchorName,
+                    title: meta.title,
+                    sceneId: id,
+                    startedAt: meta.startedAt,
+                    muted: Boolean(this.entry.notifyMuted)
+                });
+            }
         }
         this.owner.change('rooms', this.room);
         return true;
@@ -925,6 +956,7 @@ class RoomManager {
         this.createSocket = timing.createSocket || ((url, options) => new WebSocket(url, options));
         this.spillDir = timing.spillDir || '';
         this.maxQueueSize = timing.maxQueueSize || DEFAULT_MAX_QUEUE;
+        this.onLiveTransition = typeof timing.onLiveTransition === 'function' ? timing.onLiveTransition : null;
         this.workers = new Map();
         this.polling = false;
         this.batchRetryAt = 0;
@@ -1106,17 +1138,66 @@ class RoomManager {
         this.change('rooms', room);
     }
 
+    updatePrefs(room, patch) {
+        const updated = this.archive.updateRoomPrefs(room, patch);
+        const worker = this.workers.get(updated.room);
+        if (worker) {
+            worker.entry.groupName = updated.groupName || '';
+            worker.entry.sortOrder = Number(updated.sortOrder || 0);
+            worker.entry.pinned = Number(updated.pinned || 0);
+            worker.entry.notifyMuted = Number(updated.notifyMuted || 0);
+        }
+        this.change('rooms', updated.room);
+        return updated;
+    }
+
+    reorder(items) {
+        const rows = this.archive.reorderRooms(items);
+        for (const row of rows) {
+            const worker = this.workers.get(row.room);
+            if (worker) {
+                worker.entry.groupName = row.groupName || '';
+                worker.entry.sortOrder = Number(row.sortOrder || 0);
+                worker.entry.pinned = Number(row.pinned || 0);
+                worker.entry.notifyMuted = Number(row.notifyMuted || 0);
+            }
+        }
+        this.change('rooms');
+        return rows;
+    }
+
+    renameGroup(fromGroup, toGroup) {
+        const res = this.archive.renameRoomGroup(fromGroup, toGroup);
+        for (const row of this.archive.watched()) {
+            const worker = this.workers.get(row.room);
+            if (worker) worker.entry.groupName = row.groupName || '';
+        }
+        this.change('rooms');
+        return res;
+    }
+
     statuses(enabledOnly=false) {
-        const watched = new Map(this.archive.watched().map(row => [row.room, row]));
+        const watchedRows = this.archive.watched();
+        const watched = new Map(watchedRows.map(row => [row.room, row]));
         const covers = this.archive.covers();
-        const list=enabledOnly?[...watched.values()].filter(x=>x.enabled).map(x=>x.room):this.archive.rooms();
+        const watchedOrder = watchedRows.filter(x => !enabledOnly || x.enabled).map(x => x.room);
+        const list = enabledOnly
+            ? watchedOrder
+            : [...watchedOrder, ...this.archive.rooms().filter(r => !watched.has(r))];
+        const withPrefs = (item, row) => ({
+            ...item,
+            groupName: row?.groupName || '',
+            sortOrder: Number(row?.sortOrder || 0),
+            pinned: Boolean(row?.pinned),
+            notifyMuted: Boolean(row?.notifyMuted)
+        });
         return list.flatMap(room => {
             const row = watched.get(room), worker = this.workers.get(room), cover = covers.get(room) || '';
-            if (worker && worker.authenticated) return [worker.status()];
+            if (worker && worker.authenticated) return [withPrefs(worker.status(), row)];
             const scene=enabledOnly?JSON.parse(this.archive.one('SELECT payload FROM scenes WHERE room=? ORDER BY startedAt DESC LIMIT 1',room)?.payload||'null'):this.archive.scenes(room)[0];
-            if (this.archive.active(scene)) return [{ ...row, room, watched: !!row, enabled: !!row?.enabled, live: true, phase: '脚本同步', startedAt:scene.startedAt,writeHealth:worker?.status().writeHealth, anchorName: scene.anchorName || row?.anchorName || '', title: scene.title, cover, sceneId: scene.id, error: '' }];
-            if (worker) return [worker.status()];
-            return row ? [{ ...row, enabled: !!row.enabled, live: null, phase: '已暂停', cover, error: '' }] : [];
+            if (this.archive.active(scene)) return [withPrefs({ ...row, room, watched: !!row, enabled: !!row?.enabled, live: true, phase: '脚本同步', startedAt:scene.startedAt,writeHealth:worker?.status().writeHealth, anchorName: scene.anchorName || row?.anchorName || '', title: scene.title, cover, sceneId: scene.id, error: '' }, row)];
+            if (worker) return [withPrefs(worker.status(), row)];
+            return row ? [withPrefs({ ...row, watched: true, enabled: !!row.enabled, live: null, phase: '已暂停', cover, error: '' }, row)] : [];
         });
     }
 

@@ -79,7 +79,10 @@ mod single {
             if event.is_null(){return}
             while WaitForSingleObject(event,u32::MAX)==0{
                 let owner=app.clone();
-                if app.run_on_main_thread(move||super::show_window(&owner)).is_err(){break}
+                if app.run_on_main_thread(move||{
+                    super::show_window(&owner);
+                    super::dispatch_pending_focus(&owner);
+                }).is_err(){break}
             }
             CloseHandle(event);
         });
@@ -238,6 +241,204 @@ fn browser() {
     }
 }
 
+fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("TOOLBOX_DATA_DIR").map(PathBuf::from).or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|p| PathBuf::from(p).join("BilibiliLiveToolbox"))
+    })
+}
+
+fn sanitize_room_digits(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for prefix in ["bltbox://room/", "BLTBOX://ROOM/", "bltbox://ROOM/", "BLTBOX://room/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let s = s.trim_matches('/');
+    if s.is_empty() || s.len() > 18 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn extract_focus_room_from_args() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 1..args.len() {
+        if args[i] == "--activate-room" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(room) = sanitize_room_digits(next) {
+                    return Some(room);
+                }
+            }
+        } else if args[i].to_ascii_lowercase().starts_with("bltbox://room/") {
+            if let Some(room) = sanitize_room_digits(&args[i]) {
+                return Some(room);
+            }
+        }
+    }
+    None
+}
+
+fn write_pending_focus(room: &str) {
+    let Some(dir) = data_dir() else { return; };
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = serde_json::json!({ "room": room, "ts": ts }).to_string();
+    let target = dir.join("pending-focus.json");
+    let stage = dir.join(format!("pending-focus.{}.tmp", std::process::id()));
+    if std::fs::write(&stage, payload).is_ok() {
+        if std::fs::rename(&stage, &target).is_err() {
+            let _ = std::fs::remove_file(&stage);
+        }
+    }
+}
+
+fn consume_pending_focus() -> Option<String> {
+    let path = data_dir()?.join("pending-focus.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let room = val.get("room").and_then(|v| v.as_str()).and_then(sanitize_room_digits)?;
+    let ts = val.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if ts > 0 && now.saturating_sub(ts) > 60_000 {
+        return None;
+    }
+    Some(room)
+}
+
+fn dispatch_pending_focus(app: &tauri::AppHandle) {
+    let Some(room) = consume_pending_focus() else { return; };
+    if let Some(window) = app.get_webview_window("main") {
+        let room_json = serde_json::to_string(&room).unwrap_or_else(|_| "\"\"".to_owned());
+        let _ = window.eval(format!("window.__bltFocusRoom && window.__bltFocusRoom({room_json});"));
+    }
+}
+
+fn read_close_action() -> String {
+    let Some(path) = data_dir().map(|d| d.join("desktop-prefs.json")) else { return "tray".to_owned(); };
+    let Ok(raw) = std::fs::read_to_string(path) else { return "tray".to_owned(); };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return "tray".to_owned(); };
+    if val.get("closeAction").and_then(|v| v.as_str()) == Some("exit") { "exit".to_owned() } else { "tray".to_owned() }
+}
+
+mod winstate {
+    use super::data_dir;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+
+    fn state_path() -> Option<std::path::PathBuf> {
+        Some(data_dir()?.join("window-state.json"))
+    }
+
+    pub fn restore(window: &tauri::WebviewWindow) {
+        if cfg!(feature = "isolated-preview") { return; }
+        let Some(path) = state_path() else { return; };
+        let Ok(raw) = std::fs::read_to_string(path) else { return; };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
+        let w = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let h = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let x = val.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+        let y = val.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+        let maximized = val.get("maximized").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if (780..=7680).contains(&w) && (600..=4320).contains(&h) {
+            let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(w, h)));
+        }
+        if let (Some(px), Some(py)) = (x, y) {
+            let ww = w.max(780) as i32;
+            let hh = h.max(600) as i32;
+            let visible_on_monitor = window.available_monitors().ok().map(|mons| {
+                mons.iter().any(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    let mx1 = mp.x;
+                    let my1 = mp.y;
+                    let mx2 = mx1.saturating_add(ms.width as i32);
+                    let my2 = my1.saturating_add(ms.height as i32);
+                    let ix1 = px.max(mx1);
+                    let iy1 = py.max(my1);
+                    let ix2 = px.saturating_add(ww).min(mx2);
+                    let iy2 = py.saturating_add(hh).min(my2);
+                    (ix2 - ix1) >= 120 && (iy2 - iy1) >= 80 && py >= my1 - 24 && py < my2 - 48
+                })
+            }).unwrap_or(false);
+            if visible_on_monitor {
+                let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(px, py)));
+            } else {
+                let _ = window.center();
+            }
+        }
+        if maximized {
+            let _ = window.maximize();
+        }
+    }
+
+    pub fn save_now(window: &tauri::WebviewWindow) {
+        if cfg!(feature = "isolated-preview") { return; }
+        if window.is_minimized().unwrap_or(false) { return; }
+        let Some(path) = state_path() else { return; };
+        let prev = std::fs::read_to_string(&path).ok().and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok());
+        let maximized = window.is_maximized().unwrap_or(false);
+        let payload = if maximized {
+            serde_json::json!({
+                "x": prev.as_ref().and_then(|v| v.get("x")).and_then(|v| v.as_i64()).unwrap_or(100),
+                "y": prev.as_ref().and_then(|v| v.get("y")).and_then(|v| v.as_i64()).unwrap_or(80),
+                "width": prev.as_ref().and_then(|v| v.get("width")).and_then(|v| v.as_u64()).unwrap_or(1360),
+                "height": prev.as_ref().and_then(|v| v.get("height")).and_then(|v| v.as_u64()).unwrap_or(900),
+                "maximized": true
+            })
+        } else {
+            let Ok(pos) = window.outer_position() else { return; };
+            let Ok(size) = window.inner_size() else { return; };
+            if pos.x <= -10_000 || pos.y <= -10_000 || size.width < 780 || size.height < 600 { return; }
+            serde_json::json!({
+                "x": pos.x,
+                "y": pos.y,
+                "width": size.width,
+                "height": size.height,
+                "maximized": false
+            })
+        };
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        let stage = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&stage, payload.to_string()).is_ok() {
+            if std::fs::rename(&stage, &path).is_err() {
+                let _ = std::fs::remove_file(&stage);
+            }
+        }
+    }
+
+    pub fn schedule_save(window: &tauri::WebviewWindow) {
+        if cfg!(feature = "isolated-preview") { return; }
+        let now = now_ms();
+        let prev = LAST_SAVE_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 350 { return; }
+        if LAST_SAVE_MS.compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed).is_err() { return; }
+        let w = window.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let w2 = w.clone();
+            let _ = w.run_on_main_thread(move || save_now(&w2));
+        });
+    }
+}
+
 fn show_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -248,9 +449,49 @@ fn show_window(app: &tauri::AppHandle) {
     }
 }
 
+fn toggle_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let visible = window.is_visible().unwrap_or(false);
+        let minimized = window.is_minimized().unwrap_or(false);
+        if visible && !minimized {
+            winstate::save_now(&window);
+            let _ = window.hide();
+        } else {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    } else {
+        browser();
+    }
+}
+
 fn executable() -> std::io::Result<PathBuf> {
     let binary = std::env::current_exe()?.with_file_name(if cfg!(feature="isolated-preview") {"BiliLabServer.exe"} else {"toolbox-server.exe"});
     Ok(binary)
+}
+
+fn local_api_request(method: &str, endpoint: &str, body_opt: Option<&str>) -> Option<serde_json::Value> {
+    let root = data_dir()?;
+    let token = std::fs::read_to_string(root.join("sync-token")).ok()?;
+    let token = token.trim();
+    if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(12))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    let body = body_opt.unwrap_or("");
+    write!(
+        stream,
+        "{} {} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-Toolbox-Token: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        method, endpoint, port(), token, body.len(), body
+    ).ok()?;
+    let mut bytes = Vec::new();
+    stream.take(65536).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (head, resp_body) = text.split_once("\r\n\r\n")?;
+    if head.split_whitespace().nth(1)? != "200" { return None; }
+    serde_json::from_str(resp_body).ok()
 }
 
 fn autostart_request(enabled:Option<bool>)->Option<serde_json::Value>{
@@ -260,30 +501,34 @@ fn autostart_request_fresh()->Option<serde_json::Value>{
     autostart_request_inner(None,true)
 }
 fn autostart_request_inner(enabled:Option<bool>,fresh:bool)->Option<serde_json::Value>{
-    let root=std::env::var_os("TOOLBOX_DATA_DIR").map(PathBuf::from).or_else(||
-        std::env::var_os("LOCALAPPDATA").or_else(||std::env::var_os("USERPROFILE")).map(|p|PathBuf::from(p).join("BilibiliLiveToolbox")))?;
-    let token=std::fs::read_to_string(root.join("sync-token")).ok()?;
-    let token=token.trim();
-    if token.len()!=64||!token.bytes().all(|c|c.is_ascii_hexdigit()){return None}
-    let addr=SocketAddr::from(([127,0,0,1],port()));
-    let mut stream=TcpStream::connect_timeout(&addr,Duration::from_secs(2)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(12))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
     let method=if enabled.is_some(){"POST"}else{"GET"};
     let endpoint=if fresh&&enabled.is_none(){"/api/autostart?fresh=1"}else{"/api/autostart"};
-    let body=enabled.map(|v|format!("{{\"enabled\":{v}}}")).unwrap_or_default();
-    write!(stream,"{} {} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-Toolbox-Token: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",method,endpoint,port(),token,body.len(),body).ok()?;
-    let mut bytes=Vec::new();stream.take(65536).read_to_end(&mut bytes).ok()?;
-    let text=String::from_utf8(bytes).ok()?;
-    let (head,body)=text.split_once("\r\n\r\n")?;
-    if head.split_whitespace().nth(1)?!="200"{return None}
-    serde_json::from_str(body).ok()
+    let body=enabled.map(|v|format!("{{\"enabled\":{v}}}"));
+    local_api_request(method, endpoint, body.as_deref())
 }
 fn update_autostart_menu(item:&MenuItem<tauri::Wry>,status:Option<serde_json::Value>){
     let supported=status.as_ref().and_then(|v|v.get("supported")).and_then(|v|v.as_bool())==Some(true);
     let enabled=status.as_ref().and_then(|v|v.get("enabled")).and_then(|v|v.as_bool())==Some(true);
     let _=item.set_text(if enabled{"✓ 开机自启（静默托盘）"}else{"开机自启（静默托盘）"});
     let _=item.set_enabled(supported);
+}
+fn update_tray_live_and_notify(
+    status_item: &MenuItem<tauri::Wry>,
+    notify_item: &MenuItem<tauri::Wry>,
+    summary: Option<serde_json::Value>
+) {
+    let Some(val) = summary else { return; };
+    let live = val.get("liveCount").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total = val.get("totalCount").and_then(|v| v.as_u64()).unwrap_or(0);
+    let status_text = if live > 0 {
+        format!("● 当前开播：{live}个房间（共{total}房）")
+    } else {
+        format!("○ 当前暂无开播（共{total}房）")
+    };
+    let _ = status_item.set_text(status_text);
+    let enabled = val.get("notificationsEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let _ = notify_item.set_text(if enabled { "✓ 开播提醒已开启" } else { "开播提醒已暂停（免打扰）" });
+    let _ = notify_item.set_enabled(true);
 }
 
 fn main() {
@@ -309,6 +554,11 @@ fn main() {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER",tmp.join("WebView"));
     }
     let silent=std::env::args().any(|arg|arg=="--autostart"||arg=="--minimized");
+    if !cfg!(feature="isolated-preview") {
+        if let Some(room) = extract_focus_room_from_args() {
+            write_pending_focus(&room);
+        }
+    }
     #[cfg(all(windows, not(feature="isolated-preview")))]
     let _instance=match single::acquire(){Some(lock)=>lock,None=>{if !silent&&!single::activate()&&health(){browser();}return;}};
     if let Ok(raw)=std::env::var("TOOLBOX_PORT"){if raw.parse::<u16>().ok().filter(|p|*p>=1024&&*p<65535).is_none(){eprintln!("Invalid TOOLBOX_PORT (1024–65534)");return;}}
@@ -320,24 +570,47 @@ fn main() {
             let backend_ready=Arc::new(AtomicBool::new(false));
             let tray_ready=backend_ready.clone();
             let tray_result=(|| -> Result<(),Box<dyn std::error::Error>> {
-            let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)
+            let status_item = MenuItem::with_id(app, "status", "○ 正在读取监测状态…", false, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "显示 / 隐藏主窗口", true, None::<&str>)
                 .map_err(|e| std::io::Error::other(format!("tray menu: {e}")))?;
             let web = MenuItem::with_id(app, "web", "打开网页端", true, None::<&str>)?;
+            let notify_item = MenuItem::with_id(app, "notify", "✓ 开播提醒已开启", false, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
             let startup=MenuItem::with_id(app,"autostart","开机自启（静默托盘）",false,None::<&str>)?;
             let toggle=startup.clone();
+            let notify_toggle=notify_item.clone();
+            let status_bg=status_item.clone();
+            let notify_bg=notify_item.clone();
             let task_lock=Arc::new(Mutex::new(()));
             let toggle_lock=task_lock.clone();
+            let notify_lock=task_lock.clone();
             let menu = if cfg!(feature="isolated-preview") {
                 Menu::with_items(app, &[&show, &web, &quit])?
-            } else { Menu::with_items(app, &[&show, &web, &startup, &quit])? };
+            } else { Menu::with_items(app, &[&status_item, &show, &web, &notify_item, &startup, &quit])? };
             let mut tray = TrayIconBuilder::new()
                 .tooltip(if cfg!(feature="isolated-preview") {"直播工具箱 · 隔离预览"} else {"B 站直播工具箱"})
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
-                    "show" => show_window(app),
+                    "show" => toggle_window(app),
                     "web" => browser(),
+                    "notify" => {
+                        let item = notify_toggle.clone();
+                        let lock = notify_lock.clone();
+                        std::thread::spawn(move || {
+                            let Ok(_guard) = lock.lock() else { return; };
+                            let _ = item.set_enabled(false);
+                            if let Some(cur) = local_api_request("GET", "/api/notifications", None) {
+                                let desired = !cur.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                                let body = format!("{{\"enabled\":{desired}}}");
+                                if let Some(res) = local_api_request("POST", "/api/notifications", Some(&body)) {
+                                    let on = res.get("enabled").and_then(|v| v.as_bool()).unwrap_or(desired);
+                                    let _ = item.set_text(if on { "✓ 开播提醒已开启" } else { "开播提醒已暂停（免打扰）" });
+                                }
+                            }
+                            let _ = item.set_enabled(true);
+                        });
+                    },
                     "autostart"=>{
                         let item=toggle.clone();
                         let lock=toggle_lock.clone();
@@ -357,7 +630,7 @@ fn main() {
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        show_window(tray.app_handle());
+                        toggle_window(tray.app_handle());
                     }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -365,6 +638,8 @@ fn main() {
             }
             tray.build(app)?;
             if cfg!(feature="isolated-preview") { return Ok(()); }
+            let tray_ready_summary = tray_ready.clone();
+            let task_lock_summary = task_lock.clone();
             std::thread::spawn(move||{
                 // The sidecar ready callback signals us only after the server
                 // is listening. No premature one-minute initialization delay.
@@ -374,6 +649,15 @@ fn main() {
                         update_autostart_menu(&startup,autostart_request(None));
                     }
                     std::thread::sleep(Duration::from_secs(60));
+                }
+            });
+            std::thread::spawn(move||{
+                while !tray_ready_summary.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(200));}
+                loop{
+                    if let Ok(_guard)=task_lock_summary.try_lock(){
+                        update_tray_live_and_notify(&status_bg, &notify_bg, local_api_request("GET", "/api/tray-summary", None));
+                    }
+                    std::thread::sleep(Duration::from_secs(20));
                 }
             });
             Ok(())
@@ -430,6 +714,7 @@ fn main() {
             }
             let window = match outcome {
                 Ok(window) => {
+                    winstate::restore(&window);
                     #[cfg(windows)]
                     titlebar::apply_splash(&window);
                     Some(window)
@@ -479,14 +764,29 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if cfg!(feature="isolated-preview") {
-                    window.app_handle().exit(0);
-                    return;
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if let Some(w) = window.app_handle().get_webview_window("main") {
+                        winstate::schedule_save(&w);
+                    }
                 }
-                if !window.state::<AtomicBool>().load(Ordering::Relaxed) { return; }
-                api.prevent_close();
-                let _ = window.hide();
+                WindowEvent::CloseRequested { api, .. } => {
+                    if let Some(w) = window.app_handle().get_webview_window("main") {
+                        winstate::save_now(&w);
+                    }
+                    if cfg!(feature="isolated-preview") {
+                        window.app_handle().exit(0);
+                        return;
+                    }
+                    if read_close_action() == "exit" {
+                        window.app_handle().exit(0);
+                        return;
+                    }
+                    if !window.state::<AtomicBool>().load(Ordering::Relaxed) { return; }
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

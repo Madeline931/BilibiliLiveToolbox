@@ -152,13 +152,26 @@ class Archive {
         const search=require('./search.cjs');
         search.reconcile(this.db);
 
-        if (!this.rows('PRAGMA table_info(monitored_rooms)').some(column => column.name === 'uid')) {
+        const watchedCols = new Set(this.rows('PRAGMA table_info(monitored_rooms)').map(column => column.name));
+        if (!watchedCols.has('uid')) {
             this.atomic(() => {
                 this.run("ALTER TABLE monitored_rooms ADD COLUMN uid TEXT NOT NULL DEFAULT ''");
                 for (const row of this.rows('SELECT room,uid FROM anchor_history')) {
                     const uid = roomId(row.uid);
                     if (uid) this.run("UPDATE monitored_rooms SET uid=? WHERE room=? AND uid=''", uid, this.canonical(row.room));
                 }
+            });
+        }
+        if (!watchedCols.has('groupName') || !watchedCols.has('sortOrder') || !watchedCols.has('pinned') || !watchedCols.has('notifyMuted')) {
+            this.atomic(() => {
+                if (!watchedCols.has('groupName')) this.run("ALTER TABLE monitored_rooms ADD COLUMN groupName TEXT NOT NULL DEFAULT ''");
+                if (!watchedCols.has('sortOrder')) {
+                    this.run("ALTER TABLE monitored_rooms ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0");
+                    const existing = this.rows('SELECT room FROM monitored_rooms ORDER BY addedAt, room');
+                    existing.forEach((row, idx) => this.run('UPDATE monitored_rooms SET sortOrder=? WHERE room=?', idx, row.room));
+                }
+                if (!watchedCols.has('pinned')) this.run("ALTER TABLE monitored_rooms ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))");
+                if (!watchedCols.has('notifyMuted')) this.run("ALTER TABLE monitored_rooms ADD COLUMN notifyMuted INTEGER NOT NULL DEFAULT 0 CHECK(notifyMuted IN (0,1))");
             });
         }
         if (!this.one("SELECT value FROM metadata WHERE key='chat-dedup-161'")) this.atomic(() => {
@@ -314,17 +327,61 @@ class Archive {
         return !scene.endedAt && now - (scene.coverage?.at(-1)?.[1] || 0) <= 60000;
     }
 
-    watched() { return this.rows('SELECT * FROM monitored_rooms ORDER BY addedAt, room'); }
+    watched() { return this.rows('SELECT * FROM monitored_rooms ORDER BY pinned DESC, sortOrder ASC, addedAt ASC, room ASC'); }
 
     watch(meta, enabled = true) {
         this.atomic(() => {
             if (meta.entered !== meta.room) this.addAlias(meta.entered, meta.room);
             this.remember(meta);
-            this.run("INSERT INTO monitored_rooms(room,entered,enabled,anchorName,title,addedAt,uid) VALUES (?,?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE monitored_rooms.anchorName END, title=CASE WHEN excluded.title!='' THEN excluded.title ELSE monitored_rooms.title END, uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE monitored_rooms.uid END",
-                meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', this.now(), roomId(meta.uid));
+            const nextOrder = (this.one('SELECT COALESCE(MAX(sortOrder), -1) AS m FROM monitored_rooms')?.m ?? -1) + 1;
+            this.run("INSERT INTO monitored_rooms(room,entered,enabled,anchorName,title,addedAt,uid,groupName,sortOrder,pinned,notifyMuted) VALUES (?,?,?,?,?,?,?,?,?,0,0) ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, anchorName=CASE WHEN excluded.anchorName!='' THEN excluded.anchorName ELSE monitored_rooms.anchorName END, title=CASE WHEN excluded.title!='' THEN excluded.title ELSE monitored_rooms.title END, uid=CASE WHEN excluded.uid!='' THEN excluded.uid ELSE monitored_rooms.uid END",
+                meta.room, meta.entered, Number(enabled), meta.anchorName || '', meta.title || '', this.now(), roomId(meta.uid), '', nextOrder);
             if (meta.cover) this.setCover(meta.room, meta.cover);
         });
         this.roomsCache = null;
+    }
+
+    updateRoomPrefs(room, patch = {}) {
+        const target = this.canonical(String(room || ''));
+        const row = this.one('SELECT * FROM monitored_rooms WHERE room=?', target);
+        if (!row) throw Object.assign(Error('房间不在监测列表'), { status: 404 });
+        const groupName = patch.groupName !== undefined ? str(String(patch.groupName ?? '').trim(), 24) : (row.groupName || '');
+        const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : Number(row.pinned || 0);
+        const notifyMuted = patch.notifyMuted !== undefined ? (patch.notifyMuted ? 1 : 0) : Number(row.notifyMuted || 0);
+        const sortOrder = patch.sortOrder !== undefined && Number.isInteger(Number(patch.sortOrder))
+            ? Math.max(0, Math.min(100000, Number(patch.sortOrder)))
+            : Number(row.sortOrder || 0);
+        this.run('UPDATE monitored_rooms SET groupName=?, pinned=?, notifyMuted=?, sortOrder=? WHERE room=?',
+            groupName, pinned, notifyMuted, sortOrder, target);
+        return this.one('SELECT * FROM monitored_rooms WHERE room=?', target);
+    }
+
+    reorderRooms(items) {
+        if (!Array.isArray(items) || !items.length || items.length > 500) {
+            throw Object.assign(Error('无效的房间排序列表'), { status: 400 });
+        }
+        this.atomic(() => {
+            items.forEach((entry, idx) => {
+                const r = roomId(entry?.room);
+                if (!r) return;
+                const target = this.canonical(r);
+                const row = this.one('SELECT * FROM monitored_rooms WHERE room=?', target);
+                if (!row) return;
+                const order = Number.isInteger(Number(entry.sortOrder)) ? Math.max(0, Math.min(100000, Number(entry.sortOrder))) : idx;
+                const groupName = entry.groupName !== undefined ? str(String(entry.groupName ?? '').trim(), 24) : (row.groupName || '');
+                const pinned = entry.pinned !== undefined ? (entry.pinned ? 1 : 0) : Number(row.pinned || 0);
+                this.run('UPDATE monitored_rooms SET sortOrder=?, groupName=?, pinned=? WHERE room=?', order, groupName, pinned, target);
+            });
+        });
+        return this.watched();
+    }
+
+    renameRoomGroup(fromGroup, toGroup) {
+        const src = str(String(fromGroup ?? '').trim(), 24);
+        const dst = str(String(toGroup ?? '').trim(), 24);
+        if (!src) throw Object.assign(Error('请指定要修改的分组名'), { status: 400 });
+        const result = this.run('UPDATE monitored_rooms SET groupName=? WHERE groupName=?', dst, src);
+        return { changed: result.changes, from: src, to: dst };
     }
 
     setCover(room, cover) {

@@ -20,7 +20,7 @@ try {
       & $esbuild server/main.cjs --bundle --platform=node --target=node24 --format=cjs --external:bufferutil --external:utf-8-validate "--outfile=$stage/server.cjs"
       if ($LASTEXITCODE) { throw 'esbuild failed' }
       $assets = @{}
-      foreach ($file in @('index.html','app.mjs','style.css','words.mjs','original-tiers.css')) { $assets[$file] = Join-Path $project "web/$file" }
+      foreach ($file in @('index.html','app.mjs','export.mjs','style.css','words.mjs','original-tiers.css')) { $assets[$file] = Join-Path $project "web/$file" }
       $assets['schema.sql'] = Join-Path $project 'server/schema.sql'
       [IO.File]::WriteAllText("$stage/sea.json",(@{main="$stage/server.cjs";output="$stage/sea.blob";assets=$assets;disableExperimentalSEAWarning=$true} | ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
       node --experimental-sea-config "$stage/sea.json"
@@ -49,8 +49,42 @@ try {
   } finally { Pop-Location }
   $nsis = if ($env:NSIS_EXE) { $env:NSIS_EXE } else { 'makensis.exe' }
   $arch = if ($target.StartsWith('aarch64')) { 'arm64' } else { 'x64' }
-  $installer=Join-Path $OutputDirectory "BilibiliLiveToolbox-$version-win-$arch-setup.exe"
+  $installer=Join-Path $OutputDirectory "BilibiliLiveToolbox-v$version-win-$arch-setup.exe"
   & $nsis "/DAPP_DIR=$runtime" "/DSOURCE_DIR=$project" "/DOUT_FILE=$installer" (Join-Path $project 'scripts/installer.nsi')
   if ($LASTEXITCODE) { throw 'NSIS build failed' }
+
+  # Build portable ZIP archive alongside NSIS installer
+  $portableDir = Join-Path $OutputDirectory ("portable-stage-" + [Guid]::NewGuid().ToString('N'))
+  $portableZip = Join-Path $OutputDirectory "BilibiliLiveToolbox-v$version-win-$arch-portable.zip"
+  [void](New-Item -ItemType Directory -Force -Path $portableDir)
+  try {
+    foreach ($bin in @('bilibili-live-toolbox.exe','toolbox-server.exe','WebView2Loader.dll')) {
+      $srcBin = Join-Path $runtime $bin
+      if (Test-Path -LiteralPath $srcBin) { Copy-Item -LiteralPath $srcBin -Destination $portableDir -Force }
+    }
+    foreach ($doc in @('bilibili-live-toolbox.user.js','README.md','LICENSE','NODE-LICENSE.txt','THIRD-PARTY-LICENSES.txt')) {
+      $srcDoc = Join-Path $project $doc
+      if (Test-Path -LiteralPath $srcDoc) { Copy-Item -LiteralPath $srcDoc -Destination $portableDir -Force }
+    }
+    if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
+    Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath $portableZip -CompressionLevel Optimal
+  } finally {
+    if (Test-Path -LiteralPath $portableDir) { Remove-Item -LiteralPath $portableDir -Recurse -Force }
+  }
+
+  $userscriptDist = Join-Path $OutputDirectory "bilibili-live-toolbox.user.js"
+  Copy-Item -LiteralPath (Join-Path $project 'bilibili-live-toolbox.user.js') -Destination $userscriptDist -Force
+
+  $checksumFiles = @($installer, $portableZip, $userscriptDist)
+  $sumLines = foreach ($f in $checksumFiles) {
+    $h = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h  $(Split-Path $f -Leaf)"
+  }
+  $sumsPath = Join-Path $OutputDirectory 'SHA256SUMS.txt'
+  [IO.File]::WriteAllText($sumsPath, ($sumLines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+
   Write-Host "Installer: $installer"
+  Write-Host "Portable:  $portableZip"
+  Write-Host "Script:    $userscriptDist"
+  Write-Host "Checksums: $sumsPath"
 } finally { Pop-Location }

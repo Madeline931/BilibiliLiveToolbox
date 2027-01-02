@@ -387,6 +387,44 @@ function renderExportSettings() {
     $('export-clear-dir').hidden = !prefs.defaultDir;
 }
 
+function renderNotifySettings() {
+    const card = $('notify-settings');
+    if (!card) return;
+    const show = state.local === true && !state.preview;
+    card.hidden = !show;
+    if (!show) return;
+    const n = state.notifications || { enabled: true, liveStart: true, liveEnd: false, dndEnabled: false, dndStart: '00:00', dndEnd: '08:00', sound: true, cooldownSec: 60, supported: false };
+    $('notify-enabled').checked = Boolean(n.enabled);
+    $('notify-live-start').checked = Boolean(n.liveStart);
+    $('notify-live-end').checked = Boolean(n.liveEnd);
+    $('notify-sound').checked = Boolean(n.sound);
+    $('notify-dnd-enabled').checked = Boolean(n.dndEnabled);
+    $('notify-dnd-start').value = n.dndStart || '00:00';
+    $('notify-dnd-end').value = n.dndEnd || '08:00';
+    const cd = String(n.cooldownSec || 60);
+    if ([...$('notify-cooldown').options].some(o => o.value === cd)) $('notify-cooldown').value = cd;
+    const off = !n.enabled;
+    for (const id of ['notify-live-start', 'notify-live-end', 'notify-sound', 'notify-dnd-enabled', 'notify-cooldown']) $(id).disabled = off;
+    $('notify-dnd-start').disabled = off || !n.dndEnabled;
+    $('notify-dnd-end').disabled = off || !n.dndEnabled;
+    $('notify-test').disabled = !n.supported;
+    const hint = $('notify-hint');
+    if (hint) {
+        hint.textContent = n.lastError
+            ? '最近发送异常：' + n.lastError
+            : n.inDnd
+                ? '当前处于免打扰时段（' + n.dndStart + '–' + n.dndEnd + '），已自动静音开播/下播弹窗。'
+                : '可在左侧监测房间点击「⋯」单独关闭某个房间的开播提醒；同一场次自动去重不会重复刷屏。';
+    }
+}
+
+function renderDesktopPrefs() {
+    const sel = $('desktop-close-action');
+    if (sel) sel.value = state.desktopPrefs?.closeAction === 'exit' ? 'exit' : 'tray';
+    const verEl = $('app-version-tag');
+    if (verEl && state.version) verEl.textContent = 'v' + state.version;
+}
+
 async function bootstrap() {
     if (!token) { $('token-dialog').showModal(); return; }
     const data = await api('/api/bootstrap');
@@ -412,12 +450,152 @@ async function bootstrap() {
     renderSettings();
     renderExportSettings();
     renderSplashSettings();
+    renderNotifySettings();
+    renderDesktopPrefs();
     renderAutostart();
     renderDictionary();
     renderNetwork(data.network);
     if(!state.local)for(const e of selectAll('#dictionary input,#dictionary textarea,#dictionary button'))e.disabled=true;
     scheduleRefresh(0);
     if (!socket || socket.readyState >= 2) void connectEvents();
+    if (!data.preview) void checkInitialRoomFocus();
+}
+
+function roomGroupsList() {
+    const seen = new Set();
+    const groups = [];
+    for (const r of state.rooms || []) {
+        const g = String(r.groupName || '').trim();
+        if (g && !seen.has(g)) { seen.add(g); groups.push(g); }
+    }
+    return groups;
+}
+function loadCollapsedGroups() {
+    try { return new Set(JSON.parse((typeof window !== 'undefined' && window.localStorage?.getItem('toolbox.collapsedGroups')) || '[]')); }
+    catch { return new Set(); }
+}
+function saveCollapsedGroups(set) {
+    try { if (typeof window !== 'undefined' && window.localStorage) window.localStorage.setItem('toolbox.collapsedGroups', JSON.stringify([...set])); } catch {}
+}
+let activeRoomGroupFilter = '__all__';
+let draggedRoomId = '';
+
+function focusMonitoredRoom(room) {
+    const target = String(room || '').trim();
+    if (!target) return false;
+    const found = (state.rooms || []).find(r => r.room === target);
+    if (!found) return false;
+    state.room = found.room;
+    state.paused = false;
+    t('pause', '暂停刷新');
+    if ($('wall-mode') && $('wall-mode').value === 'wall') {
+        $('wall-mode').value = 'detail';
+        void refreshWall();
+    }
+    renderRooms();
+    if (state.tab !== 'live') chooseTab('live');
+    else void refreshLive(true).catch(fail);
+    return true;
+}
+if (typeof window !== 'undefined') window.__bltFocusRoom = focusMonitoredRoom;
+
+async function checkInitialRoomFocus() {
+    try {
+        const params = new URLSearchParams(window.location?.search || '');
+        const fromUrl = params.get('room');
+        if (fromUrl && focusMonitoredRoom(fromUrl)) {
+            params.delete('room');
+            const next = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
+            window.history?.replaceState?.(null, '', next);
+            return;
+        }
+        if (state.local) {
+            const res = await api('/api/ui-focus');
+            if (res?.focus?.room) focusMonitoredRoom(res.focus.room);
+        }
+    } catch {}
+}
+
+function openRoomOrgDialog(item) {
+    const dialog = $('room-org-dialog');
+    if (!dialog) return;
+    dialog.dataset.room = item.room;
+    t('room-org-sub', (item.anchorName || '房间' + item.room) + ' · ' + item.room);
+    $('room-org-group').value = item.groupName || '';
+    $('room-org-pinned').checked = Boolean(item.pinned);
+    $('room-org-muted').checked = Boolean(item.notifyMuted);
+    const chips = $('room-org-group-chips');
+    if (chips) {
+        const gs = roomGroupsList();
+        chips.replaceChildren(...gs.map(g => node('button', {
+            type: 'button',
+            class: 'room-group-chip' + ((item.groupName || '') === g ? ' active' : ''),
+            onClick: () => { $('room-org-group').value = g; }
+        }, g)));
+        chips.hidden = !gs.length;
+    }
+    if (!dialog.open) dialog.showModal();
+    $('room-org-group')?.focus();
+}
+
+function openRoomGroupDialog() {
+    const dialog = $('room-group-dialog');
+    const host = $('room-group-manager-list');
+    if (!dialog || !host) return;
+    const groups = roomGroupsList();
+    if (!groups.length) {
+        host.replaceChildren(blank('当前还没有自定义分组。点击任意监测房间右侧的「⋯」即可为房间设置分组。'));
+    } else {
+        host.replaceChildren(...groups.map(g => {
+            const count = state.rooms.filter(r => (r.groupName || '') === g).length;
+            const input = node('input', { type: 'text', value: g, maxlength: '24', autocomplete: 'off', 'aria-label': '重命名分组' + g });
+            return node('div', { class: 'room-group-mgr-row' },
+                input,
+                node('span', { class: 'muted' }, count + '房'),
+                node('button', { type: 'button', class: 'subtle', onClick: () => {
+                    const next = input.value.trim();
+                    if (!next || next === g) return;
+                    void api('/api/rooms/group-rename', { method: 'POST', body: { from: g, to: next } }).then(async () => {
+                        if (activeRoomGroupFilter === g) activeRoomGroupFilter = next;
+                        await refreshRooms();
+                        openRoomGroupDialog();
+                        notice('已将分组「' + g + '」重命名为「' + next + '」');
+                    }).catch(fail);
+                } }, '改名'),
+                node('button', { type: 'button', class: 'danger-outline', onClick: () => {
+                    void api('/api/rooms/group-rename', { method: 'POST', body: { from: g, to: '' } }).then(async () => {
+                        if (activeRoomGroupFilter === g) activeRoomGroupFilter = '__all__';
+                        await refreshRooms();
+                        openRoomGroupDialog();
+                        notice('已解散分组「' + g + '」，房间已移至未分组');
+                    }).catch(fail);
+                } }, '解散')
+            );
+        }));
+    }
+    if (!dialog.open) dialog.showModal();
+}
+
+async function applyRoomDragDrop(sourceRoom, targetRoom, targetGroup, placeAfter = false) {
+    const watched = state.rooms.filter(r => r.watched !== false);
+    const moving = watched.find(r => r.room === sourceRoom);
+    if (!moving) return;
+    const rest = watched.filter(r => r.room !== sourceRoom);
+    const nextGroup = targetGroup !== undefined ? String(targetGroup || '') : (moving.groupName || '');
+    const updatedMoving = { ...moving, groupName: nextGroup };
+    if (targetRoom) {
+        const idx = rest.findIndex(r => r.room === targetRoom);
+        if (idx >= 0) {
+            updatedMoving.groupName = rest[idx].groupName || '';
+            updatedMoving.pinned = Boolean(rest[idx].pinned);
+            rest.splice(placeAfter ? idx + 1 : idx, 0, updatedMoving);
+        } else rest.push(updatedMoving);
+    } else {
+        rest.push(updatedMoving);
+    }
+    const items = rest.map((r, i) => ({ room: r.room, sortOrder: i, groupName: r.groupName || '', pinned: Boolean(r.pinned) }));
+    await api('/api/rooms/reorder', { method: 'POST', body: { items } });
+    await refreshRooms();
 }
 
 function roomLabel(room) {
@@ -429,7 +607,51 @@ function renderRooms() {
     t('room-count', state.rooms.length ? String(state.rooms.length) : '');
     if (state.room && !state.rooms.some(item => item.room === state.room)) state.room = '';
     if (!state.room && state.rooms.length) state.room = state.rooms[0].room;
-    const cards = state.rooms.map(item => {
+    const canEdit = state.local === true && !state.preview;
+    const groups = roomGroupsList();
+    const manageBtn = $('room-group-manage');
+    if (manageBtn) manageBtn.hidden = !canEdit || !state.rooms.length;
+    if (activeRoomGroupFilter !== '__all__' && activeRoomGroupFilter !== '__ungrouped__' && !groups.includes(activeRoomGroupFilter)) {
+        activeRoomGroupFilter = '__all__';
+    }
+    const groupBar = $('room-group-bar');
+    if (groupBar) {
+        if (groups.length) {
+            const hasUngrouped = state.rooms.some(r => !(r.groupName || '').trim());
+            const chips = [['__all__', '全部'], ...groups.map(g => [g, g]), ...(hasUngrouped ? [['__ungrouped__', '未分组']] : [])];
+            groupBar.replaceChildren(...chips.map(([val, label]) => node('button', {
+                type: 'button',
+                class: 'room-group-chip' + (activeRoomGroupFilter === val ? ' active' : ''),
+                onClick: () => { activeRoomGroupFilter = val; renderRooms(); }
+            }, label)));
+            groupBar.hidden = false;
+        } else {
+            groupBar.replaceChildren();
+            groupBar.hidden = true;
+        }
+    }
+    const wallGroupWrap = $('wall-group-wrap');
+    const wallGroupSel = $('wall-group');
+    if (wallGroupWrap && wallGroupSel) {
+        const prev = wallGroupSel.value;
+        const hasUngrouped = state.rooms.some(r => !(r.groupName || '').trim());
+        wallGroupSel.replaceChildren(
+            opt('', '全部分组'),
+            ...groups.map(g => opt(g, g)),
+            ...(hasUngrouped && groups.length ? [opt('__ungrouped__', '未分组')] : [])
+        );
+        wallGroupSel.value = [...wallGroupSel.options].some(o => o.value === prev) ? prev : '';
+        wallGroupWrap.hidden = !groups.length;
+    }
+
+    const filtered = state.rooms.filter(item => {
+        const g = String(item.groupName || '').trim();
+        if (activeRoomGroupFilter === '__all__') return true;
+        if (activeRoomGroupFilter === '__ungrouped__') return !g;
+        return g === activeRoomGroupFilter;
+    });
+
+    const buildCard = item => {
         const phase = item.phase || '连接中';
         const cls = phase === '采集中' ? ' ok' : phase === '未开播' || !item.enabled ? '' : ' wait';
         const title = node('button', { class: 'room-title', title: roomLabel(item.room), onClick: () => {
@@ -446,16 +668,106 @@ function renderRooms() {
                 $('history-room').value = item.room;
                 void loadScenes(true).catch(fail);
             } else chooseTab('live');
-        } }, node('span', { class: 'dot' + cls }), item.anchorName || item.room);
-        const edit = !state.local||state.preview?null:node('div', { class: 'room-controls' },
+        } },
+            node('span', { class: 'dot' + cls }),
+            item.pinned ? node('span', { class: 'room-pin-mark', title: '已置顶' }, '★') : null,
+            item.anchorName || item.room,
+            item.notifyMuted ? node('span', { class: 'room-mute-mark', title: '已静音开播提醒' }, '🔕') : null
+        );
+        const edit = !canEdit ? null : node('div', { class: 'room-controls' },
+            node('button', { 'aria-label': '分组与提醒', title: '置顶、分组与开播提醒设置', onClick: event => {
+                event.stopPropagation();
+                openRoomOrgDialog(item);
+            } }, '⋯'),
             node('button', { 'aria-label': item.enabled ? '暂停房间' : '恢复房间', title: item.enabled ? '暂停房间' : '恢复房间', onClick: () =>
                 void api('/api/rooms/' + item.room, { method: 'PATCH', body: { enabled: !item.enabled } }).then(refreshRooms).catch(fail) }, item.enabled ? 'Ⅱ' : '▶'),
             node('button', { 'aria-label': '移出监测列表', title: '移出监测列表，保留历史', onClick: () =>
                 void api('/api/rooms/' + item.room, { method: 'DELETE' }).then(refreshRooms).catch(fail) }, '×'));
-        return node('div', { class: 'room' + (state.room === item.room ? ' selected' : '') },
-            title, !state.local||state.preview?null:item.watched===false?node('button',{class:'subtle',onClick:()=>void api('/api/rooms',{method:'POST',body:{room:item.room}}).then(refreshRooms).catch(fail)},'监测'):edit, node('small', { class: 'room-caption', title: item.error || item.title }, item.room + ' · ' + phase));
-    });
-    list.replaceChildren(...(cards.length ? cards : [blank('添加要监测的直播间。')]));
+        const card = node('div', { class: 'room' + (state.room === item.room ? ' selected' : ''), 'data-room': item.room },
+            title,
+            !canEdit ? null : item.watched === false ? node('button', { class: 'subtle', onClick: () => void api('/api/rooms', { method: 'POST', body: { room: item.room } }).then(refreshRooms).catch(fail) }, '监测') : edit,
+            node('small', { class: 'room-caption', title: item.error || item.title }, item.room + ' · ' + phase)
+        );
+        if (canEdit && item.watched !== false) {
+            card.draggable = true;
+            card.addEventListener('dragstart', e => {
+                draggedRoomId = item.room;
+                card.classList.add('is-dragging');
+                try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', item.room); } catch {}
+            });
+            card.addEventListener('dragend', () => {
+                draggedRoomId = '';
+                card.classList.remove('is-dragging');
+                for (const el of selectAll('.room.drop-before,.room.drop-after,.room-group-head.drop-over')) el.classList.remove('drop-before', 'drop-after', 'drop-over');
+            });
+            card.addEventListener('dragover', e => {
+                if (!draggedRoomId || draggedRoomId === item.room) return;
+                e.preventDefault();
+                const rect = card.getBoundingClientRect();
+                const after = e.clientY > rect.top + rect.height / 2;
+                card.classList.toggle('drop-before', !after);
+                card.classList.toggle('drop-after', after);
+            });
+            card.addEventListener('dragleave', () => card.classList.remove('drop-before', 'drop-after'));
+            card.addEventListener('drop', e => {
+                if (!draggedRoomId || draggedRoomId === item.room) return;
+                e.preventDefault();
+                const rect = card.getBoundingClientRect();
+                const after = e.clientY > rect.top + rect.height / 2;
+                const src = draggedRoomId;
+                draggedRoomId = '';
+                card.classList.remove('drop-before', 'drop-after');
+                void applyRoomDragDrop(src, item.room, undefined, after).catch(fail);
+            });
+        }
+        return card;
+    };
+
+    const output = [];
+    if (groups.length && activeRoomGroupFilter === '__all__') {
+        const collapsed = loadCollapsedGroups();
+        const buckets = new Map();
+        for (const item of filtered) {
+            const g = String(item.groupName || '').trim();
+            if (!buckets.has(g)) buckets.set(g, []);
+            buckets.get(g).push(item);
+        }
+        const orderedKeys = [...groups.filter(g => buckets.has(g)), ...(buckets.has('') ? [''] : [])];
+        for (const g of orderedKeys) {
+            const items = buckets.get(g);
+            const isCol = collapsed.has(g || '__ungrouped__');
+            const head = node('button', {
+                type: 'button',
+                class: 'room-group-head',
+                'aria-expanded': String(!isCol),
+                onClick: () => {
+                    const next = loadCollapsedGroups();
+                    const key = g || '__ungrouped__';
+                    if (next.has(key)) next.delete(key); else next.add(key);
+                    saveCollapsedGroups(next);
+                    renderRooms();
+                }
+            }, node('span', {}, (isCol ? '▸ ' : '▾ ') + (g || '未分组')), node('span', { class: 'room-group-head-count' }, String(items.length)));
+            if (canEdit) {
+                head.addEventListener('dragover', e => { if (!draggedRoomId) return; e.preventDefault(); head.classList.add('drop-over'); });
+                head.addEventListener('dragleave', () => head.classList.remove('drop-over'));
+                head.addEventListener('drop', e => {
+                    if (!draggedRoomId) return;
+                    e.preventDefault();
+                    const src = draggedRoomId;
+                    draggedRoomId = '';
+                    head.classList.remove('drop-over');
+                    void applyRoomDragDrop(src, '', g, false).catch(fail);
+                });
+            }
+            output.push(head);
+            if (!isCol) output.push(...items.map(buildCard));
+        }
+    } else {
+        output.push(...filtered.map(buildCard));
+    }
+
+    list.replaceChildren(...(output.length ? output : [blank(state.rooms.length ? '当前分组暂无房间。' : '添加要监测的直播间。')]));
     const known = [...new Set([...state.rooms.map(item => item.room), ...state.archiveRooms])];
     if(state.historyRoom&&!known.includes(state.historyRoom)){resetRollup();state.historyRoom='';state.scene='';}
     $('history-room').replaceChildren(opt('', '全部房间'), ...known.map(room => opt(room, roomLabel(room))));
@@ -2479,6 +2791,8 @@ function chooseTab(tab) {
         if(!state.preview){
             void api('/api/export-prefs').then(p=>{state.exportPrefs=p;renderExportSettings();}).catch(fail);
             void api('/api/splash').then(s=>{state.splash=s;renderSplashSettings();}).catch(fail);
+            void api('/api/notifications').then(n=>{state.notifications=n;renderNotifySettings();}).catch(fail);
+            void api('/api/desktop-prefs').then(d=>{state.desktopPrefs=d;renderDesktopPrefs();}).catch(fail);
         }
     }
     for (const name of Object.keys(tabs)) $(name).hidden = name !== tab;
@@ -2606,9 +2920,14 @@ async function refreshWall(){
  wallBusy=true;
  const controller=wallController=new AbortController();
  try{
-  const {rooms}=await api('/api/live-wall',{signal:controller.signal}),key=$('wall-sort').value;
+  const {rooms}=await api('/api/live-wall',{signal:controller.signal}),key=$('wall-sort').value,groupFilter=$('wall-group')?.value||'';
   if(controller.signal.aborted||state.tab!=='live'||$('wall-mode').value!=='wall')return;
-  const cards=rooms.filter(r=>!$('wall-only').checked||r.live).sort((a,b)=>Number(!!b.live)-Number(!!a.live)||(b[key]||0)-(a[key]||0)).map(r=>{
+  const cards=rooms.filter(r=>{
+    if($('wall-only').checked&&!r.live)return false;
+    if(!groupFilter)return true;
+    const g=String(r.groupName||'').trim();
+    return groupFilter==='__ungrouped__'?!g:g===groupFilter;
+  }).sort((a,b)=>Number(!!b.live)-Number(!!a.live)||Number(!!b.pinned)-Number(!!a.pinned)||(b[key]||0)-(a[key]||0)).map(r=>{
     const m=r.metrics||{};
     const fmtNum=v=>v==null?'—':formatter.format(v);
     const name=r.anchorName||r.room;
@@ -2622,7 +2941,7 @@ async function refreshWall(){
     coverBox.append(node('span',{class:'wall-status-pill'+(r.live?' live':'')},r.live?'● 直播中':'○ '+(r.phase||'未开播')));
     const showRank=m.onlineRank!=null&&m.onlineRank!==m.online;
     const body=node('div',{class:'wall-body'},
-     node('div',{class:'wall-head'},node('strong',{class:'wall-anchor'},name),node('span',{class:'wall-room-id'},r.room)),
+     node('div',{class:'wall-head'},r.pinned?node('span',{class:'room-pin-mark',title:'已置顶'},'★'):null,node('strong',{class:'wall-anchor'},name),r.groupName?node('span',{class:'wall-group-tag'},r.groupName):null,node('span',{class:'wall-room-id'},r.room)),
      node('div',{class:'wall-title'},r.title||'暂无直播标题'),
      r.live?node('div',{class:'wall-chips'},
       node('span',{class:'wall-chip'},'已播'+durationLabel(Date.now()-r.startedAt)),
@@ -2858,6 +3177,236 @@ action('export-clear-dir',async()=>{
  state.exportPrefs=await api('/api/export-prefs',{method:'POST',body:{mode:'ask',defaultDir:''}});
  renderExportSettings();
  notice('已恢复为每次导出询问保存位置');
+});
+action('wall-group',()=>void refreshWall(),'change');
+action('room-group-manage',openRoomGroupDialog);
+$('room-org-form')?.addEventListener('submit',event=>{
+ event.preventDefault();
+ const dialog=$('room-org-dialog');
+ const room=dialog?.dataset.room;
+ if(!room)return;
+ const body={
+  groupName:$('room-org-group').value.trim(),
+  pinned:$('room-org-pinned').checked,
+  notifyMuted:$('room-org-muted').checked
+ };
+ void api('/api/rooms/'+room,{method:'PATCH',body}).then(async()=>{
+  dialog.close();
+  await refreshRooms();
+  notice('已更新房间分组与提醒设置');
+ }).catch(fail);
+});
+
+async function saveNotifyPatch(patch, toastText=''){
+ state.notifications=await api('/api/notifications',{method:'POST',body:patch});
+ renderNotifySettings();
+ if(toastText)notice(toastText);
+}
+action('notify-enabled',()=>saveNotifyPatch({enabled:$('notify-enabled').checked},$('notify-enabled').checked?'已开启Windows系统通知':'已暂停全部Windows系统通知'),'change');
+action('notify-live-start',()=>saveNotifyPatch({liveStart:$('notify-live-start').checked}),'change');
+action('notify-live-end',()=>saveNotifyPatch({liveEnd:$('notify-live-end').checked}),'change');
+action('notify-sound',()=>saveNotifyPatch({sound:$('notify-sound').checked}),'change');
+action('notify-dnd-enabled',()=>saveNotifyPatch({dndEnabled:$('notify-dnd-enabled').checked}),'change');
+action('notify-dnd-start',()=>saveNotifyPatch({dndStart:$('notify-dnd-start').value}),'change');
+action('notify-dnd-end',()=>saveNotifyPatch({dndEnd:$('notify-dnd-end').value}),'change');
+action('notify-cooldown',()=>saveNotifyPatch({cooldownSec:Number($('notify-cooldown').value)}),'change');
+action('notify-test',async()=>{
+ const btn=$('notify-test');
+ btn.disabled=true;
+ try{
+  const sample=state.rooms.find(r=>r.room===state.room)||state.rooms[0]||null;
+  const res=await api('/api/notifications/test',{method:'POST',body:{room:sample?.room||'',anchorName:sample?.anchorName||''}});
+  if(res.sent)notice('测试通知已发送，请留意屏幕右下角Windows通知中心');
+  else notice('当前环境不支持Windows系统通知');
+ }finally{btn.disabled=!state.notifications?.supported;}
+});
+action('desktop-close-action',async()=>{
+ const closeAction=$('desktop-close-action').value==='exit'?'exit':'tray';
+ state.desktopPrefs=await api('/api/desktop-prefs',{method:'POST',body:{closeAction}});
+ renderDesktopPrefs();
+ notice(closeAction==='exit'?'点击关闭按钮时将直接退出程序':'点击关闭按钮时将最小化到系统托盘');
+},'change');
+action('check-update-btn',async()=>{
+ const btn=$('check-update-btn'),statusEl=$('update-status'),link=$('update-download-link');
+ btn.disabled=true;
+ if(statusEl)statusEl.textContent='正在检查GitHub最新版本…';
+ if(link)link.hidden=true;
+ try{
+  const res=await api('/api/check-update');
+  if(res.hasUpdate){
+   if(statusEl)statusEl.textContent='发现新版本v'+res.latestVersion+'（当前v'+res.currentVersion+'）'+(res.summary?' · '+res.summary.slice(0,60):'');
+   if(link){link.href=res.releaseUrl;link.hidden=false;}
+   notice('发现新版本v'+res.latestVersion);
+  }else if(res.noReleaseYet){
+   if(statusEl)statusEl.textContent='当前版本v'+res.currentVersion+'（GitHub暂未发布正式Release）';
+  }else{
+   if(statusEl)statusEl.textContent='当前已是最新版本（v'+res.currentVersion+'）';
+   notice('当前已是最新版本v'+res.currentVersion);
+  }
+ }catch(err){
+  if(statusEl)statusEl.textContent=err.message||'检查更新失败';
+  fail(err);
+ }finally{btn.disabled=false;}
+});
+
+/* Global Command Palette (Ctrl+K) */
+let cmdItems=[],cmdIndex=0;
+function buildCommandItems(query){
+ const q=String(query||'').trim().toLowerCase();
+ const match=(...parts)=>!q||parts.some(p=>String(p||'').toLowerCase().includes(q));
+ const items=[];
+ const roomsMatched=(state.rooms||[]).filter(r=>match(r.anchorName,r.room,r.title,r.groupName));
+ for(const r of roomsMatched.slice(0,8)){
+  const status=r.live?'直播中':(r.phase||'未开播');
+  const g=r.groupName?' · '+r.groupName:'';
+  items.push({
+   section:'监测房间 · 实时监控',
+   title:(r.pinned?'★ ':'')+(r.anchorName||('房间'+r.room)),
+   sub:r.room+' · '+status+g+(r.title?' · '+r.title:''),
+   tag:'实时',
+   run:()=>focusMonitoredRoom(r.room)
+  });
+ }
+ if(q){
+  for(const r of roomsMatched.slice(0,4)){
+   items.push({
+    section:'历史复盘直达',
+    title:'复盘：'+(r.anchorName||('房间'+r.room)),
+    sub:'打开房间'+r.room+'的历次直播复盘时间轴',
+    tag:'复盘',
+    run:()=>{
+     state.historyRoom=r.room;state.scene='';
+     if($('history-room'))$('history-room').value=r.room;
+     chooseTab('history');
+    }
+   });
+  }
+ }
+ if(/^[1-9]\d{3,17}$/.test(q)&&!state.preview){
+  items.push({
+   section:'观众档案',
+   title:'查询观众画像（UID'+q+'）',
+   sub:'跳转至长期分析查看该UID的跨房发言与消费足迹',
+   tag:'画像',
+   run:()=>{
+    chooseTab('reports');
+    setTimeout(()=>{
+     selectReportTab('viewer');
+     syncViewerContext();
+     $('viewer-mode').value='uid';
+     $('viewer-key').value=q;
+     $('viewer-scope').value='all';
+     void queryViewer().catch(fail);
+    },60);
+   }
+  });
+ }
+ const navEntries=[
+  ['live','实时监控','查看当前监测房间弹幕、礼物与SC',()=>chooseTab('live')],
+  ['wall','多房监控墙','一屏查看所有监测房间的开播状态与弹幕速率',()=>{chooseTab('live');if($('wall-mode')){$('wall-mode').value='wall';void refreshWall();}}],
+  ['history','历史复盘','按日历、场次与多指标时间轴复盘归档',()=>chooseTab('history')],
+  ['reports','长期分析','日/周/月/年周期报告、跨房对比与观众画像',()=>chooseTab('reports')],
+  ['dictionary','专属分词表','管理热词统计自定义词库与忽略词',()=>chooseTab('dictionary')],
+  ['emotes','表情预览','查询主播粉丝团与充电表情包',()=>chooseTab('emotes')],
+  ['settings','联动设置','桌面端皮肤、启动图、导出路径、开播提醒与浏览器脚本同步',()=>chooseTab('settings')]
+ ];
+ for(const [id,title,sub,run] of navEntries){
+  if(state.preview&&!['history','reports'].includes(id))continue;
+  if(match(title,sub,id))items.push({section:'功能页面',title,sub,tag:'页面',run});
+ }
+ if(state.local&&!state.preview){
+  const quickActions=[
+   ['选择UI皮肤弹窗','可视化预览并切换8+1套护眼主题','皮肤',()=>{renderSkinPicker();if(!$('skin-dialog').open)$('skin-dialog').showModal();}],
+   [state.notifications?.enabled?'暂停全部Windows开播提醒':'恢复Windows开播提醒','一键切换系统通知总开关','提醒',()=>void saveNotifyPatch({enabled:!state.notifications?.enabled},state.notifications?.enabled?'已暂停Windows系统通知':'已恢复Windows系统通知').catch(fail)],
+   ['检查GitHub新版本','手动查询最新Release安装包','更新',()=>{chooseTab('settings');setTimeout(()=>$('check-update-btn')?.click(),80);}]
+  ];
+  for(const [title,sub,tag,run] of quickActions){
+   if(match(title,sub,tag))items.push({section:'快捷操作',title,sub,tag,run});
+  }
+ }
+ for(const skin of UI_SKINS){
+  if(match(skin.name,skin.id,skin.desc,'皮肤','主题',skin.tag)){
+   items.push({
+    section:'切换UI皮肤',
+    title:'切换皮肤：'+skin.name,
+    sub:skin.desc,
+    tag:skin.tag,
+    run:()=>{setUiSkin(skin.id);notice('已切换UI皮肤：'+skin.name);}
+   });
+  }
+ }
+ return items.slice(0,24);
+}
+function renderCommandPalette(){
+ const host=$('cmd-list');
+ if(!host)return;
+ cmdItems=buildCommandItems($('cmd-input')?.value||'');
+ if(cmdIndex>=cmdItems.length)cmdIndex=0;
+ if(cmdIndex<0)cmdIndex=Math.max(0,cmdItems.length-1);
+ if(!cmdItems.length){
+  host.replaceChildren(node('div',{class:'cmd-empty'},'没有匹配的房间、页面或快捷命令'));
+  return;
+ }
+ const nodes=[];
+ let lastSec='';
+ cmdItems.forEach((item,idx)=>{
+  if(item.section!==lastSec){
+   lastSec=item.section;
+   nodes.push(node('div',{class:'cmd-section'},lastSec));
+  }
+  const btn=node('button',{
+   type:'button',
+   role:'option',
+   class:'cmd-item'+(idx===cmdIndex?' active':''),
+   'aria-selected':String(idx===cmdIndex),
+   onClick:()=>{
+    $('cmd-dialog')?.close();
+    item.run();
+   }
+  },
+   node('span',{class:'cmd-item-main'},
+    node('span',{class:'cmd-item-title'},item.title),
+    node('span',{class:'cmd-item-sub'},item.sub)
+   ),
+   node('span',{class:'cmd-item-tag'},item.tag)
+  );
+  btn.addEventListener('mouseenter',()=>{
+   if(cmdIndex===idx)return;
+   cmdIndex=idx;
+   for(const el of host.querySelectorAll('.cmd-item'))el.classList.remove('active');
+   btn.classList.add('active');
+  });
+  nodes.push(btn);
+ });
+ host.replaceChildren(...nodes);
+ host.querySelector('.cmd-item.active')?.scrollIntoView({block:'nearest'});
+}
+function openCommandPalette(){
+ const dialog=$('cmd-dialog');
+ if(!dialog)return;
+ cmdIndex=0;
+ if($('cmd-input'))$('cmd-input').value='';
+ renderCommandPalette();
+ if(!dialog.open)dialog.showModal();
+ $('cmd-input')?.focus();
+}
+action('cmd-open',openCommandPalette);
+$('cmd-form')?.addEventListener('submit',e=>{
+ e.preventDefault();
+ if(cmdItems[cmdIndex]){$('cmd-dialog')?.close();cmdItems[cmdIndex].run();}
+});
+$('cmd-input')?.addEventListener('input',()=>{cmdIndex=0;renderCommandPalette();});
+$('cmd-dialog')?.addEventListener('keydown',e=>{
+ if(e.key==='ArrowDown'){e.preventDefault();if(cmdItems.length){cmdIndex=(cmdIndex+1)%cmdItems.length;renderCommandPalette();}}
+ else if(e.key==='ArrowUp'){e.preventDefault();if(cmdItems.length){cmdIndex=(cmdIndex-1+cmdItems.length)%cmdItems.length;renderCommandPalette();}}
+});
+$('cmd-dialog')?.addEventListener('click',e=>{if(e.target===$('cmd-dialog'))$('cmd-dialog').close();});
+document.addEventListener('keydown',event=>{
+ if((event.ctrlKey||event.metaKey)&&!event.shiftKey&&!event.altKey&&event.key.toLowerCase()==='k'){
+  event.preventDefault();
+  if($('cmd-dialog')?.open)$('cmd-dialog').close();
+  else openCommandPalette();
+ }
 });
 action('archive-export',async()=>{
  const btn=$('archive-export');
