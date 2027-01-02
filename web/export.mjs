@@ -1,4 +1,4 @@
-const labels = { period: '周期报告', compare: '多场与跨房对比', viewer: '观众画像' };
+const labels = { period: '周期报告', compare: '多场与跨房对比', viewer: '观众画像', scene: '单场复盘战报' };
 const kpis = {
   chats: '弹幕',
   speakers: '发言人数',
@@ -18,6 +18,90 @@ const ranks = {
   payerRank: '贡献榜¥',
   giftRank: '礼物',
 };
+export function maskName(raw) {
+  const chars = [...String(raw || '').trim()];
+  if (!chars.length) return '匿名观众';
+  if (chars.length === 1) return '*';
+  if (chars.length === 2) return chars[0] + '*';
+  return chars[0] + '***' + chars[chars.length - 1];
+}
+function durText(ms) {
+  if (!ms || ms < 0) return '—';
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h ? h + '小时' + m + '分' : m + '分' + (s % 60) + '秒';
+}
+function cloneJson(v) {
+  return JSON.parse(JSON.stringify(v));
+}
+export function applyPrivacy(m, privacy = 'off') {
+  const p = privacy === 'full' || privacy === 'audience' ? privacy : 'off';
+  if (p === 'off') return m;
+  const out = cloneJson(m);
+  const roomMap = new Map();
+  const maskRoomId = r => {
+    const key = String(r || '');
+    if (!key) return '';
+    if (!roomMap.has(key)) roomMap.set(key, '房间' + String.fromCharCode(65 + (roomMap.size % 26)) + (roomMap.size >= 26 ? roomMap.size : ''));
+    return roomMap.get(key);
+  };
+  const maskSceneId = id => {
+    const s = String(id || '');
+    if (!s) return '';
+    const idx = s.indexOf(':');
+    if (idx > 0) return maskRoomId(s.slice(0, idx)) + s.slice(idx);
+    return s;
+  };
+  const maskPersonRow = r => {
+    if (!r || typeof r !== 'object') return;
+    if ('user' in r && r.user) r.user = maskName(r.user);
+    if ('uid' in r && r.uid) r.uid = '***';
+    if ('key' in r && typeof r.key === 'string' && /^(?:uid|name|room):/.test(r.key)) r.key = '***';
+    if (p === 'full') {
+      if ('room' in r && r.room) r.room = maskRoomId(r.room);
+      if ('sceneId' in r && r.sceneId) r.sceneId = maskSceneId(r.sceneId);
+    }
+  };
+  const maskEntry = x => {
+    if (!x || typeof x !== 'object') return;
+    if (x.user) x.user = maskName(x.user);
+    if (x.uid) x.uid = '***';
+    if (Array.isArray(x.names)) x.names = x.names.map(maskName);
+    if (Array.isArray(x.nameHistory)) x.nameHistory.forEach(n => { if (n && n.name) n.name = maskName(n.name); });
+    for (const k of ['speakerRank', 'payerRank', 'scHighlights', 'highlights', 'guardHighlights', 'scs']) {
+      if (Array.isArray(x[k])) x[k].forEach(maskPersonRow);
+    }
+    if (p === 'full') {
+      if (x.room) x.room = maskRoomId(x.room);
+      if (x.id) x.id = maskSceneId(x.id);
+      if (Array.isArray(x.scenes)) x.scenes = x.scenes.map(maskSceneId);
+      if (x.anchorName) x.anchorName = maskName(x.anchorName);
+      if (x.medal && x.medal.name) x.medal.name = '***';
+      if (x.medal && x.medal.room) x.medal.room = maskRoomId(x.medal.room);
+      if (Array.isArray(x.footprints)) x.footprints.forEach(f => { if (f && f.room) f.room = maskRoomId(f.room); });
+    }
+  };
+  if (p === 'full') {
+    if (out.scope.room) out.scope.room = maskRoomId(out.scope.room);
+    if (Array.isArray(out.scope.rooms)) out.scope.rooms = out.scope.rooms.map(maskRoomId);
+    if (Array.isArray(out.scope.scenes)) out.scope.scenes = out.scope.scenes.map(maskSceneId);
+  }
+  const d = out.data;
+  if (d) {
+    for (const x of (d.rows || d.people || [d])) maskEntry(x);
+    if (p === 'full' && Array.isArray(d.pairs)) {
+      d.pairs.forEach(pair => {
+        if (pair.a) pair.a = maskRoomId(pair.a);
+        if (pair.b) pair.b = maskRoomId(pair.b);
+      });
+    }
+  }
+  out.privacy = p;
+  out.notes = [
+    ...(out.notes || []),
+    p === 'full' ? '已启用全隐私脱敏（房间号、主播名及观众昵称与UID均已打码）。' : '已启用隐私脱敏（观众昵称与UID已打码）。'
+  ];
+  return out;
+}
 const format = (x) =>
   x == null
     ? '—'
@@ -44,15 +128,15 @@ const notes = [
   '发言人数含昵称估计。互动率为发言人数除以在线峰值，缺失显示—。',
   '画像内容榜最多分析最近20,000条发言。',
 ];
-export function model(kind, room, data) {
-  return {
+export function model(kind, room, data, options = {}) {
+  const m = {
     version: '2.2.0',
     exportedAt: new Date().toISOString(),
     scope: {
       kind,
       room,
       rooms: data.pairs ? data.rows.map((x) => x.room) : undefined,
-      scenes: data.rows?.map((x) => x.id).filter(Boolean),
+      scenes: data.rows?.map((x) => x.id).filter(Boolean) || (kind === 'scene' && data.id ? [data.id] : undefined),
       period: data.period,
       from: data.from,
       to: data.effectiveTo ?? data.to,
@@ -61,9 +145,11 @@ export function model(kind, room, data) {
     notes,
     data,
   };
+  return applyPrivacy(m, options.privacy || 'off');
 }
 function title(m) {
-  return labels[m.scope.kind] + ' · ' + (m.scope.rooms?.join(' / ') || m.scope.room);
+  const anchor = m.scope.kind === 'scene' && m.data?.anchorName ? m.data.anchorName + ' · ' : '';
+  return labels[m.scope.kind] + ' · ' + anchor + (m.scope.rooms?.join(' / ') || m.scope.room || '跨房');
 }
 function subtitle(m) {
   return [date(m.scope.from), date(m.scope.to)].filter(Boolean).join(' — ') || '所选归档范围';
@@ -96,10 +182,36 @@ export function markdown(m) {
           ];
         }),
     );
-    if (x.tags?.length)
+    if (x.effectiveDurationMs != null || x.coverageRatio != null || x.observedCoverageRatio != null) {
+      const covText = x.coverageUncertain
+        ? '未知' + (x.observedCoverageRatio != null ? '（截至停采' + (x.observedCoverageRatio * 100).toFixed(1) + '%）' : '')
+        : x.coverageRatio != null ? (x.coverageRatio * 100).toFixed(1) + '%' : '—';
+      table(['场次概览', '数值'], [
+        ['有效时长', durText(x.effectiveDurationMs ?? x.durationMs)],
+        ['采集覆盖率', covText],
+        ...(x.tags?.length && typeof x.tags[0] === 'string' ? [['场次标签', x.tags.join(' / ')]] : []),
+      ]);
+    }
+    if (x.note) lines.push('> ' + safe(x.note.slice(0, 500)));
+    if (x.tags?.length && typeof x.tags[0] === 'object')
       table(
         ['标签', '依据'],
         x.tags.map((t) => [t.label, t.reason]),
+      );
+    if (x.peaks?.length)
+      table(
+        ['高能峰值', '时间', '弹幕', '营收¥'],
+        x.peaks.map((pk) => [pk.metric === 'yuan' ? '营收峰值' : '弹幕峰值', pk.label, pk.chats, pk.yuan]),
+      );
+    if (x.bookmarks?.length)
+      table(
+        ['时间点书签', '分类', '说明'],
+        x.bookmarks.map((bm) => [date(bm.at) + ' ' + bm.label, bm.category || '其他', bm.note || '']),
+      );
+    if (x.scHighlights?.length)
+      table(
+        ['高额SC', '观众', '金额¥', '留言'],
+        x.scHighlights.map((sc) => [date(sc.time), sc.user || '匿名', sc.price, sc.text || '']),
       );
     for (const [k, label] of Object.entries(ranks))
       if (x[k]?.length)
@@ -118,7 +230,7 @@ export function markdown(m) {
       ['房间A', '房间B', '共同UID'],
       m.data.pairs.map((x) => [x.a, x.b, x.count]),
     );
-  return [...lines, '## 统计口径', ...notes].join('\n\n').replace(/\|\n\n\|/g, '|\n|');
+  return [...lines, '## 统计口径', ...(m.notes || notes)].join('\n\n').replace(/\|\n\n\|/g, '|\n|');
 }
 function shortAxisLabel(raw, period) {
   const s = String(raw || '');
@@ -126,7 +238,8 @@ function shortAxisLabel(raw, period) {
   if (period === 'week' && /^\d{4}-\d{2}-\d{2}$/.test(s)) return s.slice(5);
   return s;
 }
-function axisUnitText(x, period) {
+function axisUnitText(x, period, kind) {
+  if (kind === 'scene') return '横轴：北京时间（场内时段） · 纵轴：弹幕数（条）';
   if (!x.trend) return '横轴：北京时间（小时） · 纵轴：弹幕数（条）';
   const xUnit = period === 'day' ? '时段（小时）' : period === 'year' ? '月份' : '日期';
   return '横轴：' + xUnit + ' · 纵轴：弹幕数（条）';
@@ -182,16 +295,25 @@ export async function png(m) {
     }
     text(caption(x), 36, y, 21, 'text', 700, true);
     y += 40;
-    const tiles = Object.entries(kpis).filter(([k]) => k in x);
+    if (x.effectiveDurationMs != null || x.coverageRatio != null || x.observedCoverageRatio != null) {
+      const covStr = x.coverageUncertain
+        ? '覆盖率未知' + (x.observedCoverageRatio != null ? '(停采前' + (x.observedCoverageRatio * 100).toFixed(1) + '%)' : '')
+        : x.coverageRatio != null ? '采集覆盖' + (x.coverageRatio * 100).toFixed(1) + '%' : '';
+      const metaLine = ['有效时长' + durText(x.effectiveDurationMs ?? x.durationMs), covStr, x.tags?.length && typeof x.tags[0] === 'string' ? '标签：' + x.tags.join(' · ') : ''].filter(Boolean).join(' ｜ ');
+      text(metaLine, 36, y, 14, 'muted', 708);
+      y += 28;
+    }
+    const tiles = Object.entries(kpis).filter(([k]) => k in x && x[k] != null);
     tiles.forEach(([k, label], i) => {
       const left = 36 + (i % 3) * 240,
         top = y + Math.floor(i / 3) * 102;
       rect(left, top, 228, 90, 'surface-solid');
       text(label, left + 15, top + 13, 14, 'muted');
-      text(format(x[k]), left + 15, top + 40, 23, i ? 'text' : 'accent', 196, true);
+      const disp = k === 'interactionRate' ? (x[k] * 100).toFixed(1) + '%' : format(x[k]);
+      text(disp, left + 15, top + 40, 23, i ? 'text' : 'accent', 196, true);
     });
     y += Math.ceil(tiles.length / 3) * 102 + 14;
-    if (x.tags?.length) {
+    if (x.tags?.length && typeof x.tags[0] === 'object') {
       text(x.tags.map((t) => t.label).join(' · '), 36, y, 17, 'accent');
       y += 38;
     }
@@ -200,8 +322,8 @@ export async function png(m) {
       ? x.trend.map((r) => shortAxisLabel(r.label, m.scope.period))
       : Array.from({ length: series?.length || 0 }, (_, i) => i + '时');
     if (series?.length) {
-      text('弹幕趋势 · ' + (x.trend ? '周期内' : '24小时分布'), 36, y, 18, 'text', 360, true);
-      text(axisUnitText(x, m.scope.period), 744, y + 3, 12, 'muted', 340, false, 'right');
+      text('弹幕趋势 · ' + (m.scope.kind === 'scene' ? '全场时间轴' : x.trend ? '周期内' : '24小时分布'), 36, y, 18, 'text', 360, true);
+      text(axisUnitText(x, m.scope.period, m.scope.kind), 744, y + 3, 12, 'muted', 340, false, 'right');
       y += 32;
       const top = y,
         cardH = 228,
@@ -310,6 +432,35 @@ export async function png(m) {
       });
       y += cardH + 22;
     }
+    if (x.peaks?.length) {
+      text('高能峰值时刻', 36, y, 19, 'text', 650, true);
+      y += 34;
+      for (const pk of x.peaks.slice(0, 6)) {
+        const tag = pk.metric === 'yuan' ? '营收峰值' : '弹幕峰值';
+        const val = pk.metric === 'yuan' ? '¥' + format(pk.yuan) : format(pk.chats) + '条弹幕';
+        text(pk.label + ' · ' + tag + ' · ' + val, 36, y, 15, pk.metric === 'yuan' ? 'accent' : 'text', 708);
+        y += 26;
+      }
+      y += 12;
+    }
+    if (x.bookmarks?.length) {
+      text('时间点书签', 36, y, 19, 'text', 650, true);
+      y += 34;
+      for (const bm of x.bookmarks.slice(0, 8)) {
+        text(date(bm.at).slice(11) + ' [' + (bm.category || '其他') + '] ' + bm.label, 36, y, 15, 'text', 708);
+        y += 26;
+      }
+      y += 12;
+    }
+    if (x.scHighlights?.length) {
+      text('高额SC摘录', 36, y, 19, 'text', 650, true);
+      y += 34;
+      for (const sc of x.scHighlights.slice(0, 6)) {
+        text('¥' + format(sc.price) + ' · ' + (sc.user || '匿名') + '：' + (sc.text || ''), 36, y, 15, 'text', 708);
+        y += 26;
+      }
+      y += 12;
+    }
     for (const [key, label] of Object.entries(ranks)) {
       const rows = x[key]?.slice(0, 10);
       if (!rows?.length) continue;
@@ -330,7 +481,7 @@ export async function png(m) {
     text('仅展示前12项，完整数据见JSON', 36, y);
     y += 36;
   }
-  for (const line of notes) {
+  for (const line of (m.notes || notes)) {
     text(line, 36, y, 14, 'muted');
     y += 25;
   }

@@ -1146,4 +1146,34 @@ replace(
 `    // 9. 脚本猫扩展菜单管理与启动入口`,
 `    // 9. 浏览器脚本扩展菜单管理与启动入口`
 );
+// v2.3.0 Scheme A: bltbox://viewer/<uid> deep link in userscript panel user buttons
+replace(
+`            return el('button', {
+                className: \`\${className} timeline-user\`, type: 'button',
+                title: \`查看 \${record.user}（UID\${uid}）在本房间的记录\`,
+                onClick: () => void openUserTimeline(roomId, uid, record.user)
+            }, record.user);`,
+`            const mainBtn = el('button', {
+                className: \`\${className} timeline-user\`, type: 'button',
+                title: \`查看 \${record.user}（UID\${uid}）在本房间的记录\`,
+                onClick: () => void openUserTimeline(roomId, uid, record.user)
+            }, record.user);
+            const desktopBtn = el('button', {
+                className: 'blt-desktop-viewer-btn', type: 'button',
+                title: \`在桌面端查看 \${record.user}（UID\${uid}）的跨房观众画像\`,
+                onClick: event => {
+                    event.stopPropagation();
+                    const q = roomId ? \`?scope=all&room=\${encodeURIComponent(roomId)}\` : '?scope=all';
+                    LocalSyncModule.card.openDesktop(\`bltbox://viewer/\${encodeURIComponent(uid)}\${q}\`);
+                }
+            }, '画像↗');
+            return el('span', { className: 'blt-user-inline' }, mainBtn, desktopBtn);`
+);
+replace(
+`.desktop-sync-actions {`,
+`.blt-user-inline { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.blt-desktop-viewer-btn { padding: 0 5px; border-radius: 4px; border: 1px solid rgba(56,124,220,.35); background: rgba(56,124,220,.1); color: #387cdc; font-size: 10px; line-height: 1.5; cursor: pointer; flex-shrink: 0; }
+.blt-desktop-viewer-btn:hover { background: rgba(56,124,220,.2); }
+.desktop-sync-actions {`
+);
 writeFileSync(process.argv[3] || join(__dirname, '..', 'bilibili-live-toolbox.user.js'), js);

@@ -15,13 +15,25 @@ const medal = row => row.medalName && row.medalLevel > 0 ? row.medalName + ' Lv'
 const level = row => row.wealthLevel ? 'Lv' + row.wealthLevel : '';
 const pageSize = p => Math.min(1000, Math.max(1, Math.floor(Number(p.get('limit')) || 100)));
 
-function csvValues(row, chat) {
-    if (chat) return [row.room, new Date(row.time).toISOString(), row.user, row.uid,
-        guardNames[row.guardLevel] || '普通', level(row), medal(row), row.text, (row.emojis || []).map(e => cleanName(e.name || e.rawName)).join(' ')];
+function maskDisplayName(raw) {
+    const chars = [...String(raw || '').trim()];
+    if (!chars.length) return '匿名观众';
+    if (chars.length === 1) return '*';
+    if (chars.length === 2) return chars[0] + '*';
+    return chars[0] + '***' + chars[chars.length - 1];
+}
+function csvValues(row, chat, privacy = 'off') {
+    const p = privacy === 'full' || privacy === 'audience' ? privacy : 'off';
+    const roomVal = p === 'full' ? '***' : row.room;
+    const userVal = p !== 'off' ? maskDisplayName(row.user) : row.user;
+    const uidVal = p !== 'off' ? (row.uid ? '***' : '') : row.uid;
+    const medalVal = p === 'full' && row.medalName && row.medalLevel > 0 ? '*** Lv' + row.medalLevel : medal(row);
+    if (chat) return [roomVal, new Date(row.time).toISOString(), userVal, uidVal,
+        guardNames[row.guardLevel] || '普通', level(row), medalVal, row.text, (row.emojis || []).map(e => cleanName(e.name || e.rawName)).join(' ')];
     const recordType = row.kind === 'guard' ? '大航海·' + (row.text || guardNames[row.guardLevel] || '舰长')
         : row.kind === 'sc' ? 'SC' : row.coinType === 'silver' ? '免费礼物' : '礼物';
-    return [row.room, new Date(row.time).toISOString(), recordType, row.user, row.uid,
-        level(row), medal(row), row.text, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
+    return [roomVal, new Date(row.time).toISOString(), recordType, userVal, uidVal,
+        level(row), medalVal, row.text, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
 }
 
 const { emojiKey, cleanName, cleanId, normalize, fullEmojiName } = require('./emojis.cjs');
@@ -514,12 +526,13 @@ class Queries {
 
 async function exportPages(reader,table,params,response){
  const chat=table==='chats',p=new URLSearchParams(params);
- for(const k of ['liveWindow','before','beforeKey','after','afterKey'])p.delete(k);
+ const privacy=p.get('privacy')||'off';
+ for(const k of ['liveWindow','before','beforeKey','after','afterKey','privacy'])p.delete(k);
  p.set('order','asc');p.set('limit','1000');
  response.write('\uFEFF'+(chat?chatColumns:recordColumns).map(cell).join(',')+'\r\n');
  while(!response.destroyed){
   const {items,next}=await reader.run(table,p);
-  const block=items.map(row=>csvValues(row,chat).map(cell).join(',')+'\r\n').join('');
+  const block=items.map(row=>csvValues(row,chat,privacy).map(cell).join(',')+'\r\n').join('');
   if(response.destroyed)return;
   if(block&&!response.write(block)){
     const controller=new AbortController(),options={signal:controller.signal};
@@ -531,4 +544,4 @@ async function exportPages(reader,table,params,response){
  }
  response.end();
 }
-module.exports = { exportPages,pageStatement, Queries, emojiKey, csvValues, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };
+module.exports = { exportPages,pageStatement, Queries, emojiKey, csvValues, maskDisplayName, scope, RANK_SAMPLE_LIMIT, PAGE_SCAN_BUDGET };

@@ -1,6 +1,8 @@
 'use strict';
-const {badInput,roomFor,endpoint,identity}=require('./analysis-common.cjs');
-const {rangesUnion}=require('./db.cjs');
+const {badInput,roomFor,endpoint,identity,totals,record,top,ratio,rounded}=require('./analysis-common.cjs');
+const {rangesUnion,dataOf}=require('./db.cjs');
+const {emojiKey,normalize,fullEmojiName}=require('./emojis.cjs');
+const SE=require('./scene-evidence.cjs');
 
 const minute=60000,day=86400000,zone=8*3600000;
 function dateKey(time){return new Date(time+zone).toISOString().slice(0,10)}
@@ -27,8 +29,7 @@ function calendar(a,p){
  }
  return {month,days};
 }
-function replay(a,p){
- const room=roomFor(a,p),id=p.get('scene');
+function sceneBounds(a,room,id,minutesParam){
  const raw=room&&a.one('SELECT payload FROM scenes WHERE room=? AND id=?',room,id);
  if(!raw)throw badInput('未找到本房间场次');
  const sc=JSON.parse(raw.payload),from=sc.startedAt;
@@ -40,8 +41,15 @@ function replay(a,p){
  const coverage=rangesUnion(sc.coverage||[]);
  const stop=Math.max(from,endpoint(sc).end||Math.max(sc.lastLiveAt||0,coverage.at(-1)?.[1]||0));
  const end=Math.max(stop,samples.at(-1)?.updatedAt||0,events.reduce((n,e)=>Math.max(n,Math.min(e.at,stop+60000)),0),last('chats'),last('records'));
- const step=Math.max(([1,5,15,30].includes(+p.get('minutes'))?+p.get('minutes'):1),Math.ceil((end-from+1)/minute/3000))*minute;
- const bins=Array.from({length:Math.floor((end-from)/step)+1},(_,i)=>({at:from+i*step,to:Math.min(end,from+(i+1)*step-1),chats:0,speakers:0,yuan:0,records:0}));
+ const reqMin=+minutesParam;
+ const step=Math.max(([1,5,15,30].includes(reqMin)?reqMin:1),Math.ceil((end-from+1)/minute/3000))*minute;
+ const binCount=Math.floor((end-from)/step)+1;
+ return {sc,from,stop,end,step,binCount,events,samples,coverage};
+}
+function replay(a,p){
+ const room=roomFor(a,p),id=p.get('scene');
+ const {sc,from,stop,end,step,binCount,events,samples,coverage}=sceneBounds(a,room,id,p.get('minutes'));
+ const bins=Array.from({length:binCount},(_,i)=>({at:from+i*step,to:Math.min(end,from+(i+1)*step-1),chats:0,speakers:0,yuan:0,records:0}));
  let likes=null;
  for(const m of samples){
    const b=bins[Math.floor((m.bucketAt-from)/step)];if(!b)continue;
@@ -86,4 +94,216 @@ function replay(a,p){
  const scs=a.rows("SELECT time at,user,text,price FROM records WHERE room=? AND sceneId=? AND kind='sc' ORDER BY time",room,id);
  return {bookmarks,scs,from,stop,end,early,step,bins,gaps,offline,peaks,events};
 }
-module.exports={replay,calendar,dateKey,monthBounds,zone,day};
+function replayBinContext(q,p){
+ const a=q.archive,room=roomFor(a,p),id=p.get('scene');
+ const from=Number(p.get('from')),to=Number(p.get('to'));
+ if(!room||!id||!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||from>to||to-from>7200000)throw badInput('时间桶参数无效');
+ q.dictionary();
+ const wordMap=new Map(),emoteMap=new Map();
+ let scanned=0;
+ for(const raw of a.sql('SELECT payload FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<=? ORDER BY time ASC LIMIT 4000').iterate(room,id,from,to)){
+   const row=dataOf(raw);
+   scanned++;
+   for(const w of q.tokens(row))wordMap.set(w,(wordMap.get(w)||0)+1);
+   if(Array.isArray(row.emojis)&&row.emojis.length){
+     const seen=new Set();
+     for(const e of row.emojis){
+       const k=emojiKey(e);
+       if(seen.has(k))continue;
+       seen.add(k);
+       const cur=emoteMap.get(k)||{...normalize(e),key:k,count:0};
+       cur.count++;
+       if(!cur.image&&e.image)cur.image=e.image;
+       emoteMap.set(k,cur);
+     }
+   }
+ }
+ const words=[...wordMap].map(([word,count])=>({word,count})).sort((x,y)=>y.count-x.count||x.word.localeCompare(y.word)).slice(0,5);
+ const emotes=[...emoteMap.values()].sort((x,y)=>y.count-x.count||String(x.name).localeCompare(String(y.name))).slice(0,3);
+ const scs=a.rows("SELECT time,kind,user,uid,text,price FROM records WHERE room=? AND sceneId=? AND time>=? AND time<=? AND kind IN ('sc','guard') ORDER BY price DESC,time ASC LIMIT 3",room,id,from,to);
+ const events=a.sceneEvents(room,id)
+   .map(e=>({...JSON.parse(e.details||'{}'),type:e.type,at:e.occurredAt||e.observedAt}))
+   .filter(e=>e.at>=from&&e.at<=to)
+   .slice(0,3)
+   .map(e=>({type:e.type,title:e.title||e.type,detail:e.detail||'',at:e.at}));
+ return {room,scene:id,from,to,scanned,words,emotes,scs,events};
+}
+function replayTerms(q,p){
+ const a=q.archive,room=roomFor(a,p),id=p.get('scene');
+ const rawTerms=[...new Set(p.getAll('q').flatMap(x=>x.split(/[,，]/)).map(x=>x.trim()).filter(Boolean))].slice(0,3);
+ if(!rawTerms.length)throw badInput('请提供1至3个叠加词或表情');
+ if(rawTerms.some(x=>x.length>120||x.includes('\0')))throw badInput('叠加词长度超出限制');
+ const {from,end,step,binCount}=sceneBounds(a,room,id,p.get('minutes'));
+ const specs=rawTerms.map(raw=>{
+   if(raw.startsWith('w:')){
+     const word=raw.slice(2).trim();
+     return {raw,mode:'word',label:word,needle:word,counts:Array(binCount).fill(0),total:0};
+   }
+   if(raw.startsWith('e:')){
+     const key=raw.slice(2).trim(),label=key.replace(/^(?:name|id|url):/i,'');
+     return {raw,mode:'emoji',label,needle:key.toLowerCase(),counts:Array(binCount).fill(0),total:0};
+   }
+   return {raw,mode:'text',label:raw,needle:raw.toLowerCase(),counts:Array(binCount).fill(0),total:0};
+ });
+ const needDict=specs.some(s=>s.mode==='word');
+ if(needDict)q.dictionary();
+ for(const raw of a.sql('SELECT time,text,payload FROM chats WHERE room=? AND sceneId=? AND time>=? ORDER BY time,key').iterate(room,id,from)){
+   const idx=Math.floor((raw.time-from)/step);
+   if(idx<0||idx>=binCount)continue;
+   const lowerText=String(raw.text||'').toLowerCase();
+   let parsed=null,toks=null;
+   const getRow=()=>parsed||(parsed=dataOf(raw));
+   const getToks=()=>toks||(toks=q.tokens(getRow()));
+   for(const s of specs){
+     let hit=false;
+     if(s.mode==='word'){
+       hit=getToks().includes(s.needle);
+     }else if(s.mode==='emoji'){
+       const row=getRow();
+       hit=(row.emojis||[]).some(e=>emojiKey(e).toLowerCase()===s.needle||String(e.name||'').toLowerCase()===s.needle||String(e.rawName||'').toLowerCase()===s.needle||fullEmojiName(e).toLowerCase()===s.needle);
+     }else{
+       hit=lowerText.includes(s.needle);
+       if(!hit&&raw.payload&&raw.payload.includes('"emojis"')){
+         const row=getRow();
+         hit=(row.emojis||[]).some(e=>String(e.name||'').toLowerCase().includes(s.needle)||String(e.rawName||'').toLowerCase().includes(s.needle));
+       }
+     }
+     if(hit){s.counts[idx]++;s.total++;}
+   }
+ }
+ return {room,scene:id,from,end,step,binCount,series:specs.map(({raw,mode,label,total,counts})=>({term:raw,mode,label,total,counts}))};
+}
+function sceneReport(q,p){
+ const a=q.archive,room=roomFor(a,p),id=p.get('scene');
+ const rp=replay(a,new URLSearchParams({room,scene:id,minutes:p.get('minutes')||'5'}));
+ const raw=a.one('SELECT payload FROM scenes WHERE room=? AND id=?',room,id);
+ const sc=JSON.parse(raw.payload);
+ const st=SE.deriveSceneState(sc);
+ const nextStart=a.one('SELECT startedAt FROM scenes WHERE room=? AND startedAt>? ORDER BY startedAt ASC LIMIT 1',room,sc.startedAt)?.startedAt||0;
+ const cov=q.coverage(sc,rp.stop,nextStart);
+ const base=totals();
+ const speakers=new Map(),payers=new Map(),gifts=new Map();
+ const scHighlights=[];
+ q.dictionary();
+ const wordMap=new Map(),emoteMap=new Map();
+ let chatSample=0;
+ const SAMPLE_LIMIT=200000;
+ for(const rawRow of a.sql('SELECT uid,user,time,guardLevel,text,payload FROM chats WHERE room=? AND sceneId=? ORDER BY time DESC,key DESC').iterate(room,id)){
+   base.chats++;
+   const who=identity({room,uid:rawRow.uid,user:rawRow.user});
+   if(who){
+     const s=speakers.get(who)||{key:who,uid:rawRow.uid||'',user:rawRow.user||'',count:0};
+     s.count++;
+     if(rawRow.user)s.user=rawRow.user;
+     speakers.set(who,s);
+   }
+   if(chatSample<SAMPLE_LIMIT){
+     chatSample++;
+     const row=dataOf(rawRow);
+     for(const w of q.tokens(row))wordMap.set(w,(wordMap.get(w)||0)+1);
+     if(Array.isArray(row.emojis)&&row.emojis.length){
+       const seen=new Set();
+       for(const e of row.emojis){
+         const k=emojiKey(e);
+         if(seen.has(k))continue;
+         seen.add(k);
+         const cur=emoteMap.get(k)||{...normalize(e),key:k,count:0};
+         cur.count++;
+         if(!cur.image&&e.image)cur.image=e.image;
+         emoteMap.set(k,cur);
+       }
+     }
+   }
+ }
+ for(const rawRow of a.sql('SELECT uid,user,time,kind,price,guardLevel,text,payload FROM records WHERE room=? AND sceneId=? ORDER BY time ASC,key ASC').iterate(room,id)){
+   const row=dataOf(rawRow);
+   record(rawRow,base);
+   const who=identity({room,uid:rawRow.uid,user:rawRow.user});
+   if(who&&(rawRow.price||0)>0){
+     const pay=payers.get(who)||{key:who,uid:rawRow.uid||'',user:rawRow.user||'',yuan:0,orders:0};
+     pay.yuan+=rawRow.price||0;pay.orders++;
+     if(rawRow.user)pay.user=rawRow.user;
+     payers.set(who,pay);
+   }
+   if(rawRow.kind==='gift'){
+     const gName=String(rawRow.text||row.giftName||row.giftId||'礼物').trim()||'礼物';
+     const gk=gName.toLowerCase();
+     const g=gifts.get(gk)||{key:gk,name:gName,count:0,orders:0,yuan:0};
+     g.count+=Math.max(1,Number(row.quantity)||1);g.orders++;g.yuan+=rawRow.price||0;
+     gifts.set(gk,g);
+   }else if(rawRow.kind==='sc'){
+     scHighlights.push({time:rawRow.time,user:rawRow.user||'',uid:rawRow.uid||'',text:rawRow.text||'',price:rawRow.price||0});
+   }
+ }
+ scHighlights.sort((x,y)=>y.price-x.price||x.time-y.time);
+ let peakOnline=null,peakRank=null,peakWatched=null,totalLikes=0;
+ for(const b of rp.bins){
+   if(b.online!=null)peakOnline=Math.max(peakOnline??0,b.online);
+   if(b.onlineRank!=null)peakRank=Math.max(peakRank??0,b.onlineRank);
+   if(b.watched!=null)peakWatched=Math.max(peakWatched??0,b.watched);
+   if(b.likes!=null)totalLikes+=b.likes;
+ }
+ const offlineMs=rp.offline.reduce((sum,[l,r])=>sum+Math.max(0,r-l),0);
+ const durationMs=Math.max(0,rp.stop-rp.from);
+ const effectiveDurationMs=Math.max(0,durationMs-offlineMs);
+ const speakerCount=speakers.size;
+ const noteRow=a.one('SELECT tags,note FROM scene_annotations WHERE room=? AND sceneId=?',room,id);
+ let tags=[],note='';
+ if(noteRow){
+   try{tags=JSON.parse(noteRow.tags||'[]');}catch{}
+   note=String(noteRow.note||'');
+ }
+ const anchorRow=a.one('SELECT anchorName FROM monitored_rooms WHERE room=?',room)
+   ||a.one('SELECT anchorName FROM anchor_history WHERE room=?',room);
+ const hhmm=ms=>new Date(ms+zone).toISOString().slice(11,16);
+ const trend=rp.bins.map(b=>({label:hhmm(b.at),at:b.at,chats:b.chats,yuan:b.yuan}));
+ const peakList=rp.peaks.map(({i,metric})=>{
+   const b=rp.bins[i];
+   return {metric,at:b.at,label:hhmm(b.at),chats:b.chats,yuan:b.yuan,speakers:b.speakers};
+ });
+ return {
+   room,
+   anchorName:anchorRow?.anchorName||'',
+   id,
+   title:sc.title||'直播场次',
+   titleHistory:sc.titleHistory||[],
+   from:rp.from,
+   to:rp.stop,
+   startedAt:rp.from,
+   endedAt:sc.endedAt||0,
+   sceneState:st,
+   durationMs,
+   effectiveDurationMs,
+   offlineMs,
+   coverageRatio:cov.ratio,
+   coverageUncertain:Boolean(cov.endUncertain),
+   observedCoverageRatio:cov.observedRatio,
+   chats:base.chats,
+   speakers:speakerCount,
+   yuan:rounded(base.yuan),
+   gift:rounded(base.gift),
+   sc:rounded(base.sc),
+   guard:rounded(base.guard),
+   orders:base.orders,
+   scOrders:base.scOrders,
+   guardBreakdown:base.guardBreakdown,
+   peakOnline,
+   peakRank,
+   peakWatched,
+   totalLikes:totalLikes||null,
+   interactionRate:peakOnline>0?ratio(speakerCount,peakOnline):null,
+   trend,
+   peaks:peakList,
+   bookmarks:rp.bookmarks.map(m=>({at:m.at,label:m.label,category:m.category,note:m.note})),
+   events:rp.events.filter(e=>e.group&&e.group!=='state').slice(0,25).map(e=>({at:e.at,group:e.group,title:e.title||e.type,detail:e.detail||''})),
+   wordRank:top([...wordMap].map(([word,count])=>({word,count}))),
+   emojiRank:top([...emoteMap.values()]),
+   speakerRank:top([...speakers.values()],'count',10),
+   payerRank:top([...payers.values()].map(x=>({...x,yuan:rounded(x.yuan)})),'yuan',10),
+   giftRank:top([...gifts.values()].map(g=>({...g,yuan:rounded(g.yuan)})),'count',5),
+   scHighlights:scHighlights.slice(0,12),
+   tags,
+   note
+ };
+}
+module.exports={replay,replayBinContext,replayTerms,sceneReport,calendar,dateKey,monthBounds,zone,day};

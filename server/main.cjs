@@ -27,7 +27,10 @@ const assets = Object.freeze({
     '/export.mjs':['export.mjs','application/javascript; charset=utf-8'],
     '/words.mjs': ['words.mjs', 'application/javascript; charset=utf-8'],
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
-    '/original-tiers.css': ['original-tiers.css', 'text/css; charset=utf-8']
+    '/original-tiers.css': ['original-tiers.css', 'text/css; charset=utf-8'],
+    '/hud.html': ['hud.html', 'text/html; charset=utf-8'],
+    '/hud.mjs': ['hud.mjs', 'application/javascript; charset=utf-8'],
+    '/hud.css': ['hud.css', 'text/css; charset=utf-8']
 });
 const isLoopback = ip => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 const externalOrigin = origin => /^https:\/\/(?:www|live|space|t)\.bilibili\.com$/.test(origin) || /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
@@ -252,7 +255,7 @@ function createApp(options = {}) {
         if (method === 'GET' && Object.hasOwn(assets, path)) {
             const [file, type] = assets[path];
             let contents = isSea() ? getAsset(file, 'utf8') : readFileSync(join(__dirname, '..', 'web', file), 'utf8');
-            if (path === '/') contents = contents.replace('%%LOCAL_TOKEN%%', local ? token : '');
+            if (path === '/' || path === '/hud.html') contents = contents.replace('%%LOCAL_TOKEN%%', local ? token : '');
             res.writeHead(200, { 'Content-Type': type });
             res.end(contents);
             return;
@@ -582,6 +585,7 @@ if(path==='/api/storage'){
             splash: local ? splasher.status() : null,
             notifications: local ? notifications.status() : null,
             desktopPrefs: local ? desktopPrefs.status() : null,
+            desktopShell: Boolean(local && (process.env.TOOLBOX_APP_EXE || process.argv.includes('--parent-pid'))),
             version: VERSION,
             ...(local?{autostart:await autostartStatus()}: {})
         });
@@ -665,7 +669,7 @@ if(method==='GET'&&path==='/api/live-wall'){
  return reply(res,{rooms:list.map(({room,live,title,anchorName,cover,startedAt,metrics,phase,groupName,pinned,sortOrder,notifyMuted})=>({room,live,title,anchorName,cover:cover||'',startedAt,metrics,phase,groupName:groupName||'',pinned:Boolean(pinned),sortOrder:Number(sortOrder||0),notifyMuted:Boolean(notifyMuted),...totals[room]}))});
 }
 if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
-        if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await runRead(path.slice(5),params));
+        if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/replay-bin-context','/api/replay-terms','/api/scene-report','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await runRead(path.slice(5),params));
         if(method==='GET'&&path==='/api/aggregate')return reply(res,await runRead('aggregate',params));
         if(method==='GET'&&path==='/api/stats')return reply(res,await runRead('stats',params));
         if (method === 'GET' && path === '/api/chats'){

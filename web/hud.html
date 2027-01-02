@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="toolbox-token" content="%%LOCAL_TOKEN%%">
+  <title>直播工具箱 · HUD</title>
+  <link rel="stylesheet" href="/hud.css">
+  <script type="module" src="/hud.mjs"></script>
+</head>
+<body>
+  <div id="hud-shell" class="hud-shell">
+    <div id="hud-bar" class="hud-bar">
+      <div id="hud-drag" class="hud-drag" title="按住拖动悬浮窗">
+        <span id="hud-dot" class="hud-dot"></span>
+        <strong id="hud-room-name" class="hud-room-name">正在连接…</strong>
+      </div>
+      <div class="hud-metrics" id="hud-metrics">
+        <span id="hud-online" class="hud-stat" title="实时在线人数">在线—</span>
+        <span id="hud-rate" class="hud-stat is-blue" title="近1分钟弹幕速率">0/分</span>
+        <span id="hud-yuan" class="hud-stat is-pink" title="本场归档营收">¥0</span>
+      </div>
+      <div class="hud-actions">
+        <button id="hud-prev" type="button" class="hud-btn" title="切换上一个房间" aria-label="切换上一个房间">‹</button>
+        <button id="hud-next" type="button" class="hud-btn" title="切换下一个房间" aria-label="切换下一个房间">›</button>
+        <button id="hud-expand" type="button" class="hud-btn" title="展开 / 折叠实时弹幕与SC" aria-label="展开或折叠">▾</button>
+        <button id="hud-main" type="button" class="hud-btn" title="打开主窗口并定位该房" aria-label="打开主窗口">↗</button>
+        <button id="hud-close" type="button" class="hud-btn is-close" title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button>
+      </div>
+    </div>
+    <div id="hud-sc-ticker" class="hud-sc-ticker" hidden></div>
+    <div id="hud-panel" class="hud-panel" hidden>
+      <div class="hud-panel-head">
+        <div class="hud-tabs" role="group" aria-label="悬浮窗内容">
+          <button id="hud-tab-chat" type="button" class="hud-tab active">实时弹幕</button>
+          <button id="hud-tab-hv" type="button" class="hud-tab">高价值流</button>
+        </div>
+        <label class="hud-opacity-wrap" title="调整悬浮窗不透明度">
+          <span>透明</span>
+          <input id="hud-opacity" type="range" min="45" max="100" step="5" value="95" aria-label="悬浮窗不透明度">
+        </label>
+      </div>
+      <div id="hud-feed" class="hud-feed"></div>
+    </div>
+  </div>
+</body>
+</html>

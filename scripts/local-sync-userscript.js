@@ -652,6 +652,18 @@
             if(i<0)return '';
             dmCache[i].used=true;if(row)dmNodes.set(row,{room,uid,text:cleanText,id:dmCache[i].id});return dmCache[i].id;
         }
+        function openDesktop(deepLink) {
+            const href = String(deepLink || '').trim();
+            if (!href.toLowerCase().startsWith('bltbox://')) return;
+            try {
+                const a = document.createElement('a');
+                a.href = href;
+                a.style.display = 'none';
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+            } catch {}
+        }
         function card() {
             const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
             const pill=el('span',{className:'status-pill'},'未配对');
@@ -674,6 +686,11 @@
                 if (!pair() || state.migrating) return;
                 kick('正在连接…');
             } }, '立即重连');
+            const openDesktopBtn = el('button', { type: 'button', className: 'btn btn-sm', title: '通过bltbox://协议在桌面端直达本直播间', onClick: () => {
+                const room = typeof getLiveRoomId === 'function' ? getLiveRoomId() : '';
+                if (!room) { show({ text: '当前页面未识别到直播间号' }); return; }
+                openDesktop('bltbox://room/' + encodeURIComponent(room));
+            } }, '桌面端打开本房');
             const upload = el('button', { type: 'button', className: 'btn btn-sm btn-blue',
                 onClick: () => { void migrate(); } }, '迁移 IndexedDB 历史');
             const disconnect = el('button', { type: 'button', className: 'btn btn-sm', onClick: () => {
@@ -681,13 +698,14 @@
                 kick('等待配对');
             } }, '解除配对');
             details.append(el('summary', {}, '本地桌面端同步',pill,count), status,
-                el('div', { className: 'desktop-sync-actions' }, bind, reconnectBtn, upload, disconnect), progress);
+                el('div', { className: 'desktop-sync-actions' }, bind, reconnectBtn, openDesktopBtn, upload, disconnect), progress);
             const render = current => {
                 pill.className='status-pill '+(current.text.startsWith('已连接')?'ok live-dot':pair()?'warn':'');
                 pill.textContent=current.text.startsWith('已连接')?'已连接':pair()?'待连接':'未配对';
                 count.textContent=current.sent+' 条';
                 status.textContent = (pair()?'127.0.0.1:'+pair().port+' · ':'')+current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
                 reconnectBtn.disabled = !pair() || current.migrating;
+                openDesktopBtn.disabled = !IS_LIVE_HOST;
                 upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
                 upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';
                 disconnect.disabled = !pair() || current.migrating;
@@ -699,5 +717,6 @@
             render(state);
             return details;
         }
+        card.openDesktop = openDesktop;
         return { enqueue, success, attach, card, outbox, tombstones, rememberDanmu, matchDanmu, guard, isBlocked, rememberTombstones, matchesDeletion, queueDeletion, notifyDeleted };
     })();

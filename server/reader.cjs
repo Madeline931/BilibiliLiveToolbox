@@ -19,6 +19,9 @@ function session(filename){
     case 'records':case 'chats':return !p.has('regex')&&p.get('liveWindow')==='1'&&p.get('room')&&p.get('scene')&&!p.has('rank')?require('./live-window.cjs').liveWindow(q,kind,p):q.page(kind,p);
     case 'aggregate':return insights.aggregate(q,p);
     case 'replay':case 'calendar':return require('./replay.cjs')[kind](a,p);
+    case 'replay-bin-context':return require('./replay.cjs').replayBinContext(q,p);
+    case 'replay-terms':return require('./replay.cjs').replayTerms(q,p);
+    case 'scene-report':return require('./replay.cjs').sceneReport(q,p);
     case 'period':case 'period-fill':return require('./reports.cjs').period(q,p,kind==='period-fill');
     case 'compare':return require('./reports.cjs').compare(q,p);
     case 'compare-rooms':return require('./reports.cjs').compareRooms(q,p);

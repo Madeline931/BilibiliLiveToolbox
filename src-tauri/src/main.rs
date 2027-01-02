@@ -264,6 +264,88 @@ fn sanitize_room_digits(raw: &str) -> Option<String> {
     Some(s.to_owned())
 }
 
+fn sanitize_scene_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 100 { return None; }
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-')) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+fn parse_bltbox_url(raw: &str) -> Option<serde_json::Value> {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("bltbox://") { return None; }
+    let rest = &s[9..];
+    let (path_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let query = parse_query_pairs(query_part);
+    let get_q = |key: &str| query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let mut segs = path_part.split('/').filter(|x| !x.is_empty());
+    let kind = segs.next()?.to_ascii_lowercase();
+    match kind.as_str() {
+        "room" => {
+            let room = sanitize_room_digits(segs.next()?)?;
+            Some(serde_json::json!({ "kind": "room", "room": room }))
+        }
+        "viewer" => {
+            let uid = sanitize_room_digits(segs.next()?)?;
+            let scope = if get_q("scope") == Some("room") { "room" } else { "all" };
+            let room = get_q("room").and_then(sanitize_room_digits).unwrap_or_default();
+            Some(serde_json::json!({ "kind": "viewer", "uid": uid, "scope": scope, "room": room }))
+        }
+        "scene" => {
+            let room = sanitize_room_digits(segs.next()?)?;
+            let scene_raw = percent_decode(segs.next()?);
+            let scene_id = sanitize_scene_id(&scene_raw)?;
+            let at = get_q("at").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            Some(serde_json::json!({ "kind": "scene", "room": room, "sceneId": scene_id, "at": at }))
+        }
+        "search" => {
+            let q = get_q("q").map(|v| v.trim()).filter(|v| !v.is_empty())?;
+            let q_trimmed: String = q.chars().take(200).collect();
+            let room = get_q("room").and_then(sanitize_room_digits).unwrap_or_default();
+            Some(serde_json::json!({ "kind": "search", "q": q_trimmed, "room": room }))
+        }
+        _ => None,
+    }
+}
+
 fn extract_focus_room_from_args() -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     for i in 1..args.len() {
@@ -282,29 +364,42 @@ fn extract_focus_room_from_args() -> Option<String> {
     None
 }
 
-fn write_pending_focus(room: &str) {
+fn extract_deep_link_from_args() -> Option<serde_json::Value> {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 1..args.len() {
+        if args[i].to_ascii_lowercase().starts_with("bltbox://") {
+            if let Some(val) = parse_bltbox_url(&args[i]) {
+                return Some(val);
+            }
+        }
+    }
+    extract_focus_room_from_args().map(|room| serde_json::json!({ "kind": "room", "room": room }))
+}
+
+fn write_pending_focus_payload(mut payload: serde_json::Value) {
     let Some(dir) = data_dir() else { return; };
     let _ = std::fs::create_dir_all(&dir);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let payload = serde_json::json!({ "room": room, "ts": ts }).to_string();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ts".to_owned(), serde_json::json!(ts));
+    }
     let target = dir.join("pending-focus.json");
     let stage = dir.join(format!("pending-focus.{}.tmp", std::process::id()));
-    if std::fs::write(&stage, payload).is_ok() {
+    if std::fs::write(&stage, payload.to_string()).is_ok() {
         if std::fs::rename(&stage, &target).is_err() {
             let _ = std::fs::remove_file(&stage);
         }
     }
 }
 
-fn consume_pending_focus() -> Option<String> {
+fn consume_pending_focus() -> Option<serde_json::Value> {
     let path = data_dir()?.join("pending-focus.json");
     let raw = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let room = val.get("room").and_then(|v| v.as_str()).and_then(sanitize_room_digits)?;
     let ts = val.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -313,14 +408,43 @@ fn consume_pending_focus() -> Option<String> {
     if ts > 0 && now.saturating_sub(ts) > 60_000 {
         return None;
     }
-    Some(room)
+    let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("room");
+    match kind {
+        "room" => {
+            let room = val.get("room").and_then(|v| v.as_str()).and_then(sanitize_room_digits)?;
+            Some(serde_json::json!({ "kind": "room", "room": room, "ts": ts }))
+        }
+        "viewer" => {
+            let uid = val.get("uid").and_then(|v| v.as_str()).and_then(sanitize_room_digits)?;
+            let scope = if val.get("scope").and_then(|v| v.as_str()) == Some("room") { "room" } else { "all" };
+            let room = val.get("room").and_then(|v| v.as_str()).and_then(sanitize_room_digits).unwrap_or_default();
+            Some(serde_json::json!({ "kind": "viewer", "uid": uid, "scope": scope, "room": room, "ts": ts }))
+        }
+        "scene" => {
+            let room = val.get("room").and_then(|v| v.as_str()).and_then(sanitize_room_digits)?;
+            let scene_id = val.get("sceneId").and_then(|v| v.as_str()).and_then(sanitize_scene_id)?;
+            let at = val.get("at").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some(serde_json::json!({ "kind": "scene", "room": room, "sceneId": scene_id, "at": at, "ts": ts }))
+        }
+        "search" => {
+            let q = val.get("q").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty())?;
+            let q_trimmed: String = q.chars().take(200).collect();
+            let room = val.get("room").and_then(|v| v.as_str()).and_then(sanitize_room_digits).unwrap_or_default();
+            Some(serde_json::json!({ "kind": "search", "q": q_trimmed, "room": room, "ts": ts }))
+        }
+        _ => None,
+    }
 }
 
 fn dispatch_pending_focus(app: &tauri::AppHandle) {
-    let Some(room) = consume_pending_focus() else { return; };
+    let Some(payload) = consume_pending_focus() else { return; };
     if let Some(window) = app.get_webview_window("main") {
-        let room_json = serde_json::to_string(&room).unwrap_or_else(|_| "\"\"".to_owned());
-        let _ = window.eval(format!("window.__bltFocusRoom && window.__bltFocusRoom({room_json});"));
+        let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        let room_fallback = payload.get("room").and_then(|v| v.as_str()).unwrap_or("");
+        let room_json = serde_json::to_string(room_fallback).unwrap_or_else(|_| "\"\"".to_owned());
+        let _ = window.eval(format!(
+            "if(window.__bltDeepLink){{window.__bltDeepLink({json});}}else if(window.__bltFocusRoom){{window.__bltFocusRoom({room_json});}}"
+        ));
     }
 }
 
@@ -436,6 +560,212 @@ mod winstate {
             let w2 = w.clone();
             let _ = w.run_on_main_thread(move || save_now(&w2));
         });
+    }
+}
+
+mod hudstate {
+    use super::data_dir;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    pub const COMPACT_W: f64 = 420.0;
+    pub const COMPACT_H: f64 = 72.0;
+    pub const EXPANDED_W: f64 = 420.0;
+    pub const EXPANDED_H: f64 = 276.0;
+
+    static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+
+    fn state_path() -> Option<std::path::PathBuf> {
+        Some(data_dir()?.join("hud-state.json"))
+    }
+
+    pub fn load() -> serde_json::Value {
+        state_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    }
+
+    fn write_merged(mut val: serde_json::Value) {
+        let Some(path) = state_path() else { return; };
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        let mut base = load();
+        if let (Some(bo), Some(vo)) = (base.as_object_mut(), val.as_object_mut()) {
+            for (k, v) in vo.iter() { bo.insert(k.clone(), v.clone()); }
+        }
+        let stage = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&stage, base.to_string()).is_ok() {
+            if std::fs::rename(&stage, &path).is_err() {
+                let _ = std::fs::remove_file(&stage);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn apply_opacity(window: &tauri::WebviewWindow, opacity: f64) {
+        use std::ffi::c_void;
+        type Hwnd = *mut c_void;
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_LAYERED: i32 = 0x00080000;
+        const LWA_ALPHA: u32 = 0x00000002;
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongW(hwnd: Hwnd, n_index: i32) -> i32;
+            fn SetWindowLongW(hwnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
+            fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        }
+        let Ok(raw) = window.hwnd() else { return; };
+        let hwnd = raw.0 as Hwnd;
+        let clamped = opacity.clamp(0.45, 1.0);
+        let alpha = (clamped * 255.0).round() as u8;
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if (ex & WS_EX_LAYERED) == 0 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn apply_opacity(_window: &tauri::WebviewWindow, _opacity: f64) {}
+
+    pub fn restore(window: &tauri::WebviewWindow) {
+        let val = load();
+        let expanded = val.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false);
+        let opacity = val.get("opacity").and_then(|v| v.as_f64()).unwrap_or(0.95);
+        let (w, h) = if expanded { (EXPANDED_W, EXPANDED_H) } else { (COMPACT_W, COMPACT_H) };
+        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+        apply_opacity(window, opacity);
+        let x = val.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+        let y = val.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+        if let (Some(px), Some(py)) = (x, y) {
+            let visible = window.available_monitors().ok().map(|mons| {
+                mons.iter().any(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    px >= mp.x - 100 && px < mp.x + ms.width as i32 - 60
+                        && py >= mp.y - 20 && py < mp.y + ms.height as i32 - 40
+                })
+            }).unwrap_or(false);
+            if visible {
+                let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(px, py)));
+            }
+        }
+    }
+
+    pub fn set_expanded(window: &tauri::WebviewWindow, expanded: bool) {
+        let (w, h) = if expanded { (EXPANDED_W, EXPANDED_H) } else { (COMPACT_W, COMPACT_H) };
+        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+        write_merged(serde_json::json!({ "expanded": expanded }));
+    }
+
+    pub fn set_opacity(window: &tauri::WebviewWindow, opacity: f64) {
+        let clamped = opacity.clamp(0.45, 1.0);
+        apply_opacity(window, clamped);
+        write_merged(serde_json::json!({ "opacity": clamped }));
+    }
+
+    pub fn save_pos_now(window: &tauri::WebviewWindow) {
+        let Ok(pos) = window.outer_position() else { return; };
+        if pos.x <= -10_000 || pos.y <= -10_000 { return; }
+        write_merged(serde_json::json!({ "x": pos.x, "y": pos.y }));
+    }
+
+    pub fn schedule_save_pos(window: &tauri::WebviewWindow) {
+        let now = now_ms();
+        let prev = LAST_SAVE_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 350 { return; }
+        if LAST_SAVE_MS.compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed).is_err() { return; }
+        let w = window.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let w2 = w.clone();
+            let _ = w.run_on_main_thread(move || save_pos_now(&w2));
+        });
+    }
+}
+
+fn hud_url() -> String {
+    format!("http://127.0.0.1:{}/hud.html", port())
+}
+
+fn open_hud_window(app: &tauri::AppHandle) {
+    if cfg!(feature = "isolated-preview") { return; }
+    if let Some(existing) = app.get_webview_window("hud") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+    let saved = hudstate::load();
+    let expanded = saved.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (w, h) = if expanded { (hudstate::EXPANDED_W, hudstate::EXPANDED_H) } else { (hudstate::COMPACT_W, hudstate::COMPACT_H) };
+    let app_handle = app.clone();
+    let Ok(parsed_url) = hud_url().parse() else { return; };
+    let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::External(parsed_url))
+        .title("直播工具箱 · HUD")
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(false)
+        .skip_taskbar(true)
+        .shadow(true)
+        .inner_size(w, h)
+        .on_new_window(move |url, _features| {
+            if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port()) {
+                let path = url.path().to_owned();
+                let query = url.query().unwrap_or("").to_owned();
+                let h = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    let Some(hud) = h.get_webview_window("hud") else { return; };
+                    match path.as_str() {
+                        "/__hud/drag" => { let _ = hud.start_dragging(); }
+                        "/__hud/expand" => {
+                            let v = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "v").map(|(_, v)| v == "1").unwrap_or(false);
+                            hudstate::set_expanded(&hud, v);
+                        }
+                        "/__hud/opacity" => {
+                            if let Some(op) = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "v").and_then(|(_, v)| v.parse::<f64>().ok()) {
+                                hudstate::set_opacity(&hud, op);
+                            }
+                        }
+                        "/__hud/focus" => {
+                            show_window(&h);
+                            if let Some(room) = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "room").and_then(|(_, v)| sanitize_room_digits(&v)) {
+                                if let Some(main_win) = h.get_webview_window("main") {
+                                    let room_json = serde_json::to_string(&room).unwrap_or_else(|_| "\"\"".to_owned());
+                                    let _ = main_win.eval(format!("window.__bltFocusRoom && window.__bltFocusRoom({room_json});"));
+                                }
+                            }
+                        }
+                        "/__hud/close" => {
+                            hudstate::save_pos_now(&hud);
+                            let _ = hud.close();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            NewWindowResponse::Deny
+        });
+    if let Some(directory) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER") {
+        builder = builder.data_directory(directory.into());
+    }
+    if let Ok(hud_win) = builder.build() {
+        hudstate::restore(&hud_win);
+    }
+}
+
+fn toggle_hud_window(app: &tauri::AppHandle) {
+    if let Some(hud) = app.get_webview_window("hud") {
+        hudstate::save_pos_now(&hud);
+        let _ = hud.close();
+    } else {
+        open_hud_window(app);
     }
 }
 
@@ -555,8 +885,8 @@ fn main() {
     }
     let silent=std::env::args().any(|arg|arg=="--autostart"||arg=="--minimized");
     if !cfg!(feature="isolated-preview") {
-        if let Some(room) = extract_focus_room_from_args() {
-            write_pending_focus(&room);
+        if let Some(payload) = extract_deep_link_from_args() {
+            write_pending_focus_payload(payload);
         }
     }
     #[cfg(all(windows, not(feature="isolated-preview")))]
@@ -573,6 +903,7 @@ fn main() {
             let status_item = MenuItem::with_id(app, "status", "○ 正在读取监测状态…", false, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", "显示 / 隐藏主窗口", true, None::<&str>)
                 .map_err(|e| std::io::Error::other(format!("tray menu: {e}")))?;
+            let hud_item = MenuItem::with_id(app, "hud", "迷你悬浮窗（HUD）", true, None::<&str>)?;
             let web = MenuItem::with_id(app, "web", "打开网页端", true, None::<&str>)?;
             let notify_item = MenuItem::with_id(app, "notify", "✓ 开播提醒已开启", false, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
@@ -586,13 +917,14 @@ fn main() {
             let notify_lock=task_lock.clone();
             let menu = if cfg!(feature="isolated-preview") {
                 Menu::with_items(app, &[&show, &web, &quit])?
-            } else { Menu::with_items(app, &[&status_item, &show, &web, &notify_item, &startup, &quit])? };
+            } else { Menu::with_items(app, &[&status_item, &show, &hud_item, &web, &notify_item, &startup, &quit])? };
             let mut tray = TrayIconBuilder::new()
                 .tooltip(if cfg!(feature="isolated-preview") {"直播工具箱 · 隔离预览"} else {"B 站直播工具箱"})
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show" => toggle_window(app),
+                    "hud" => toggle_hud_window(app),
                     "web" => browser(),
                     "notify" => {
                         let item = notify_toggle.clone();
@@ -687,14 +1019,33 @@ fn main() {
             }
             #[cfg(feature="isolated-preview")]
             drop(deadline);
+            let main_app_handle = app.handle().clone();
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("loading.html".into()))
                 .title(if cfg!(feature="isolated-preview") {"直播工具箱 · 隔离预览"} else {"B 站直播工具箱"})
                 .visible(!silent_effective)
                 .inner_size(1360.0, 900.0)
                 .min_inner_size(780.0, 600.0)
-                .on_new_window(|url, _features| {
+                .on_new_window(move |url, _features| {
                     if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port()) {
-                        browser();
+                        let path = url.path().to_owned();
+                        if path.starts_with("/__hud/") {
+                            let h = main_app_handle.clone();
+                            let _ = main_app_handle.run_on_main_thread(move || {
+                                match path.as_str() {
+                                    "/__hud/toggle" => toggle_hud_window(&h),
+                                    "/__hud/open" => open_hud_window(&h),
+                                    "/__hud/close" => if let Some(hud) = h.get_webview_window("hud") { hudstate::save_pos_now(&hud); let _ = hud.close(); },
+                                    _ => {}
+                                }
+                            });
+                        } else {
+                            browser();
+                        }
+                    } else if url.scheme() == "https" && matches!(url.host_str(), Some("live.bilibili.com") | Some("space.bilibili.com") | Some("github.com")) {
+                        #[cfg(windows)]
+                        {
+                            let _ = Command::new("explorer.exe").arg(url.as_str()).spawn();
+                        }
                     }
                     NewWindowResponse::Deny
                 });
@@ -764,6 +1115,22 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "hud" {
+                match event {
+                    WindowEvent::Moved(_) => {
+                        if let Some(hud) = window.app_handle().get_webview_window("hud") {
+                            hudstate::schedule_save_pos(&hud);
+                        }
+                    }
+                    WindowEvent::CloseRequested { .. } => {
+                        if let Some(hud) = window.app_handle().get_webview_window("hud") {
+                            hudstate::save_pos_now(&hud);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if let Some(w) = window.app_handle().get_webview_window("main") {

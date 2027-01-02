@@ -37,17 +37,63 @@ function directory(q,room,ver){
    return Array.from(people.values(),x=>({uid:x.uid,user:x.user,last:x.last,chats:x.count,firstSeen:x.firstSeen,aliases:[...x.aliases]}));
  });
 }
+function globalDirectory(q,ver){
+ return memo(q,['directory-all'],ver,()=>{
+   const byUid=new Map(),unnamed=[];
+   for(const room of q.archive.rooms()){
+     const roomVer=snapshot(q,[room]);
+     for(const x of directory(q,room,roomVer)){
+       if(x.uid){
+         let g=byUid.get(x.uid);
+         if(!g){
+           g={uid:x.uid,user:x.user,last:x.last,chats:0,firstSeen:x.firstSeen,aliases:new Set(),rooms:new Map()};
+           byUid.set(x.uid,g);
+         }
+         g.chats+=x.chats;
+         if(x.firstSeen!==undefined&&(g.firstSeen===undefined||x.firstSeen<g.firstSeen))g.firstSeen=x.firstSeen;
+         if(x.last>=g.last){g.last=x.last;g.user=x.user}
+         for(const al of x.aliases)g.aliases.add(al);
+         const prev=g.rooms.get(room);
+         g.rooms.set(room,{room,chats:(prev?.chats||0)+x.chats,last:Math.max(prev?.last||0,x.last)});
+       }else{
+         unnamed.push({uid:'',user:x.user,last:x.last,chats:x.chats,firstSeen:x.firstSeen,aliases:x.aliases,room,roomCount:1,rooms:[room]});
+       }
+     }
+   }
+   const merged=Array.from(byUid.values(),g=>{
+     const roomList=[...g.rooms.values()].sort((a,b)=>b.chats-a.chats||b.last-a.last);
+     return {uid:g.uid,user:g.user,last:g.last,chats:g.chats,firstSeen:g.firstSeen,aliases:[...g.aliases],
+       room:roomList[0]?.room||'',roomCount:roomList.length,rooms:roomList.slice(0,8).map(r=>r.room)};
+   });
+   return [...merged,...unnamed];
+ });
+}
 function suggest(q,p){
- const room=roomFor(q.archive,p),term=(p.get('q')||'').trim().toLowerCase();
+ const scope=p.get('scope')||'room';
+ if(!['room','all'].includes(scope))throw badInput('无效查询范围');
+ const term=(p.get('q')||'').trim().toLowerCase();
  if(!term||term.length>200)throw badInput('请输入昵称或 UID 前缀');
+ const rawLimit=Number(p.get('limit')||15);
+ const limit=Number.isFinite(rawLimit)?Math.min(50,Math.max(1,Math.floor(rawLimit))):15;
+ if(scope==='all'){
+   const ver=snapshot(q,null);
+   const items=[];
+   for(const x of globalDirectory(q,ver)){
+     const score=x.uid===term?0:x.aliases.includes(term)?1:x.uid.startsWith(term)||x.aliases.some(s=>s.startsWith(term))?2:x.aliases.some(s=>s.includes(term))?3:4;
+     if(score<4)items.push({score,uid:x.uid,user:x.user,chats:x.chats,last:x.last,confidence:x.uid?'uid':'scene-name',room:x.room,roomCount:x.roomCount,rooms:x.rooms});
+   }
+   items.sort((a,b)=>a.score-b.score||b.chats-a.chats||b.last-a.last||a.uid.localeCompare(b.uid));
+   return {room:'',scope:'all',version:ver,items:items.slice(0,limit).map(({score,...x})=>x)};
+ }
+ const room=roomFor(q.archive,p);
  const ver=snapshot(q,[room]);
  const items=[];
  for(const x of directory(q,room,ver)){
    const score=x.uid===term?0:x.aliases.includes(term)?1:x.uid.startsWith(term)||x.aliases.some(s=>s.startsWith(term))?2:x.aliases.some(s=>s.includes(term))?3:4;
-   if(score<4)items.push({score,uid:x.uid,user:x.user,chats:x.chats,last:x.last,confidence:x.uid?'uid':'scene-name'});
+   if(score<4)items.push({score,uid:x.uid,user:x.user,chats:x.chats,last:x.last,confidence:x.uid?'uid':'scene-name',room,roomCount:1,rooms:[room]});
  }
  items.sort((a,b)=>a.score-b.score||b.chats-a.chats||b.last-a.last||a.uid.localeCompare(b.uid));
- return {room,version:ver,items:items.slice(0,15).map(({score,...x})=>x)};
+ return {room,scope:'room',version:ver,items:items.slice(0,limit).map(({score,...x})=>x)};
 }
 function labels(x,emotes){
  const tags=[];
@@ -145,8 +191,9 @@ function profile(q,room,uid,name,all,from=null,to=null){
  return people.sort((a,b)=>b.last-a.last);
 }
 function viewer(q,p){
- const room=roomFor(q.archive,p),uid=p.get('uid'),name=(p.get('name')||'').trim(),scope=p.get('scope')??'room';
+ const uid=p.get('uid'),name=(p.get('name')||'').trim(),scope=p.get('scope')??'room';
  if(!['all','room'].includes(scope)||(!uid&&!name)||uid&&(!known(uid)||name)||name.length>200||scope==='all'&&!uid)throw badInput('跨房间查询需要有效 UID，房间内请指定 UID 或完整昵称');
+ const room=scope==='all'&&!p.get('room')?'':roomFor(q.archive,p);
  let from=null,to=null;
  if(p.has('from')||p.has('to')){
    const rf=p.get('from')||'',rt=p.get('to')||'';
@@ -158,4 +205,4 @@ function viewer(q,p){
  const people=memo(q,['viewer',room,uid,name,scope,from,to],version,()=>profile(q,room,uid,name,all,from,to));
  return {room,scope,from,to,version,matchedOnly:!uid,people};
 }
-module.exports={viewer,suggest,directory};
+module.exports={viewer,suggest,directory,globalDirectory};

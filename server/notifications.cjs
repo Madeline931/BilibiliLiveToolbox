@@ -351,16 +351,51 @@ function createDesktopPrefsManager(dataDir) {
     };
 }
 
+function sanitizeSceneId(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 100 || !/^[A-Za-z0-9:_-]+$/.test(s)) return '';
+    return s;
+}
+
+function parseDeepLinkPayload(data) {
+    if (!data || typeof data !== 'object') return null;
+    const ts = Number(data.ts) || 0;
+    const kind = String(data.kind || 'room').trim().toLowerCase();
+    if (kind === 'room') {
+        const room = sanitizeRoomDigits(data.room);
+        return room ? { kind: 'room', room, ts } : null;
+    }
+    if (kind === 'viewer') {
+        const uid = sanitizeRoomDigits(data.uid);
+        if (!uid) return null;
+        const room = sanitizeRoomDigits(data.room);
+        const scope = data.scope === 'room' ? 'room' : 'all';
+        return { kind: 'viewer', uid, scope, room, ts };
+    }
+    if (kind === 'scene') {
+        const room = sanitizeRoomDigits(data.room);
+        const sceneId = sanitizeSceneId(data.sceneId);
+        if (!room || !sceneId) return null;
+        const at = Number(data.at);
+        return { kind: 'scene', room, sceneId, at: Number.isSafeInteger(at) && at > 0 ? at : 0, ts };
+    }
+    if (kind === 'search') {
+        const q = String(data.q || '').trim().slice(0, 200);
+        if (!q) return null;
+        const room = sanitizeRoomDigits(data.room);
+        return { kind: 'search', q, room, ts };
+    }
+    return null;
+}
+
 function consumePendingFocus(dataDir, maxAgeMs = 60000) {
     const file = path.join(dataDir, 'pending-focus.json');
     const data = readJsonSafe(file);
     try { fs.rmSync(file, { force: true }); } catch {}
-    if (!data || typeof data !== 'object') return null;
-    const room = sanitizeRoomDigits(data.room);
-    const ts = Number(data.ts) || 0;
-    if (!room) return null;
-    if (ts > 0 && Date.now() - ts > maxAgeMs) return null;
-    return { room, ts };
+    const parsed = parseDeepLinkPayload(data);
+    if (!parsed) return null;
+    if (parsed.ts > 0 && Date.now() - parsed.ts > maxAgeMs) return null;
+    return parsed;
 }
 
 function parseSemver(v) {
@@ -448,6 +483,7 @@ module.exports = {
     buildToastXml,
     parseSemver,
     compareSemver,
+    parseDeepLinkPayload,
     createNotificationManager,
     createDesktopPrefsManager,
     consumePendingFocus,

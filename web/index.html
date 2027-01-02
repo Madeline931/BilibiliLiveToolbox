@@ -43,8 +43,13 @@
       <div class="topbar-left">
         <button id="sidebar-expand" type="button" class="icon-btn sidebar-expand" aria-label="展开侧边栏" title="展开侧边栏（Ctrl+B）" hidden>☰</button>
         <div><h1 id="page-title">实时监控</h1><p id="page-info">多房间直播数据采集与归档</p></div>
+        <div id="live-summary-wrap" class="live-summary-wrap" hidden>
+          <button id="live-summary-btn" type="button" class="live-summary-pill" aria-expanded="false" aria-controls="live-summary-pop" title="点击查看当前在播房间列表">○ 暂无开播</button>
+          <div id="live-summary-pop" class="live-summary-pop" role="region" aria-label="在播房间摘要" hidden></div>
+        </div>
       </div>
       <div class="topbar-actions">
+        <button id="hud-toggle" type="button" class="subtle top-action" title="打开 / 关闭迷你置顶悬浮窗（HUD模式）" hidden>悬浮窗</button>
         <button id="cmd-open" type="button" class="cmd-trigger" title="快捷跳转（Ctrl+K）"><span>快捷跳转</span><kbd>Ctrl+K</kbd></button>
         <a class="button top-action" id="browser-open" href="http://127.0.0.1:18765/" target="_blank" rel="noopener" hidden>打开网页端 ↗</a>
       </div>
@@ -69,6 +74,7 @@
         </select>
         <button id="pause" type="button">暂停刷新</button>
       </div>
+      <div id="live-presets" class="preset-bar" aria-label="实时筛选预设"></div>
       <div class="streams">
         <article class="glass stream">
           <div class="section-head">
@@ -100,7 +106,7 @@
       <section class="glass filter-panel">
         <div class="toolbar compact">
           <label>房间 <select id="history-room"></select></label>
-          <label>场次 <select id="history-scene"></select></label>
+          <label id="history-scene-wrap">场次 <select id="history-scene"></select></label>
           <button id="edit-scene-end" type="button" class="subtle" hidden>补录下播时间</button>
           <button id="manage-scene" type="button" class="danger-outline" hidden>管理/删除本场数据</button>
           <label>榜单时间 <select id="history-window"><option value="5">5分钟</option><option value="10">10分钟</option><option value="30">30分钟</option><option value="all" selected>当前范围</option><option value="custom">自定义</option></select></label>
@@ -125,25 +131,42 @@
     <span id="pulse-value" class="muted"></span>
   </div>
   <div class="toolbar compact replay-controls">
+    <button id="replay-zoom-reset" type="button" class="subtle replay-zoom-reset" hidden>重置缩放</button>
     <div id="replay-chart-type" class="segmented-mini" role="group" aria-label="图表样式"><button id="replay-type-bar" type="button" class="active">柱状图</button><button id="replay-type-line" type="button">曲线图</button></div>
     <label>粒度 <select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每5分钟</option><option value="15">每15分钟</option><option value="30">每30分钟</option></select></label>
     <div id="replay-view-mode" class="segmented-mini" role="group" aria-label="时间轴显示模式"><button id="replay-mode-fit" type="button" class="active">一屏概览</button><button id="replay-mode-scroll" type="button">展开细节</button></div>
+    <div class="scene-export-group">
+      <select id="scene-export-format" aria-label="单场战报导出格式"><option value="png">战报PNG</option><option value="md">战报MD</option><option value="json">战报JSON</option></select>
+      <button id="scene-export-btn" type="button" class="subtle" disabled>导出战报</button>
+    </div>
   </div>
 </div>
 <div class="replay-legend-bar" id="recap-meta" role="group" aria-label="时间轴指标显示开关"></div>
+<div class="replay-overlay-bar" id="replay-overlay-bar">
+  <form id="replay-term-form" class="replay-term-form" autocomplete="off">
+    <input id="replay-term-input" type="text" autocomplete="off" spellcheck="false" maxlength="80" placeholder="叠加词频/表情曲线（最多3个，逗号分隔，或点下方热词榜右侧📈）" aria-label="叠加时间轴词频曲线">
+    <button id="replay-term-add" type="submit" class="subtle">叠加</button>
+  </form>
+  <div id="replay-term-chips" class="replay-term-chips"></div>
+</div>
 <div class="replay-chart-box" id="replay-chart-box">
   <div id="replay-yaxis" class="replay-yaxis" aria-hidden="true"></div>
   <div class="replay-scroll-col" id="replay-scroll-col">
     <div class="replay-scroll-track" id="replay-scroll-track">
       <div class="replay-strip" id="replay-strip"></div>
+      <div id="replay-term-layer" class="replay-term-layer" hidden></div>
       <div id="pulse-line" class="replay-curve" hidden></div>
+      <div id="replay-brush" class="replay-brush" hidden></div>
       <div id="replay-xaxis" class="replay-xaxis" aria-hidden="true"></div>
     </div>
   </div>
   <div id="replay-yaxis-right" class="replay-yaxis replay-yaxis-right" aria-hidden="true" hidden></div>
 </div>
 <div class="replay-focus-bar">
-  <div id="bin-focus" class="analysis-text bin-focus-box" aria-live="polite"></div>
+  <div class="replay-focus-stack">
+    <div id="bin-focus" class="analysis-text bin-focus-box" aria-live="polite"></div>
+    <div id="bin-context" class="bin-context-box muted" aria-live="polite" hidden></div>
+  </div>
   <div class="toolbar compact replay-focus-actions"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
 </div>
 <div id="highlights" class="toolbar peaks-bar"></div>
@@ -168,7 +191,10 @@
               <span><i class="lg-dot lg-g1"></i>总督</span>
             </div>
           </div>
-          <div class="toolbar compact"><button id="export-chats" type="button">导出弹幕CSV</button><button id="export-records" type="button">导出礼物与SC CSV</button></div>
+          <div class="toolbar compact">
+            <select id="privacy-mode-history" class="privacy-select" aria-label="导出隐私脱敏模式" title="导出脱敏开关（统一作用于战报、CSV与空降目录，不改原库）"><option value="off">原始导出</option><option value="audience">脱敏：仅观众</option><option value="full">脱敏：全部</option></select>
+            <button id="export-chats" type="button">导出弹幕CSV</button><button id="export-records" type="button">导出礼物与SC CSV</button>
+          </div>
         </div>
         <div class="toolbar filter-bar">
           <input id="history-q" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="按关键词或观众查询" aria-label="查询归档">
@@ -177,6 +203,7 @@
           <span id="history-custom" class="amount-custom" hidden><label>最低¥<input id="history-min" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label> ~ <label>最高¥<input id="history-max" type="number" autocomplete="off" min="0" step="0.01" placeholder="不限"></label></span>
           <button id="clear-rank" type="button" hidden>取消榜单筛选</button>
         </div>
+        <div id="history-presets" class="preset-bar" aria-label="历史筛选预设"></div>
         <details class="adv-filter"><summary class="adv-summary"><span class="adv-title">高级筛选</span><span class="adv-hint" title="空格表示同时匹配，|或OR表示任选，-表示排除，双引号保留精确短语">语法：空格同时 · |或OR任选 · -排除 · "短语"</span><span id="engine" class="engine-badge"></span></summary>
 <div class="adv-body"><div class="toolbar adv-row"><input id="medal" autocomplete="off" aria-label="粉丝牌" placeholder="粉丝牌名称"><label class="adv-num"><span>最低等级</span><input id="level" autocomplete="off" type="number" min="0" max="999" placeholder="不限"></label>
 <select id="history-guard" aria-label="大航海等级"><option value="">全部等级</option><option value="any">大航海</option><option value="1">总督</option><option value="2">提督</option><option value="3">舰长</option></select></div>
@@ -190,7 +217,10 @@
       <header class="glass analysis-controls">
         <div class="toolbar">
           <label>房间 <select id="report-room"></select></label>
-          <div id="export-bar" class="toolbar"><select id="export-format" aria-label="导出格式"><option value="png">PNG长图</option><option value="md">Markdown</option><option value="json">JSON</option></select><button id="export-report" type="button">导出</button></div>
+          <div id="export-bar" class="toolbar">
+            <select id="privacy-mode-reports" class="privacy-select" aria-label="报告导出隐私脱敏模式" title="导出脱敏开关（统一作用于全部导出，不改原库）"><option value="off">原始导出</option><option value="audience">脱敏：仅观众</option><option value="full">脱敏：全部</option></select>
+            <select id="export-format" aria-label="导出格式"><option value="png">PNG长图</option><option value="md">Markdown</option><option value="json">JSON</option></select><button id="export-report" type="button">导出</button>
+          </div>
 <div id="period-controls" class="toolbar">
             <label>周期 <select id="report-period"><option value="day">日报</option><option value="week">周报</option><option value="month" selected>月报</option><option value="year">年报</option></select></label>
             <label>日期 <input type="date" id="report-date" autocomplete="off"></label>
@@ -253,7 +283,7 @@
             <label>时间范围 <select id="viewer-range" aria-label="画像时间范围"><option value="all">全部历史</option><option value="custom">指定日期</option></select></label>
             <span id="viewer-dates" class="viewer-dates" hidden><input type="date" id="viewer-from" autocomplete="off" aria-label="开始日期"> 至 <input type="date" id="viewer-to" autocomplete="off" aria-label="结束日期"></span>
           </div>
-          <small class="muted">联想限当前房间。跨房间仅按UID关联，缺失UID的同名记录逐场展示。</small>
+          <small class="muted">支持当前房间与全部房间按UID、昵称或历史曾用名联想及查询；全部房间按已知UID自动合并足迹，无UID记录按单房独立展示。</small>
         </article>
         <div id="viewer-result" aria-live="polite"></div>
       </section>
@@ -327,6 +357,14 @@
             <select id="export-mode" aria-label="导出保存方式">
               <option value="ask">每次导出弹出“另存为”窗口选择路径</option>
               <option value="fixed">直接保存到默认导出文件夹</option>
+            </select>
+          </label>
+          <label class="field-stack">
+            <span>默认导出隐私脱敏</span>
+            <select id="export-privacy-default" class="privacy-select" aria-label="默认导出隐私脱敏">
+              <option value="off">关闭（保留完整昵称、UID与房间号）</option>
+              <option value="audience">仅脱敏观众（保留主播与房间号，观众昵称与UID打码）</option>
+              <option value="full">全脱敏（连房间号、主播名与观众信息全部打码）</option>
             </select>
           </label>
           <div class="mono-box export-dir-box" id="export-dir-display">未设置默认导出目录（每次询问或使用系统下载目录）</div>
@@ -598,5 +636,22 @@
   <div id="room-group-manager-list" class="room-group-manager-list"></div>
   <div class="dialog-actions"><button type="button" class="primary" data-close="room-group-dialog">完成</button></div>
 </dialog>
+<dialog id="preset-dialog" class="preset-dialog" aria-labelledby="preset-dialog-title">
+  <div class="section-head">
+    <div><h2 id="preset-dialog-title">保存筛选预设</h2><p id="preset-dialog-desc" class="muted"></p></div>
+    <button type="button" class="icon-btn" data-close="preset-dialog" aria-label="关闭">×</button>
+  </div>
+  <form id="preset-form" autocomplete="off">
+    <label class="field-stack">
+      <span>预设名称</span>
+      <input id="preset-name" type="text" maxlength="24" required autocomplete="off" placeholder="例如：高能SC、舰长发言、某关键词">
+    </label>
+    <div class="dialog-actions">
+      <button type="button" class="subtle" data-close="preset-dialog">取消</button>
+      <button type="submit" class="primary">保存预设</button>
+    </div>
+  </form>
+</dialog>
+<div id="row-menu" class="row-menu" role="menu" aria-label="观众快捷操作" hidden></div>
 </body>
 </html>
