@@ -2148,7 +2148,7 @@ return {GUARD_WINDOW,guardOrder,guardCommands,guardIdentity,guardCompatible,guar
         const batchSize = 50;
         const protocolVersion = 2;
         const scriptVersion = '2.3.0';
-        const scriptBuild = '447b476';
+        const scriptBuild = 'u-b510717';
         const instanceId = 'tab-' + (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? crypto.randomUUID()
             : (Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 10)));

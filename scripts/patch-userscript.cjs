@@ -2,21 +2,27 @@
 
 const { readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const source = process.argv[2];
 if (!source) throw Error('Pass the v1.5.3 userscript path');
 let js = readFileSync(source, 'utf8').replace(/\r\n/g, '\n');
 const version=require('../package.json').version;
 if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid userscript release version');
-let scriptBuild = 'dev';
-try { scriptBuild = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: join(__dirname, '..'), encoding: 'utf8' }).trim() || 'dev'; } catch {}
-const bridge = readFileSync(join(__dirname, 'local-sync-userscript.js'), 'utf8')
-    .trimEnd()
+const rawBridge = readFileSync(join(__dirname, 'local-sync-userscript.js'), 'utf8').replace(/\r\n/g, '\n').trimEnd();
+const rawGuard = readFileSync(join(__dirname,'../server/guards.cjs'),'utf8').replace(/\r\n/g, '\n');
+const rawEvidence = readFileSync(join(__dirname,'../server/scene-evidence.cjs'),'utf8').replace(/\r\n/g, '\n');
+const scriptBuild = 'u-' + createHash('sha256')
+    .update(version).update('\0')
+    .update(rawBridge).update('\0')
+    .update(rawGuard).update('\0')
+    .update(rawEvidence)
+    .digest('hex').slice(0, 7);
+const bridge = rawBridge
     .replaceAll('__BLT_SCRIPT_VERSION__', version)
     .replaceAll('__BLT_SCRIPT_BUILD__', scriptBuild);
-const guardSource=readFileSync(join(__dirname,'../server/guards.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports=', 'return ');
+const guardSource=rawGuard.replace(/^'use strict';\s*/, '').replace('module.exports=', 'return ');
 const guardBridge='    const GuardMerge = (() => {\n'+guardSource+'\n    })();';
-const evidenceSource=readFileSync(join(__dirname,'../server/scene-evidence.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports =', 'return ');
+const evidenceSource=rawEvidence.replace(/^'use strict';\s*/, '').replace('module.exports =', 'return ');
 const evidenceBridge='    const SceneEvidence = (() => {\n'+evidenceSource+'\n    })();';
 function replace(before, after) {
     const index = js.indexOf(before);
