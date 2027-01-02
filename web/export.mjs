@@ -33,29 +33,90 @@ function durText(ms) {
 function cloneJson(v) {
   return JSON.parse(JSON.stringify(v));
 }
-export function applyPrivacy(m, privacy = 'off') {
+export function maskEventDetail(ev, privacy = 'off') {
+  const p = privacy === 'full' || privacy === 'audience' ? privacy : 'off';
+  if (!ev || typeof ev !== 'object' || p === 'off') return ev;
+  const out = { ...ev };
+  const grp = String(out.group || '').toLowerCase();
+  const type = String(out.type || '').toUpperCase();
+  const s = out.structured && typeof out.structured === 'object' ? out.structured : null;
+  if (grp === 'block' || type === 'ROOM_BLOCK_MSG') {
+    const cnt = Number(s?.count);
+    out.detail = Number.isInteger(cnt) && cnt > 0 ? `禁言${cnt}人` : '禁言事件已脱敏';
+    delete out.structured;
+    return out;
+  }
+  if (grp === 'lot' || type.startsWith('ANCHOR_LOT_')) {
+    const isAward = type === 'ANCHOR_LOT_AWARD' || String(out.title || '').includes('开奖');
+    const cnt = Number(s?.winnerCount || s?.awardNum);
+    if (isAward) {
+      out.detail = s && Number.isInteger(cnt) && cnt > 0 ? `天选开奖${cnt}人` : '天选开奖事件已脱敏';
+    } else {
+      out.detail = p === 'full' ? '天选事件已脱敏' : (s?.giftName ? `${s.giftName}${cnt > 0 ? ` · 共${cnt}份` : ''}` : '天选开始事件已脱敏');
+    }
+    delete out.structured;
+    return out;
+  }
+  if (grp === 'pk' || type.startsWith('PK_')) {
+    if (p === 'full') {
+      const suffix = s ? [s.outcome, s.scoreDiff != null ? `分差${s.scoreDiff}` : ''].filter(Boolean).join(' · ') : '';
+      out.detail = suffix ? `PK对手已脱敏 · ${suffix}` : 'PK对手已脱敏';
+      delete out.structured;
+    } else if (s) {
+      // audience mode preserves anchor/opponent info while removing raw structured payload
+      delete out.structured;
+    }
+    return out;
+  }
+  if (p === 'full' && (grp === 'title' || type === 'TITLE')) {
+    out.detail = '标题已脱敏';
+  }
+  delete out.structured;
+  return out;
+}
+function validateExportPayload(kind, data) {
+  if (!Object.hasOwn(labels, kind)) throw Error('不支持的导出报告类型');
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('导出数据结构无效');
+  if (Array.isArray(data.items) && !Array.isArray(data.people) && !Array.isArray(data.rows)) {
+    throw Error('当前为搜索候选列表，请先选择具体对象后再导出');
+  }
+  if (kind === 'viewer') {
+    if (!Array.isArray(data.people)) throw Error('当前为搜索候选列表，请先选择具体观众后再导出画像');
+  } else if (kind === 'compare') {
+    if (!Array.isArray(data.rows)) throw Error('对比报告数据尚未就绪');
+  } else if (kind === 'scene') {
+    if (!data.id || !data.room) throw Error('单场战报数据尚未就绪');
+  } else if (kind === 'period') {
+    if (data.partial) throw Error('周期报告数据尚未就绪');
+  }
+}
+export function applyPrivacy(m, privacy = 'off', options = {}) {
   const p = privacy === 'full' || privacy === 'audience' ? privacy : 'off';
   if (p === 'off') return m;
+  const hideFreeText = p === 'full' && Boolean(options.hideFreeText);
+  const keepBookmarks = p === 'full' && Boolean(options.keepBookmarks);
   const out = cloneJson(m);
   const roomMap = new Map();
+  const sceneMap = new Map();
   const maskRoomId = r => {
-    const key = String(r || '');
+    const key = String(r || '').trim();
     if (!key) return '';
+    if (key === '跨房') return key;
     if (!roomMap.has(key)) roomMap.set(key, '房间' + String.fromCharCode(65 + (roomMap.size % 26)) + (roomMap.size >= 26 ? roomMap.size : ''));
     return roomMap.get(key);
   };
   const maskSceneId = id => {
-    const s = String(id || '');
+    const s = String(id || '').trim();
     if (!s) return '';
-    const idx = s.indexOf(':');
-    if (idx > 0) return maskRoomId(s.slice(0, idx)) + s.slice(idx);
-    return s;
+    if (!sceneMap.has(s)) sceneMap.set(s, '场次' + (sceneMap.size + 1));
+    return sceneMap.get(s);
   };
   const maskPersonRow = r => {
     if (!r || typeof r !== 'object') return;
     if ('user' in r && r.user) r.user = maskName(r.user);
     if ('uid' in r && r.uid) r.uid = '***';
     if ('key' in r && typeof r.key === 'string' && /^(?:uid|name|room):/.test(r.key)) r.key = '***';
+    if (hideFreeText && 'text' in r && r.text) r.text = '（正文已隐藏）';
     if (p === 'full') {
       if ('room' in r && r.room) r.room = maskRoomId(r.room);
       if ('sceneId' in r && r.sceneId) r.sceneId = maskSceneId(r.sceneId);
@@ -70,14 +131,50 @@ export function applyPrivacy(m, privacy = 'off') {
     for (const k of ['speakerRank', 'payerRank', 'scHighlights', 'highlights', 'guardHighlights', 'scs']) {
       if (Array.isArray(x[k])) x[k].forEach(maskPersonRow);
     }
+    if (Array.isArray(x.events)) {
+      x.events = x.events.map(ev => maskEventDetail(ev, p));
+    }
     if (p === 'full') {
       if (x.room) x.room = maskRoomId(x.room);
       if (x.id) x.id = maskSceneId(x.id);
       if (Array.isArray(x.scenes)) x.scenes = x.scenes.map(maskSceneId);
       if (x.anchorName) x.anchorName = maskName(x.anchorName);
+      if (x.title) x.title = '场次标题已脱敏';
+      if (Array.isArray(x.titleHistory)) x.titleHistory = x.titleHistory.map(t => ({ ...t, title: '标题已脱敏' }));
       if (x.medal && x.medal.name) x.medal.name = '***';
       if (x.medal && x.medal.room) x.medal.room = maskRoomId(x.medal.room);
       if (Array.isArray(x.footprints)) x.footprints.forEach(f => { if (f && f.room) f.room = maskRoomId(f.room); });
+      if (!keepBookmarks) {
+        if (Array.isArray(x.bookmarks)) x.bookmarks = [];
+        if ('note' in x) x.note = '';
+      }
+    }
+  };
+  // Recursive safety net for any nested structured fields across the entire payload.
+  const scrubRecursive = (node, parentKey = '') => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) scrubRecursive(item, parentKey);
+      return;
+    }
+    if ('uid' in node && node.uid && node.uid !== '***') node.uid = '***';
+    if ('user' in node && typeof node.user === 'string' && node.user && !/^匿名观众$|^\*$|\*\*\*/.test(node.user)) {
+      node.user = maskName(node.user);
+    }
+    if (p === 'full') {
+      if ('room' in node && typeof node.room === 'string' && node.room && !/^房间[A-Z]\d*$|^跨房$/.test(node.room)) {
+        node.room = maskRoomId(node.room);
+      }
+      if ('sceneId' in node && typeof node.sceneId === 'string' && node.sceneId && !/^场次\d+$/.test(node.sceneId)) {
+        node.sceneId = maskSceneId(node.sceneId);
+      }
+      if ('anchorName' in node && typeof node.anchorName === 'string' && node.anchorName && !/^\*$|\*\*\*/.test(node.anchorName)) {
+        node.anchorName = maskName(node.anchorName);
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'notes' || k === 'version' || k === 'exportedAt' || k === 'privacy') continue;
+      if (v && typeof v === 'object') scrubRecursive(v, k);
     }
   };
   if (p === 'full') {
@@ -94,11 +191,15 @@ export function applyPrivacy(m, privacy = 'off') {
         if (pair.b) pair.b = maskRoomId(pair.b);
       });
     }
+    scrubRecursive(d);
   }
   out.privacy = p;
+  out.privacyOptions = { hideFreeText, keepBookmarks };
   out.notes = [
     ...(out.notes || []),
-    p === 'full' ? '已启用全隐私脱敏（房间号、主播名及观众昵称与UID均已打码）。' : '已启用隐私脱敏（观众昵称与UID已打码）。'
+    p === 'full'
+      ? ('已启用全部脱敏（房间号、主播名、场次ID、PK对手及观众昵称与UID均已打码，禁言/中奖名单已隐去身份，自定义书签与备注默认隐藏' + (hideFreeText ? '，SC正文已隐藏' : '；注意：SC正文等自由输入内容未自动匿名，如需隐藏可勾选隐藏正文') + '）。')
+      : '已启用仅观众脱敏（观众昵称与UID已打码，禁言/中奖名单已隐去身份；保留主播与房间信息；注意：弹幕/SC正文、自定义书签与备注为自由文本，可能包含个人信息）。'
   ];
   return out;
 }
@@ -123,14 +224,33 @@ const caption = (x) =>
       : '房间' + x.room;
 const entries = (d) => d.rows || d.people || [d];
 const name = (x) => x.word || x.user || x.name || x.uid || x.key;
-const notes = [
+const baseNotes = [
   '北京时间，区间左闭右开。金额为归档人民币面值。',
   '发言人数含昵称估计。互动率为发言人数除以在线峰值，缺失显示—。',
-  '画像内容榜最多分析最近20,000条发言。',
+  '在线峰值/高能峰值/看过峰值自v2.3.0起按分钟最大观测值归档，历史早期场次仍以原已保存分钟采样为准。',
 ];
+function buildNotes(kind, data) {
+  const list = [...baseNotes];
+  if (kind === 'scene' && data) {
+    const total = Number(data.chatTotal ?? data.chats) || 0;
+    const sampled = Number(data.chatSampleSize ?? total) || 0;
+    if (data.wordSampled && total > sampled) {
+      list.push(`本场热词与表情榜采用采样统计：已分析最近${format(sampled)}/${format(total)}条弹幕（其余KPI为全量统计）。`);
+    } else if (total > 0) {
+      list.push(`本场热词与表情榜已完整分析全部${format(total)}条弹幕。`);
+    }
+  } else if (kind === 'viewer' && Array.isArray(data?.people)) {
+    const anySampled = data.people.some(p => p.contentSampled);
+    list.push(anySampled ? '画像内容榜受20,000条上限采样限制，其余场次与金额指标为全量统计。' : '画像内容榜已覆盖当前范围内全部发言（单人上限20,000条）。');
+  } else {
+    list.push('画像内容榜最多分析最近20,000条发言。');
+  }
+  return list;
+}
 export function model(kind, room, data, options = {}) {
+  validateExportPayload(kind, data);
   const m = {
-    version: '2.2.0',
+    version: '2.3.0',
     exportedAt: new Date().toISOString(),
     scope: {
       kind,
@@ -142,10 +262,10 @@ export function model(kind, room, data, options = {}) {
       to: data.effectiveTo ?? data.to,
       viewerScope: data.scope,
     },
-    notes,
+    notes: buildNotes(kind, data),
     data,
   };
-  return applyPrivacy(m, options.privacy || 'off');
+  return applyPrivacy(m, options.privacy || 'off', options);
 }
 function title(m) {
   const anchor = m.scope.kind === 'scene' && m.data?.anchorName ? m.data.anchorName + ' · ' : '';
@@ -230,7 +350,7 @@ export function markdown(m) {
       ['房间A', '房间B', '共同UID'],
       m.data.pairs.map((x) => [x.a, x.b, x.count]),
     );
-  return [...lines, '## 统计口径', ...(m.notes || notes)].join('\n\n').replace(/\|\n\n\|/g, '|\n|');
+  return [...lines, '## 统计口径', ...(m.notes || baseNotes)].join('\n\n').replace(/\|\n\n\|/g, '|\n|');
 }
 function shortAxisLabel(raw, period) {
   const s = String(raw || '');
@@ -481,7 +601,7 @@ export async function png(m) {
     text('仅展示前12项，完整数据见JSON', 36, y);
     y += 36;
   }
-  for (const line of (m.notes || notes)) {
+  for (const line of (m.notes || baseNotes)) {
     text(line, 36, y, 14, 'muted');
     y += 25;
   }

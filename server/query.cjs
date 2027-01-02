@@ -22,18 +22,20 @@ function maskDisplayName(raw) {
     if (chars.length === 2) return chars[0] + '*';
     return chars[0] + '***' + chars[chars.length - 1];
 }
-function csvValues(row, chat, privacy = 'off') {
+function csvValues(row, chat, privacy = 'off', options = {}) {
     const p = privacy === 'full' || privacy === 'audience' ? privacy : 'off';
+    const hideText = p === 'full' && Boolean(options.hideText);
     const roomVal = p === 'full' ? '***' : row.room;
     const userVal = p !== 'off' ? maskDisplayName(row.user) : row.user;
     const uidVal = p !== 'off' ? (row.uid ? '***' : '') : row.uid;
     const medalVal = p === 'full' && row.medalName && row.medalLevel > 0 ? '*** Lv' + row.medalLevel : medal(row);
+    const textVal = hideText && (chat || row.kind === 'sc') ? '（正文已隐藏）' : row.text;
     if (chat) return [roomVal, new Date(row.time).toISOString(), userVal, uidVal,
-        guardNames[row.guardLevel] || '普通', level(row), medalVal, row.text, (row.emojis || []).map(e => cleanName(e.name || e.rawName)).join(' ')];
+        guardNames[row.guardLevel] || '普通', level(row), medalVal, textVal, (row.emojis || []).map(e => cleanName(e.name || e.rawName)).join(' ')];
     const recordType = row.kind === 'guard' ? '大航海·' + (row.text || guardNames[row.guardLevel] || '舰长')
         : row.kind === 'sc' ? 'SC' : row.coinType === 'silver' ? '免费礼物' : '礼物';
     return [roomVal, new Date(row.time).toISOString(), recordType, userVal, uidVal,
-        level(row), medalVal, row.text, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
+        level(row), medalVal, textVal, row.kind === 'sc' ? 1 : row.quantity || 1, row.price, row.possibleDuplicate ? '疑似重复' : ''];
 }
 
 const { emojiKey, cleanName, cleanId, normalize, fullEmojiName } = require('./emojis.cjs');
@@ -527,12 +529,13 @@ class Queries {
 async function exportPages(reader,table,params,response){
  const chat=table==='chats',p=new URLSearchParams(params);
  const privacy=p.get('privacy')||'off';
- for(const k of ['liveWindow','before','beforeKey','after','afterKey','privacy'])p.delete(k);
+ const hideText=p.get('hideText')==='1';
+ for(const k of ['liveWindow','before','beforeKey','after','afterKey','privacy','hideText'])p.delete(k);
  p.set('order','asc');p.set('limit','1000');
  response.write('\uFEFF'+(chat?chatColumns:recordColumns).map(cell).join(',')+'\r\n');
  while(!response.destroyed){
   const {items,next}=await reader.run(table,p);
-  const block=items.map(row=>csvValues(row,chat,privacy).map(cell).join(',')+'\r\n').join('');
+  const block=items.map(row=>csvValues(row,chat,privacy,{hideText}).map(cell).join(',')+'\r\n').join('');
   if(response.destroyed)return;
   if(block&&!response.write(block)){
     const controller=new AbortController(),options={signal:controller.signal};

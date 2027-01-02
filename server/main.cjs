@@ -20,6 +20,42 @@ const { RoomManager } = require('./collector.cjs');
 const {Autostart}=require('./autostart.cjs');
 const { Queries } = require('./query.cjs');
 const { version: VERSION } = require('../package.json');
+const USERSCRIPT_RELEASE_URL = 'https://github.com/Madeline931/BilibiliLiveToolbox/releases/latest/download/bilibili-live-toolbox.user.js';
+
+function resolveServerCommit() {
+    if (typeof BLT_GIT_COMMIT !== 'undefined' && BLT_GIT_COMMIT) return String(BLT_GIT_COMMIT).slice(0, 16);
+    if (process.env.TOOLBOX_GIT_COMMIT) return String(process.env.TOOLBOX_GIT_COMMIT).trim().slice(0, 16);
+    try {
+        const gitDir = join(__dirname, '..', '.git');
+        const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim();
+        if (head.startsWith('ref:')) {
+            const refPath = join(gitDir, head.slice(4).trim());
+            if (existsSync(refPath)) return readFileSync(refPath, 'utf8').trim().slice(0, 7);
+        } else if (/^[a-f0-9]{7,40}$/i.test(head)) {
+            return head.slice(0, 7);
+        }
+    } catch {}
+    return 'dev';
+}
+const SERVER_COMMIT = resolveServerCommit();
+const BUILD_TIME = typeof BLT_BUILD_TIME !== 'undefined' && BLT_BUILD_TIME ? String(BLT_BUILD_TIME) : '';
+
+function readBundledUserscript() {
+    if (isSea()) {
+        try { return getAsset('bilibili-live-toolbox.user.js', 'utf8'); } catch {}
+    }
+    const candidates = [
+        process.env.TOOLBOX_APP_EXE ? join(dirname(process.env.TOOLBOX_APP_EXE), 'bilibili-live-toolbox.user.js') : '',
+        join(dirname(process.execPath), 'bilibili-live-toolbox.user.js'),
+        join(__dirname, '..', 'bilibili-live-toolbox.user.js')
+    ].filter(Boolean);
+    for (const file of candidates) {
+        try {
+            if (existsSync(file) && lstatSync(file).isFile()) return readFileSync(file, 'utf8');
+        } catch {}
+    }
+    return '';
+}
 
 const assets = Object.freeze({
     '/': ['index.html', 'text/html; charset=utf-8'],
@@ -90,6 +126,93 @@ function createApp(options = {}) {
     const revision = archive.change;
     const bootRevision = randomBytes(12).toString('hex');
     let lastSync = 0;
+    const SCRIPT_TTL_MS = 120000;
+    const scriptInstances = new Map();
+    const cleanMeta = (v, max = 64) => String(v ?? '').replace(/[\r\n\0]/g, '').trim().slice(0, max);
+    const pruneScriptInstances = (now = Date.now()) => {
+        for (const [k, v] of scriptInstances) {
+            if (now - v.lastSeen > SCRIPT_TTL_MS) scriptInstances.delete(k);
+        }
+    };
+    const recordScriptInstance = (req, queryOrBody = {}, fallbackClient = '') => {
+        const now = Date.now();
+        pruneScriptInstances(now);
+        const h = req?.headers || {};
+        const q = queryOrBody instanceof URLSearchParams
+            ? key => queryOrBody.get(key)
+            : key => queryOrBody?.[key];
+        const clientId = cleanMeta(h['x-toolbox-client-id'] || q('clientId') || fallbackClient || 'legacy', 80);
+        const instanceId = cleanMeta(h['x-toolbox-instance-id'] || q('instanceId') || 'legacy', 80);
+        const rawRoom = cleanMeta(h['x-toolbox-room-id'] || q('roomId') || '', 24);
+        const roomIdVal = roomId(rawRoom) ? archive.canonical(roomId(rawRoom)) : '';
+        const scriptVersion = cleanMeta(h['x-toolbox-script-version'] || q('scriptVersion') || '', 32);
+        const scriptBuild = cleanMeta(h['x-toolbox-script-build'] || q('scriptBuild') || '', 32);
+        const protoRaw = Number(q('protocolVersion'));
+        const protocolVersion = Number.isInteger(protoRaw) && protoRaw > 0 ? protoRaw : (scriptVersion ? SE.PROTOCOL_VERSION : 1);
+        const key = clientId + ':' + instanceId;
+        const prev = scriptInstances.get(key);
+        let syncSummary = prev?.syncSummary || null;
+        if (queryOrBody && typeof queryOrBody === 'object' && !(queryOrBody instanceof URLSearchParams) && queryOrBody.syncSummary && typeof queryOrBody.syncSummary === 'object') {
+            const s = queryOrBody.syncSummary;
+            syncSummary = {
+                pending: Math.max(0, Number(s.pending) || 0),
+                rejected: Math.max(0, Number(s.rejected) || 0),
+                quarantinedDeletions: Math.max(0, Number(s.quarantinedDeletions) || 0),
+                recoveryPending: Math.max(0, Number(s.recoveryPending) || 0),
+                lastError: cleanMeta(s.lastError || '', 160),
+                updatedAt: now
+            };
+        } else if (h['x-toolbox-sync-summary']) {
+            try {
+                const s = JSON.parse(decodeURIComponent(String(h['x-toolbox-sync-summary'])));
+                if (s && typeof s === 'object') {
+                    syncSummary = {
+                        pending: Math.max(0, Number(s.pending) || 0),
+                        rejected: Math.max(0, Number(s.rejected) || 0),
+                        quarantinedDeletions: Math.max(0, Number(s.quarantinedDeletions) || 0),
+                        recoveryPending: Math.max(0, Number(s.recoveryPending) || 0),
+                        lastError: cleanMeta(s.lastError || '', 160),
+                        updatedAt: now
+                    };
+                }
+            } catch {}
+        } else if (queryOrBody instanceof URLSearchParams && (q('syncRejected') != null || q('syncQuarantined') != null || q('syncPending') != null)) {
+            syncSummary = {
+                pending: Math.max(0, Number(q('syncPending')) || 0),
+                rejected: Math.max(0, Number(q('syncRejected')) || 0),
+                quarantinedDeletions: Math.max(0, Number(q('syncQuarantined')) || 0),
+                recoveryPending: Math.max(0, Number(q('syncRecovery')) || 0),
+                lastError: cleanMeta(q('syncLastError') || '', 160),
+                updatedAt: now
+            };
+        }
+        if (scriptInstances.size >= 64 && !scriptInstances.has(key)) {
+            const oldestKey = [...scriptInstances.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen)[0]?.[0];
+            if (oldestKey) scriptInstances.delete(oldestKey);
+        }
+        scriptInstances.set(key, {
+            clientId,
+            instanceId,
+            roomId: roomIdVal || prev?.roomId || '',
+            scriptVersion: scriptVersion || prev?.scriptVersion || '',
+            scriptBuild: scriptBuild || prev?.scriptBuild || '',
+            protocolVersion,
+            lastSeen: now,
+            syncSummary
+        });
+    };
+    const listScriptInstances = (now = Date.now()) => {
+        pruneScriptInstances(now);
+        return [...scriptInstances.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+    };
+    const buildInfo = () => ({
+        version: VERSION,
+        serverCommit: SERVER_COMMIT,
+        desktopCommit: cleanMeta(process.env.TOOLBOX_DESKTOP_COMMIT || '', 16) || SERVER_COMMIT,
+        buildTime: BUILD_TIME,
+        protocolVersion: SE.PROTOCOL_VERSION,
+        userscriptUpdateUrl: USERSCRIPT_RELEASE_URL
+    });
     const dirty = new Map();
     const change = (type, room = '', scenes = []) => {
         if (!dirty.has(type)) dirty.set(type, { rooms: new Set(), scenes: new Set() });
@@ -247,11 +370,22 @@ function createApp(options = {}) {
             if (!allowNull && (!local || !sync || !externalOrigin(origin))) throw errorOf('来源未获授权', 403);
             res.setHeader('Access-Control-Allow-Origin', allowNull ? 'null' : origin);
             res.setHeader('Vary', 'Origin');
-            res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Toolbox-Token');
+            res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Toolbox-Token, X-Toolbox-Client-Id, X-Toolbox-Instance-Id, X-Toolbox-Script-Version, X-Toolbox-Script-Build, X-Toolbox-Room-Id, X-Toolbox-Sync-Summary');
             res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
             if (method === 'OPTIONS') { res.writeHead(204).end(); return; }
         }
-        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: VERSION });
+        if (method === 'GET' && path === '/api/health') return reply(res, { ready: true, app: 'bilibili-live-toolbox', version: VERSION, commit: SERVER_COMMIT });
+        if (method === 'GET' && path === '/local/bilibili-live-toolbox.user.js') {
+            if (!local) throw errorOf('仅限本机访问', 403);
+            if (!matchToken(req.headers['x-toolbox-token']) && !matchToken(url.searchParams.get('token'))) throw errorOf('请输入有效的本地配对 Token', 401);
+            const js = readBundledUserscript();
+            if (!js) throw errorOf('未找到本地配套脚本文件', 404);
+            const headers = { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' };
+            if (url.searchParams.get('download') === '1') headers['Content-Disposition'] = 'attachment; filename="bilibili-live-toolbox.user.js"';
+            res.writeHead(200, headers);
+            res.end(js);
+            return;
+        }
         if (method === 'GET' && Object.hasOwn(assets, path)) {
             const [file, type] = assets[path];
             let contents = isSea() ? getAsset(file, 'utf8') : readFileSync(join(__dirname, '..', 'web', file), 'utf8');
@@ -261,7 +395,7 @@ function createApp(options = {}) {
             return;
         }
         if (!local && path==='/api/autostart')throw errorOf('开机自启仅限本机',403);
-        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || path === '/api/notifications' || path.startsWith('/api/notifications/') || path === '/api/desktop-prefs' || path === '/api/ui-focus' || path === '/api/hud-state' || path === '/api/check-update' || path === '/api/tray-summary' || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('仅限本机访问',403);
+        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || path === '/api/notifications' || path.startsWith('/api/notifications/') || path === '/api/desktop-prefs' || path === '/api/ui-focus' || path === '/api/hud-state' || path === '/api/check-update' || path === '/api/tray-summary' || path === '/api/userscript' || path === '/api/version-status' || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('仅限本机访问',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
@@ -352,13 +486,20 @@ if(path==='/api/storage'){
             publishDeletion(result.room);
             return reply(res,result);
         }
-        if (method === 'GET' && path === '/api/sync/status') return reply(res, {
-            online: true, lastSync, revision: archive.change, initialRevision: revision,
-            sceneRevision: archive.maxSceneRevision(),
-            boot: bootRevision, version: VERSION,
-            protocolVersion: SE.PROTOCOL_VERSION,
-            capabilities: { sceneCursor: true, evidenceModel: true, batchDiagnostics: true }
-        });
+        if (method === 'GET' && path === '/api/sync/status') {
+            if (sync && (req.headers['x-toolbox-client-id'] || req.headers['x-toolbox-script-version'] || url.searchParams.has('clientId') || url.searchParams.has('scriptVersion') || req.headers.origin)) {
+                recordScriptInstance(req, url.searchParams);
+            }
+            return reply(res, {
+                online: true, lastSync, revision: archive.change, initialRevision: revision,
+                sceneRevision: archive.maxSceneRevision(),
+                boot: bootRevision, version: VERSION,
+                commit: SERVER_COMMIT,
+                buildTime: BUILD_TIME,
+                protocolVersion: SE.PROTOCOL_VERSION,
+                capabilities: { sceneCursor: true, evidenceModel: true, batchDiagnostics: true }
+            });
+        }
         if (method === 'GET' && path === '/api/sync/pull') {
             const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
             const tables = url.searchParams.get('tables') || '';
@@ -368,6 +509,7 @@ if(path==='/api/storage'){
         }
         if (method === 'POST' && path === '/api/sync/push') {
             const item = await body(req);
+            if (sync) recordScriptInstance(req, item, item.client || '');
             if (!local && Array.isArray(item.deletions) && item.deletions.length) throw errorOf('同步删除仅限本机配对脚本', 403);
             const result = archive.push(item);
             if (result.changedCounts.deletions) {
@@ -583,6 +725,38 @@ if(path==='/api/storage'){
             try { return reply(res, await checkLatestRelease(VERSION, { fetch: options.updateFetch })); }
             catch (e) { throw errorOf(e.message, 502); }
         }
+        if (path === '/api/version-status' && method === 'GET') {
+            if (!local) throw errorOf('仅限本机', 403);
+            return reply(res, {
+                ...buildInfo(),
+                lastSync,
+                scriptClients: listScriptInstances(),
+                localInstallUrl: `http://127.0.0.1:${port || 18765}/local/bilibili-live-toolbox.user.js?token=${token}`,
+                localDownloadUrl: `http://127.0.0.1:${port || 18765}/local/bilibili-live-toolbox.user.js?download=1&token=${token}`
+            });
+        }
+        if (path === '/api/userscript' && method === 'GET') {
+            if (!local) throw errorOf('仅限本机', 403);
+            const js = readBundledUserscript();
+            if (!js) throw errorOf('未找到本地配套脚本文件', 404);
+            res.writeHead(200, {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Content-Disposition': 'attachment; filename="bilibili-live-toolbox.user.js"',
+                'Cache-Control': 'no-store'
+            });
+            res.end(js);
+            return;
+        }
+        if (path === '/api/resolve-room' && method === 'GET') {
+            const raw = url.searchParams.get('room') || '';
+            const info = archive.resolveRoom(raw);
+            if (!info.entered) throw errorOf('房间号无效', 400);
+            return reply(res, info);
+        }
+        if (path === '/api/analysis-progress' && method === 'GET') {
+            const jobId = url.searchParams.get('jobId') || '';
+            return reply(res, reader.getProgress(jobId) || { scanned: 0, total: 0, done: false });
+        }
         if (path === '/api/tray-summary' && method === 'GET') {
             if (!local) throw errorOf('仅限本机', 403);
             const list = rooms.statuses(true);
@@ -594,7 +768,7 @@ if(path==='/api/storage'){
             });
         }
         if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
-            rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
+            rooms: rooms.statuses(), archiveRooms: archive.rooms(), roomAliases: archive.roomAliases(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
             lastSync, local, preview:!!options.preview, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null,
             exportPrefs: local ? exporter.status() : null,
             splash: local ? splasher.status() : null,
@@ -602,6 +776,9 @@ if(path==='/api/storage'){
             desktopPrefs: local ? desktopPrefs.status() : null,
             desktopShell: Boolean(local && (process.env.TOOLBOX_APP_EXE || process.argv.includes('--parent-pid'))),
             version: VERSION,
+            buildInfo: buildInfo(),
+            scriptClients: local ? listScriptInstances() : [],
+            localUserscriptUrl: local ? `http://127.0.0.1:${port || 18765}/local/bilibili-live-toolbox.user.js?token=${token}` : '',
             ...(local?{autostart:await autostartStatus()}: {})
         });
         if (method === 'GET' && path === '/api/network') return reply(res, network());
@@ -616,7 +793,7 @@ if(path==='/api/storage'){
             change('rooms');
             return reply(res,{anchorHistory});
         }
-        if (method === 'GET' && path === '/api/rooms') return reply(res, { rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history() });
+        if (method === 'GET' && path === '/api/rooms') return reply(res, { rooms: rooms.statuses(), archiveRooms: archive.rooms(), roomAliases: archive.roomAliases(), anchorHistory:archive.history() });
         if (method === 'POST' && path === '/api/rooms') {
             const item = await body(req);
             if (!roomId(item.room)) throw errorOf('请输入有效的数字房间号');
@@ -681,7 +858,7 @@ if(method==='GET'&&path==='/api/live-wall'){
  const args=new URLSearchParams();
  for(const x of list)if(x.live&&x.sceneId)args.append(x.room,x.sceneId);
  const totals=args.size?await runRead('wall',args):{};
- return reply(res,{rooms:list.map(({room,live,title,anchorName,cover,startedAt,metrics,phase,groupName,pinned,sortOrder,notifyMuted})=>({room,live,title,anchorName,cover:cover||'',startedAt,metrics,phase,groupName:groupName||'',pinned:Boolean(pinned),sortOrder:Number(sortOrder||0),notifyMuted:Boolean(notifyMuted),...totals[room]}))});
+ return reply(res,{rooms:list.map(({room,entered,live,sceneId,title,anchorName,cover,startedAt,metrics,phase,groupName,pinned,sortOrder,notifyMuted})=>({room,entered:entered||room,live,sceneId:sceneId||'',title,anchorName,cover:cover||'',startedAt,metrics,phase,groupName:groupName||'',pinned:Boolean(pinned),sortOrder:Number(sortOrder||0),notifyMuted:Boolean(notifyMuted),...totals[room]}))});
 }
 if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room ? archive.scenes(archive.canonical(room)) : [] });
         if(method==='GET'&&['/api/term-suggest','/api/term-trend','/api/replay','/api/replay-bin-context','/api/replay-terms','/api/scene-report','/api/calendar','/api/period','/api/viewer','/api/compare','/api/compare-rooms','/api/viewer-suggest'].includes(path))return reply(res,await runRead(path.slice(5),params));

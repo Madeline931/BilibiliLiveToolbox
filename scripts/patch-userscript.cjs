@@ -2,10 +2,18 @@
 
 const { readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { execFileSync } = require('node:child_process');
 const source = process.argv[2];
 if (!source) throw Error('Pass the v1.5.3 userscript path');
 let js = readFileSync(source, 'utf8').replace(/\r\n/g, '\n');
-const bridge = readFileSync(join(__dirname, 'local-sync-userscript.js'), 'utf8').trimEnd();
+const version=require('../package.json').version;
+if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid userscript release version');
+let scriptBuild = 'dev';
+try { scriptBuild = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: join(__dirname, '..'), encoding: 'utf8' }).trim() || 'dev'; } catch {}
+const bridge = readFileSync(join(__dirname, 'local-sync-userscript.js'), 'utf8')
+    .trimEnd()
+    .replaceAll('__BLT_SCRIPT_VERSION__', version)
+    .replaceAll('__BLT_SCRIPT_BUILD__', scriptBuild);
 const guardSource=readFileSync(join(__dirname,'../server/guards.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports=', 'return ');
 const guardBridge='    const GuardMerge = (() => {\n'+guardSource+'\n    })();';
 const evidenceSource=readFileSync(join(__dirname,'../server/scene-evidence.cjs'),'utf8').replace(/^'use strict';\s*/, '').replace('module.exports =', 'return ');
@@ -15,9 +23,8 @@ function replace(before, after) {
     if (index === -1 || js.indexOf(before, index + 1) !== -1) throw Error('Userscript anchor not unique: ' + before.slice(0, 100));
     js = js.slice(0, index) + after + js.slice(index + before.length);
 }
-const version=require('../package.json').version;
-if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('Invalid userscript release version');
-replace('// @version      1.5.3', '// @version      ' + version);
+const USERSCRIPT_RELEASE_URL = 'https://github.com/Madeline931/BilibiliLiveToolbox/releases/latest/download/bilibili-live-toolbox.user.js';
+replace('// @version      1.5.3', '// @version      ' + version + '\n// @updateURL    ' + USERSCRIPT_RELEASE_URL + '\n// @downloadURL  ' + USERSCRIPT_RELEASE_URL);
 replace('// @grant        GM_addStyle', '// @grant        GM_addStyle\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// @connect      localhost');
 
 replace('    const LiveArchive = (() => {', guardBridge + '\n\n' + bridge + '\n\n' + evidenceBridge + '\n\n    const LiveArchive = (() => {');
@@ -115,6 +122,8 @@ const style = [
     '@keyframes sync-pulse { 50%{opacity:.45;box-shadow:0 0 0 3px var(--ok-soft);} }',
     '.desktop-sync .btn-primary { color:#17142a; }',
     '.desktop-sync .card-sub { margin-top:8px; color:var(--text-2); overflow-wrap:anywhere; }',
+    '.desktop-sync-stats { margin-top:5px; font-size:11px; color:var(--text-2); opacity:.92; }',
+    '.desktop-sync-err { margin-top:4px; padding:4px 7px; border-radius:8px; font-size:11px; color:#d97706; background:rgba(217,119,6,.12); overflow-wrap:anywhere; }',
     '.desktop-sync-actions { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }',
     '.desktop-sync progress { width:100%; height:6px; border:0; border-radius:9px; overflow:hidden; background:var(--glass-strong); }',
     '.desktop-sync progress::-webkit-progress-bar { background:var(--glass-strong); }',

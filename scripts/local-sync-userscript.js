@@ -1,9 +1,15 @@
     const LocalSyncModule = (() => {
         const pairingKey = 'toolbox.desktopPairing';
+        const syncDiagKey = 'toolbox.desktopSyncDiag';
         const outbox = 'desktopOutbox';
         const syncMeta = 'desktopSyncMeta';
         const batchSize = 50;
         const protocolVersion = 2;
+        const scriptVersion = '__BLT_SCRIPT_VERSION__';
+        const scriptBuild = '__BLT_SCRIPT_BUILD__';
+        const instanceId = 'tab-' + (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : (Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 10)));
         const stores = ['scenes', 'chats', 'records'];
         const entries = [
             ...Object.entries(CONFIG_SCHEMA).map(([key, meta]) => ({
@@ -17,11 +23,83 @@
         ];
         const targets = new Map(entries.map(row => [row.key, row]));
         const listeners = new Set();
-        const state = { text: '等待配对', sent: 0, errors: 0, migrating: false };
+        const state = { text: '等待配对', sent: 0, errors: 0, pending: 0, quarantinedDeletions: 0, recoveryPending: 0, lastError: '', migrating: false };
         let timer, scheduledAt = 0, working = false, running = false, delay = 1500, retryAt = 0;
         let revision = 0, boot = '', identity = '';
         let ignoreWatcher = false;
         let syncEpoch = 0, activeAbort = null;
+        const currentRoomId = () => {
+            try { return typeof getLiveRoomId === 'function' ? String(getLiveRoomId() || '') : ''; }
+            catch { return ''; }
+        };
+        function readDiag() {
+            const raw = gmGet(syncDiagKey, null);
+            return raw && typeof raw === 'object'
+                ? { tabs: raw.tabs && typeof raw.tabs === 'object' ? { ...raw.tabs } : {}, recentErrors: Array.isArray(raw.recentErrors) ? [...raw.recentErrors] : [] }
+                : { tabs: {}, recentErrors: [] };
+        }
+        function persistDiag(mutator) {
+            try {
+                const now = Date.now();
+                const diag = readDiag();
+                for (const [tid, info] of Object.entries(diag.tabs)) {
+                    if (!info || now - (info.updatedAt || 0) > 86400000) delete diag.tabs[tid];
+                }
+                mutator(diag, now);
+                if (diag.recentErrors.length > 20) diag.recentErrors = diag.recentErrors.slice(-20);
+                gmSet(syncDiagKey, diag);
+                return diag;
+            } catch {
+                return { tabs: {}, recentErrors: [] };
+            }
+        }
+        function recordSyncErrors(items, fallbackTable = '') {
+            if (!Array.isArray(items) || !items.length) return;
+            let latestMsg = '';
+            persistDiag((diag, now) => {
+                for (const item of items) {
+                    const table = String(item?.table || fallbackTable || 'unknown');
+                    const key = String(item?.key || '').slice(0, 80);
+                    const reason = String(item?.reason || 'rejected').slice(0, 120);
+                    latestMsg = `${table}:${reason}`;
+                    diag.recentErrors.push({ at: now, instanceId, roomId: currentRoomId(), table, key, reason });
+                }
+                const prevTab = diag.tabs[instanceId] || { sent: 0, rejected: 0 };
+                diag.tabs[instanceId] = {
+                    ...prevTab,
+                    sent: state.sent,
+                    rejected: (prevTab.rejected || 0) + items.length,
+                    quarantinedDeletions: state.quarantinedDeletions,
+                    pending: state.pending,
+                    recoveryPending: state.recoveryPending,
+                    updatedAt: now
+                };
+            });
+            if (latestMsg) show({ lastError: latestMsg });
+        }
+        function syncTabCounters(patch = {}) {
+            persistDiag((diag, now) => {
+                const prevTab = diag.tabs[instanceId] || { sent: 0, rejected: 0 };
+                diag.tabs[instanceId] = {
+                    ...prevTab,
+                    sent: patch.sent ?? state.sent,
+                    rejected: patch.rejected ?? prevTab.rejected ?? state.errors,
+                    quarantinedDeletions: patch.quarantinedDeletions ?? state.quarantinedDeletions,
+                    pending: patch.pending ?? state.pending,
+                    recoveryPending: patch.recoveryPending ?? state.recoveryPending,
+                    updatedAt: now
+                };
+            });
+        }
+        function buildSyncSummary() {
+            return {
+                pending: state.pending || 0,
+                rejected: state.errors || 0,
+                quarantinedDeletions: state.quarantinedDeletions || 0,
+                recoveryPending: state.recoveryPending || 0,
+                lastError: String(state.lastError || '').slice(0, 120)
+            };
+        }
         const draftKey = entry => 'toolbox.desktopDraft.' + entry.key;
         const remoteKey = entry => 'toolbox.desktopRemote.' + entry.key;
         const pair = () => gmGet(pairingKey, null);
@@ -56,12 +134,33 @@
                     finish(Error('桌面端连接超时（脚本管理器未返回响应），请确认桌面端已运行且已放行127.0.0.1'));
                 }, 8000);
                 try {
+                    const summary = buildSyncSummary();
+                    const reqHeaders = {
+                        'X-Toolbox-Token': connection.token,
+                        'Content-Type': 'application/json',
+                        'X-Toolbox-Client-Id': client(),
+                        'X-Toolbox-Instance-Id': instanceId,
+                        'X-Toolbox-Script-Version': scriptVersion.startsWith('__BLT_') ? '2.3.0' : scriptVersion,
+                        'X-Toolbox-Script-Build': scriptBuild.startsWith('__BLT_') ? 'dev' : scriptBuild,
+                        'X-Toolbox-Room-Id': currentRoomId(),
+                        'X-Toolbox-Sync-Summary': encodeURIComponent(JSON.stringify(summary))
+                    };
                     handle = GM_xmlhttpRequest({
                         method: payload === undefined ? 'GET' : 'POST',
                         url: 'http://127.0.0.1:' + connection.port + '/api/sync/' + path,
-                        headers: { 'X-Toolbox-Token': connection.token, 'Content-Type': 'application/json' },
+                        headers: reqHeaders,
                         anonymous: true, timeout: 5000,
-                        data: payload === undefined ? undefined : JSON.stringify({ ...payload, client: 'scriptcat', protocolVersion }),
+                        data: payload === undefined ? undefined : JSON.stringify({
+                            ...payload,
+                            client: 'scriptcat',
+                            clientId: client(),
+                            instanceId,
+                            roomId: currentRoomId(),
+                            scriptVersion: scriptVersion.startsWith('__BLT_') ? '2.3.0' : scriptVersion,
+                            scriptBuild: scriptBuild.startsWith('__BLT_') ? 'dev' : scriptBuild,
+                            syncSummary: summary,
+                            protocolVersion
+                        }),
                         onload: response => {
                             if (response.status === 401) { finish(Error('配对 Token 无效')); return; }
                             if (response.status === 403) { finish(Error('本地同步来源被拒绝（403），请升级桌面端与脚本')); return; }
@@ -205,19 +304,124 @@
             tx.objectStore(outbox).put({table:'deletions',key:t.id,stamp:Date.now(),nonce:crypto.randomUUID(),row:t});
             return t;
         }
-        async function sendPendingDeletions(connection){
+        const deletionConflict = 'deletion-conflict';
+        async function pendingDeletionPage(db, limit = batchSize) {
+            return new Promise((resolve, reject) => {
+                const picked = [];
+                const tx = db.transaction(outbox);
+                const req = tx.objectStore(outbox).openCursor(IDBKeyRange.bound(['deletions'], ['deletions', []]));
+                req.onsuccess = () => {
+                    const cursor = req.result;
+                    if (!cursor) { resolve(picked); return; }
+                    const item = cursor.value;
+                    if (item && item.stamp !== deletionConflict && !item.quarantined) {
+                        picked.push(item);
+                        if (picked.length >= limit) { resolve(picked); return; }
+                    }
+                    cursor.continue();
+                };
+                req.onerror = () => reject(req.error);
+            });
+        }
+        async function outboxStats() {
+            if (!IS_LIVE_HOST) return { pending: 0, quarantinedDeletions: 0, recoveryPending: 0 };
+            const db = await LiveArchive.open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(outbox);
+                const idx = tx.objectStore(outbox).index('stamp');
+                const pendingReq = idx.count(IDBKeyRange.upperBound(Number.MAX_SAFE_INTEGER));
+                const recoveryReq = idx.count(recoveryPending);
+                const delConflictReq = idx.count(deletionConflict);
+                tx.oncomplete = () => resolve({
+                    pending: pendingReq.result || 0,
+                    recoveryPending: recoveryReq.result || 0,
+                    quarantinedDeletions: delConflictReq.result || 0
+                });
+                tx.onabort = () => reject(tx.error);
+            });
+        }
+        async function quarantineDeletions(rows, rejectedMap) {
+            const db = await LiveArchive.open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(outbox, 'readwrite');
+                const store = tx.objectStore(outbox);
+                let quarantined = 0;
+                tx.oncomplete = () => resolve(quarantined);
+                tx.onabort = () => reject(tx.error);
+                rows.forEach((item, idx) => {
+                    const key = [item.table, item.key];
+                    const rej = rejectedMap.get(idx);
+                    const q = store.get(key);
+                    q.onsuccess = () => {
+                        if (!q.result || q.result.nonce !== item.nonce) return;
+                        if (!rej) { store.delete(key); return; }
+                        store.put({
+                            ...q.result,
+                            stamp: deletionConflict,
+                            quarantined: true,
+                            quarantinedAt: Date.now(),
+                            reason: String(rej.reason || 'invalid'),
+                            nonce: crypto.randomUUID()
+                        });
+                        quarantined++;
+                    };
+                });
+            });
+        }
+        async function retryQuarantinedDeletions() {
+            if (!IS_LIVE_HOST) return 0;
+            const db = await LiveArchive.open();
+            const restored = await new Promise((resolve, reject) => {
+                const tx = db.transaction(outbox, 'readwrite');
+                const store = tx.objectStore(outbox);
+                let count = 0;
+                tx.oncomplete = () => resolve(count);
+                tx.onabort = () => reject(tx.error);
+                const req = store.openCursor(IDBKeyRange.bound(['deletions'], ['deletions', []]));
+                req.onsuccess = () => {
+                    const cursor = req.result;
+                    if (!cursor) return;
+                    const item = cursor.value;
+                    if (item && (item.stamp === deletionConflict || item.quarantined)) {
+                        cursor.update({ ...item, stamp: Date.now(), quarantined: false, nonce: crypto.randomUUID() });
+                        count++;
+                    }
+                    cursor.continue();
+                };
+            });
+            const stats = await outboxStats().catch(() => ({ pending: 0, quarantinedDeletions: 0, recoveryPending: 0 }));
+            show(stats);
+            if (restored > 0 && pair()) kick('已重置' + restored + '条隔离删除，正在重新核验…');
+            return restored;
+        }
+        async function sendPendingDeletions(connection, epoch = syncEpoch){
             if(!IS_LIVE_HOST)return;
             const db=await LiveArchive.open();
             for(;;){
-                const rows=await new Promise((resolve,reject)=>{
-                    const req=db.transaction(outbox).objectStore(outbox).getAll(IDBKeyRange.bound(['deletions'],['deletions',[]]),batchSize);
-                    req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
-                });
+                const rows=await pendingDeletionPage(db,batchSize);
                 if(!rows.length)return;
-                if(!same(connection))throw Error('配对已更新，删除同步暂停');
-                const result=await request(connection,'push',{deletions:rows.map(x=>x.row)});
-                if(!same(connection))return;
-                if(result.counts?.deletions!==rows.length||result.rejected.length)throw Error('删除同步待处理，请确认桌面端已升级至 v1.6.3');
+                if(epoch!==syncEpoch||!same(connection))throw Error('配对已更新，删除同步暂停');
+                const result=await request(connection,'push',{deletions:rows.map(x=>x.row)},epoch);
+                if(epoch!==syncEpoch||!same(connection))return;
+                const rejectedList=Array.isArray(result.rejected)?result.rejected.filter(r=>r.table==='deletions'):[];
+                if(typeof result.counts?.deletions!=='number'&&!rejectedList.length){
+                    throw Error('删除同步待处理，请确认桌面端已升级至最新版本');
+                }
+                if(rejectedList.length||result.counts?.deletions!==rows.length){
+                    const rejectedMap=new Map();
+                    for(const r of rejectedList){
+                        if(Number.isInteger(r.index)&&r.index>=0&&r.index<rows.length)rejectedMap.set(r.index,r);
+                    }
+                    if(!rejectedMap.size&&result.counts?.deletions!==rows.length){
+                        rows.forEach((item,idx)=>rejectedMap.set(idx,{table:'deletions',index:idx,key:item.key,reason:'deletion_rejected'}));
+                    }
+                    await quarantineDeletions(rows,rejectedMap);
+                    const errItems=[...rejectedMap.values()];
+                    show({errors:state.errors+errItems.length});
+                    recordSyncErrors(errItems,'deletions');
+                    if(rows.length<batchSize)return;
+                    continue;
+                }
                 await acknowledge(rows);
             }
         }
@@ -451,7 +655,10 @@
             for (const [entry, draft] of drafts) {
                 if (gmGet(draftKey(entry), null)?.updatedAt === draft.updatedAt) gmSet(draftKey(entry), { ...draft, dirty: false });
             }
-            if (result.rejected.length) show({ errors: state.errors + result.rejected.length });
+            if (result.rejected.length) {
+                show({ errors: state.errors + result.rejected.length });
+                recordSyncErrors(result.rejected, 'settings');
+            }
             await pull(connection, true);
         }
         async function advance(connection, epoch) {
@@ -471,7 +678,7 @@
             if (epoch !== syncEpoch || !same(connection)) return;
             await pullScenes(connection, epoch, status);
             if (epoch !== syncEpoch || !same(connection)) return;
-            await sendPendingDeletions(connection);
+            await sendPendingDeletions(connection, epoch);
             if (epoch !== syncEpoch || !same(connection)) return;
             await sendValues(connection, newPair);
             if (epoch !== syncEpoch || !same(connection)) return;
@@ -488,8 +695,10 @@
                     if (epoch !== syncEpoch || !same(connection)) return;
                     const deferred = await acknowledge(queued, result);
                     const conflicts = recoveryConflicts(result);
-                    const errors = result.rejected.filter(r => r.table !== 'scenes' || !conflicts.has(r.index)).length;
+                    const permRejects = (result.rejected || []).filter(r => r.table !== 'scenes' || !conflicts.has(r.index));
+                    const errors = permRejects.length;
                     show({ sent: state.sent + queued.length - errors - conflicts.size, errors: state.errors + errors });
+                    if (permRejects.length) recordSyncErrors(permRejects);
                     if (deferred) {
                         if (epoch !== syncEpoch || !same(connection)) return;
                         await pullScenes(connection, epoch, status, true);
@@ -500,10 +709,15 @@
             await pull(connection);
             if (epoch !== syncEpoch || !same(connection)) return;
             await pullScenes(connection, epoch, status);
-            const pending = IS_LIVE_HOST ? await pendingRecoveryCount() : 0;
+            const stats = IS_LIVE_HOST ? await outboxStats() : { pending: 0, quarantinedDeletions: 0, recoveryPending: 0 };
             if (epoch === syncEpoch && same(connection)) {
-                show({ text: '已连接' + (pending ? ' · ' + pending + ' 个场次等待核对恢复凭据' : '') +
-                    (state.errors ? ' · 跳过 ' + state.errors + ' 条格式异常记录' : '') });
+                syncTabCounters(stats);
+                const notes = [];
+                if (stats.pending) notes.push('待传 ' + stats.pending + ' 条');
+                if (stats.recoveryPending) notes.push(stats.recoveryPending + ' 个场次等待核对恢复凭据');
+                if (stats.quarantinedDeletions) notes.push('隔离异常删除 ' + stats.quarantinedDeletions + ' 条');
+                if (state.errors) notes.push('永久拒绝 ' + state.errors + ' 条');
+                show({ ...stats, text: '已连接' + (notes.length ? ' · ' + notes.join(' · ') : '') });
             }
             delay = remaining ? 120 : 8000;
         }
@@ -605,6 +819,7 @@
                             if (!rows.length) break;
                             const result = await request(connection, 'push', { [table]: rows });
                             if (table === 'scenes' && recoveryConflicts(result).size) throw Error('场次恢复凭据冲突，迁移已暂停，进度已保留');
+                            if (result.rejected.length) recordSyncErrors(result.rejected, table);
                             point = { ...point, index: i, after: rows.at(-1)[key], progress: point.progress + rows.length,
                                 errors: point.errors + result.rejected.length };
                             gmSet(checkpoint, point);
@@ -666,6 +881,8 @@
         }
         function card() {
             const status = el('div', { className: 'card-sub', 'aria-live': 'polite' }, state.text);
+            const diagSummary = el('div', { className: 'desktop-sync-stats' });
+            const lastErrEl = el('div', { className: 'desktop-sync-err', hidden: true });
             const pill=el('span',{className:'status-pill'},'未配对');
             const count=el('small',{},'0 条');
             const details = el('details', { className: 'desktop-sync' });
@@ -686,6 +903,9 @@
                 if (!pair() || state.migrating) return;
                 kick('正在连接…');
             } }, '立即重连');
+            const retryDelBtn = el('button', { type: 'button', className: 'btn btn-sm', hidden: true, title: '重新核验并尝试上传已隔离的异常删除记录', onClick: () => {
+                void retryQuarantinedDeletions();
+            } }, '重试隔离删除');
             const openDesktopBtn = el('button', { type: 'button', className: 'btn btn-sm', title: '通过bltbox://协议在桌面端直达本直播间', onClick: () => {
                 const room = typeof getLiveRoomId === 'function' ? getLiveRoomId() : '';
                 if (!room) { show({ text: '当前页面未识别到直播间号' }); return; }
@@ -697,14 +917,23 @@
                 gmSet(pairingKey, null);
                 kick('等待配对');
             } }, '解除配对');
-            details.append(el('summary', {}, '本地桌面端同步',pill,count), status,
-                el('div', { className: 'desktop-sync-actions' }, bind, reconnectBtn, openDesktopBtn, upload, disconnect), progress);
+            details.append(el('summary', {}, '本地桌面端同步',pill,count), status, diagSummary, lastErrEl,
+                el('div', { className: 'desktop-sync-actions' }, bind, reconnectBtn, retryDelBtn, openDesktopBtn, upload, disconnect), progress);
             const render = current => {
                 pill.className='status-pill '+(current.text.startsWith('已连接')?'ok live-dot':pair()?'warn':'');
                 pill.textContent=current.text.startsWith('已连接')?'已连接':pair()?'待连接':'未配对';
                 count.textContent=current.sent+' 条';
                 status.textContent = (pair()?'127.0.0.1:'+pair().port+' · ':'')+current.text + (current.sent && !current.migrating ? ' · 已补传 ' + current.sent + ' 条' : '');
+                const verTxt = scriptVersion.startsWith('__BLT_') ? '2.3.0' : scriptVersion;
+                const buildTxt = scriptBuild.startsWith('__BLT_') ? 'dev' : scriptBuild;
+                diagSummary.textContent = `脚本v${verTxt}(${buildTxt}) · 成功${current.sent || 0} · 待传${current.pending || 0} · 永久拒绝${current.errors || 0} · 删除隔离${current.quarantinedDeletions || 0} · 恢复核验${current.recoveryPending || 0}`;
+                const diag = readDiag();
+                const latestReason = current.lastError || (diag.recentErrors.at(-1) ? `${diag.recentErrors.at(-1).table}:${diag.recentErrors.at(-1).reason}` : '');
+                lastErrEl.hidden = !latestReason;
+                if (latestReason) lastErrEl.textContent = '最近失败原因：' + latestReason + '（格式异常已停止自动重传，网络断开将自动重试）';
                 reconnectBtn.disabled = !pair() || current.migrating;
+                retryDelBtn.hidden = !(current.quarantinedDeletions > 0);
+                retryDelBtn.disabled = !pair() || current.migrating;
                 openDesktopBtn.disabled = !IS_LIVE_HOST;
                 upload.disabled = !IS_LIVE_HOST || !pair() || current.migrating;
                 upload.title = IS_LIVE_HOST ? '' : '在任意直播间页面迁移';

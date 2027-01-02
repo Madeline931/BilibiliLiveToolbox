@@ -15,6 +15,7 @@ const titles = {
   ROOM_BLOCK_MSG: '禁言',
 };
 const clean = (x) => String(x ?? '').slice(0, 90);
+const maxMetric = (a, b) => (a == null ? (b ?? null) : b == null ? a : Math.max(a, b));
 function capture(w, cmd, p, now) {
   if (!Object.hasOwn(fields, cmd) && !Object.hasOwn(titles, cmd)) return false;
   const s = w.scene;
@@ -28,6 +29,7 @@ function capture(w, cmd, p, now) {
   w.samples ??= new Map();
   if (Object.hasOwn(fields, cmd)) {
     if (now < x.lastTick) return true;
+    const incoming = {};
     let valid = false;
     for (const [k, v] of Object.entries(fields[cmd])) {
       const n = d[k];
@@ -37,6 +39,7 @@ function capture(w, cmd, p, now) {
         Number.isSafeInteger(+n)
       ) {
         x.values[v] = +n;
+        incoming[v] = +n;
         valid = true;
       }
     }
@@ -47,9 +50,31 @@ function capture(w, cmd, p, now) {
       x.notified = now;
     }
     const key = sceneId + '|' + bucketAt;
-    if (w.samples.size < 256 || w.samples.has(key))
-      w.samples.set(key, { room, sceneId, bucketAt, ...x.values, updatedAt: now });
-    else w.droppedCount++;
+    const prev = w.samples.get(key);
+    if (w.samples.size < 256 || prev) {
+      const next = prev
+        ? {
+            room,
+            sceneId,
+            bucketAt,
+            watched: maxMetric(prev.watched, incoming.watched ?? x.values.watched),
+            online: maxMetric(prev.online, incoming.online ?? x.values.online),
+            onlineRank: maxMetric(prev.onlineRank, incoming.onlineRank ?? x.values.onlineRank),
+            likeCount: incoming.likeCount != null ? incoming.likeCount : (prev.likeCount ?? x.values.likeCount ?? null),
+            updatedAt: Math.max(prev.updatedAt || 0, now),
+          }
+        : {
+            room,
+            sceneId,
+            bucketAt,
+            watched: x.values.watched ?? null,
+            online: x.values.online ?? null,
+            onlineRank: x.values.onlineRank ?? null,
+            likeCount: x.values.likeCount ?? null,
+            updatedAt: now,
+          };
+      w.samples.set(key, next);
+    } else w.droppedCount++;
     return true;
   }
   const block = cmd === 'ROOM_BLOCK_MSG',
@@ -71,21 +96,36 @@ function capture(w, cmd, p, now) {
     const delta = votes[home] - votes[1 - home];
     outcome = delta === 0 ? '票数持平' : delta > 0 ? '本房票数胜出' : '本房票数落败';
   }
+  const awardNumRaw = d.award_num ?? d.award_users_num ?? (winners.length || '');
+  const awardNum = /^\d+$/.test(String(awardNumRaw)) ? Number(awardNumRaw) : 0;
+  const winnerNames = winners.slice(0, 5).map((u) => clean(u?.uname)).filter(Boolean);
+  const scoreDiff = scored ? Math.abs(a.votes - b.votes) : null;
   const detail = (
     block
       ? [d.uname || p.uname, d.uid || p.uid]
       : pk
-        ? [other.uname, other.room_id, outcome, scored ? '分差 ' + Math.abs(a.votes - b.votes) : '']
+        ? [other.uname, other.room_id, outcome, scored ? '分差 ' + scoreDiff : '']
         : [
             d.gift_name || d.award_name,
             d.danmu || d.danmu_content,
-            d.award_num ?? d.award_users_num ?? (winners.length || ''),
-            ...winners.slice(0, 5).map((u) => u?.uname),
+            awardNumRaw,
+            ...winnerNames,
           ]
   )
     .map(clean)
     .filter(Boolean)
     .join(' · ');
+  const structured = block
+    ? { count: 1, uname: clean(d.uname || p.uname), uid: clean(d.uid || p.uid) }
+    : pk
+      ? { opponentName: clean(other.uname), opponentRoom: clean(other.room_id), outcome: clean(outcome), scoreDiff }
+      : {
+          giftName: clean(d.gift_name || d.award_name),
+          danmu: clean(d.danmu || d.danmu_content),
+          awardNum,
+          winnerCount: winners.length || awardNum,
+          winners: winnerNames,
+        };
   const sourceId = block
     ? (d.uid || p.uid || detail) + '/' + bucketAt
     : d.pk_id || p.pk_id || d.id || d.lot_id || detail + '/' + bucketAt;
@@ -101,7 +141,7 @@ function capture(w, cmd, p, now) {
       type: cmd,
       source: 'desktop-ws',
       observedAt: now,
-      details: { title: titles[cmd], detail, group: block ? 'block' : pk ? 'pk' : 'lot' },
+      details: { title: titles[cmd], detail, group: block ? 'block' : pk ? 'pk' : 'lot', structured },
     });
   else w.droppedCount++;
   return true;
@@ -118,7 +158,12 @@ function flush(w, now, force) {
     for (const [, m] of rows)
       if (valid(m))
         a.run(
-          'INSERT INTO scene_metrics VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(room,sceneId,bucketAt) DO UPDATE SET watched=coalesce(excluded.watched,watched),online=coalesce(excluded.online,online),onlineRank=coalesce(excluded.onlineRank,onlineRank),likeCount=coalesce(excluded.likeCount,likeCount),updatedAt=excluded.updatedAt WHERE excluded.updatedAt>=updatedAt',
+          'INSERT INTO scene_metrics VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(room,sceneId,bucketAt) DO UPDATE SET ' +
+            'watched=CASE WHEN watched IS NULL THEN excluded.watched WHEN excluded.watched IS NULL THEN watched ELSE max(watched,excluded.watched) END,' +
+            'online=CASE WHEN online IS NULL THEN excluded.online WHEN excluded.online IS NULL THEN online ELSE max(online,excluded.online) END,' +
+            'onlineRank=CASE WHEN onlineRank IS NULL THEN excluded.onlineRank WHEN excluded.onlineRank IS NULL THEN onlineRank ELSE max(onlineRank,excluded.onlineRank) END,' +
+            'likeCount=CASE WHEN excluded.updatedAt>=updatedAt THEN coalesce(excluded.likeCount,likeCount) ELSE coalesce(likeCount,excluded.likeCount) END,' +
+            'updatedAt=max(updatedAt,excluded.updatedAt)',
           m.room,
           m.sceneId,
           m.bucketAt,

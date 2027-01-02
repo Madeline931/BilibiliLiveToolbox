@@ -1291,7 +1291,7 @@ test('167-Y05-Y06 standalone userscript blocks unverified CLOSED scene assignmen
     assert.equal(third.inferredAt, first.inferredAt);
 });
 
-test('167 version consistency across package, lockfile, Cargo, Tauri, NSIS installer, and generated userscript', () => {
+test('167 version consistency across package, lockfile, Cargo, Tauri, NSIS installer, web assets, and generated userscript', () => {
     const root = join(__dirname, '..');
     const pkg = JSON.parse(fs.readFileSync(join(root, 'package.json'), 'utf8'));
     const lock = JSON.parse(fs.readFileSync(join(root, 'package-lock.json'), 'utf8'));
@@ -1300,17 +1300,25 @@ test('167 version consistency across package, lockfile, Cargo, Tauri, NSIS insta
     const cargoLock = fs.readFileSync(join(root, 'src-tauri/Cargo.lock'), 'utf8');
     const nsi = fs.readFileSync(join(root, 'scripts/installer.nsi'), 'utf8');
     const userjs = fs.readFileSync(join(root, 'bilibili-live-toolbox.user.js'), 'utf8');
-    assert.equal(pkg.version, '2.2.0');
-    assert.equal(lock.version, '2.2.0');
-    assert.equal(lock.packages[''].version, '2.2.0');
-    assert.equal(tauri.version, '2.2.0');
-    assert.match(cargo, /^version = "2\.2\.0"/m);
-    assert.match(cargoLock, /name = "bilibili-live-toolbox"\r?\nversion = "2\.2\.0"/);
-    assert.match(nsi, /Name "Bilibili Live Toolbox 2\.2\.0"/);
-    assert.match(nsi, /VIProductVersion "2\.2\.0\.0"/);
-    assert.match(nsi, /"FileVersion" "2\.2\.0"/);
-    assert.match(nsi, /"DisplayVersion" "2\.2\.0"/);
-    assert.match(userjs, /@version\s+2\.2\.0/);
+    const exportMjs = fs.readFileSync(join(root, 'web/export.mjs'), 'utf8');
+    const indexHtml = fs.readFileSync(join(root, 'web/index.html'), 'utf8');
+    const v = pkg.version;
+    const esc = v.replaceAll('.', '\\.');
+    assert.equal(v, '2.3.0');
+    assert.equal(lock.version, v);
+    assert.equal(lock.packages[''].version, v);
+    assert.equal(tauri.version, v);
+    assert.match(cargo, new RegExp(`^version = "${esc}"`, 'm'));
+    assert.match(cargoLock, new RegExp(`name = "bilibili-live-toolbox"\\r?\\nversion = "${esc}"`));
+    assert.match(nsi, new RegExp(`Name "Bilibili Live Toolbox ${esc}"`));
+    assert.match(nsi, new RegExp(`VIProductVersion "${esc}\\.0"`));
+    assert.match(nsi, new RegExp(`"FileVersion" "${esc}"`));
+    assert.match(nsi, new RegExp(`"DisplayVersion" "${esc}"`));
+    assert.match(userjs, new RegExp(`@version\\s+${esc}`));
+    assert.match(userjs, /@updateURL\s+https:\/\/github\.com\/Madeline931\/BilibiliLiveToolbox\/releases\/latest\/download\/bilibili-live-toolbox\.user\.js/);
+    assert.match(userjs, /@downloadURL\s+https:\/\/github\.com\/Madeline931\/BilibiliLiveToolbox\/releases\/latest\/download\/bilibili-live-toolbox\.user\.js/);
+    assert.match(exportMjs, new RegExp(`version:\\s*'${esc}'`));
+    assert.match(indexHtml, new RegExp(`id="app-version-tag">v${esc}<`));
 });
 
 // ---------------------------------------------------------------------------

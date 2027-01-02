@@ -46,8 +46,27 @@ function writeSkinPref(id) {
 
 let token = document.querySelector('meta[name=toolbox-token]').content || sessionStorage.getItem('toolbox-token') || '';
 const state = { tab: 'live', room: '', historyRoom: '', scene: '', kind: 'gifts', paused: false,
-    rooms: [], archiveRooms: [], settings: {}, dictionary: {}, rank: '', rankBounds: [], account: null,
+    rooms: [], archiveRooms: [], roomAliases: {}, settings: {}, dictionary: {}, rank: '', rankBounds: [], account: null,
+    buildInfo: null, scriptClients: [], localUserscriptUrl: '', lastReleaseInfo: null,
     liveEpoch: 0, historyEpoch: 0, archiveEpoch: 0, timelineEpoch: 0, archiveNext: null, timelineNext: null,archiveOrder:'asc',timelineOrder:'asc',anchorHistory:[] };
+const METRIC_GLOSSARY = {
+    '在线峰值': '自v2.3.0起每分钟归档该分钟内观测到的最大在线人数；实时监控仍显示最新值。早期历史场次按原已保存分钟采样统计。',
+    '高能峰值': '每分钟归档的高能榜最大观测人数；实时监控显示最新值。',
+    '看过峰值': '每分钟归档的累计看过最大观测值；实时监控显示最新值。',
+    '互动率': '统计范围内发言人数（含无UID昵称估算）除以在线峰值；缺少在线峰值时显示—。',
+    '归档营收': '统计范围内已归档的礼物、大航海与SC人民币面值总和，不含未入库或免费礼物。',
+    '总营收': '当前范围内已归档的礼物、大航海与SC人民币面值总和。',
+    '发言人数': '优先按UID去重；缺少UID的历史弹幕按同房间同昵称估算。',
+    '热词采样': '时段热词默认快速预览最多4,000条，单场战报默认采样最近20万条；均可手动触发后台完整分析。',
+    '采集覆盖率': '已记录覆盖时长占本场直播时长的比例；若下播时间未确认，则显示截至停采时的观测覆盖率。',
+    '采集空档': '由本场起止时间减去已记录覆盖区间与停播区间得出；反映采集缺失窗口。',
+    'WS断线': '自v2.3.0起仅统计直播中WebSocket异常断开次数，自动排除主动停采、正常下播与程序退出；历史场次显示未记录。'
+};
+function metricTip(key) {
+    const tip = METRIC_GLOSSARY[key];
+    if (!tip) return null;
+    return node('button', { type: 'button', class: 'metric-tip', 'data-tip': tip, 'aria-label': key + '口径说明：' + tip, onClick: e => e.stopPropagation() }, '?');
+}
 const formatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
 const money = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', maximumFractionDigits: 2 });
 const when = (value, opts) => value > 0 ? new Date(value).toLocaleString('zh-CN', opts) : '—';
@@ -89,17 +108,27 @@ function noticeWithOpenFolder(message, savedPath) {
 }
 function fail(error) { if (error?.name === 'AbortError') return; notice(error.message || String(error), true); }
 
+const inflightGets = new Map();
 async function api(path, options = {}) {
-    const { method = 'GET', body, binary = false } = options;
-    const headers = { 'X-Toolbox-Token': token };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal:options.signal });
-    if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        if (response.status === 401 && !$('token-dialog').open) $('token-dialog').showModal();
-        throw Error(data.error || '请求失败（' + response.status + '）');
+    const { method = 'GET', body, binary = false, signal } = options;
+    const dedupKey = method === 'GET' && !binary && !signal && body === undefined ? path : '';
+    if (dedupKey && inflightGets.has(dedupKey)) return inflightGets.get(dedupKey);
+    const run = (async () => {
+        const headers = { 'X-Toolbox-Token': token };
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
+        const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal });
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            if (response.status === 401 && !$('token-dialog').open) $('token-dialog').showModal();
+            throw Error(data.error || '请求失败（' + response.status + '）');
+        }
+        return binary ? response.blob() : response.json();
+    })();
+    if (dedupKey) {
+        inflightGets.set(dedupKey, run);
+        run.finally(() => { if (inflightGets.get(dedupKey) === run) inflightGets.delete(dedupKey); });
     }
-    return binary ? response.blob() : response.json();
+    return run;
 }
 function url(path, params) {
     const query = new URLSearchParams();
@@ -459,6 +488,84 @@ function renderDesktopPrefs() {
     if (sel) sel.value = state.desktopPrefs?.closeAction === 'exit' ? 'exit' : 'tray';
     const verEl = $('app-version-tag');
     if (verEl && state.version) verEl.textContent = 'v' + state.version;
+    const buildEl = $('app-build-tag');
+    if (buildEl) {
+        const commit = state.buildInfo?.desktopCommit || state.buildInfo?.serverCommit || '';
+        buildEl.textContent = commit ? '(' + commit + ')' : '';
+    }
+    renderVersionConsistency();
+}
+
+function renderVersionConsistency() {
+    const host = $('version-consistency-body');
+    if (!host) return;
+    const bi = state.buildInfo || { version: state.version || '2.3.0', serverCommit: 'dev', desktopCommit: 'dev', protocolVersion: 2 };
+    const clients = Array.isArray(state.scriptClients) ? state.scriptClients : [];
+    const rel = state.lastReleaseInfo;
+    const curVer = bi.version || state.version || '2.3.0';
+    const anyOld = clients.some(c => !c.scriptVersion || c.scriptVersion !== curVer);
+    const scriptBadge = !clients.length
+        ? ['muted', '未检测到活跃脚本']
+        : anyOld
+            ? ['warn', '存在旧版或未知脚本']
+            : ['ok', '已一致（' + clients.length + '个标签页）'];
+    const relBadge = !rel
+        ? ['muted', '点击上方检查更新']
+        : rel.noReleaseYet
+            ? ['muted', '暂未发布']
+            : rel.hasUpdate
+                ? ['warn', '有新版本v' + rel.latestVersion]
+                : ['ok', '已是最新v' + rel.latestVersion];
+    const rows = [
+        ['桌面客户端', 'v' + curVer + ' · 构建 ' + (bi.desktopCommit || 'dev'), ['ok', state.desktopShell ? '桌面壳运行中' : '网页模式']],
+        ['本地服务端', 'v' + curVer + ' · 构建 ' + (bi.serverCommit || 'dev') + (bi.buildTime ? ' · ' + bi.buildTime.slice(0, 10) : ''), ['ok', '运行正常']],
+        ['浏览器脚本', clients.length ? clients.length + '个活跃实例' : '打开B站直播间并配对后自动上报', scriptBadge],
+        ['同步协议', 'v' + (bi.protocolVersion || 2), ['ok', '兼容']],
+        ['GitHub正式版', rel ? (rel.noReleaseYet ? '暂未发布' : 'v' + rel.latestVersion) : '未检查', relBadge]
+    ];
+    const table = node('div', { class: 'version-table' }, ...rows.map(([name, meta, [cls, badge]]) =>
+        node('div', { class: 'version-row' },
+            node('span', { class: 'v-name' }, name),
+            node('span', { class: 'v-meta' }, meta),
+            node('span', { class: 'version-badge ' + cls }, badge)
+        )
+    ));
+    const listNodes = [table];
+    if (clients.length) {
+        const now = Date.now();
+        listNodes.push(node('div', { class: 'sync-client-list' }, ...clients.map(c => {
+            const verText = c.scriptVersion ? ('v' + c.scriptVersion + (c.scriptBuild ? ' (' + c.scriptBuild + ')' : '')) : '版本未知（旧脚本）';
+            const mismatch = !c.scriptVersion || c.scriptVersion !== curVer;
+            const ageSec = Math.max(0, Math.round((now - (c.lastSeen || now)) / 1000));
+            const roomTxt = c.roomId ? '房间' + c.roomId : '非直播间页';
+            const tabTxt = c.instanceId && c.instanceId !== 'legacy' ? '标签' + c.instanceId.slice(-6) : '旧版单实例';
+            const anom = [];
+            if (c.syncSummary?.quarantinedDeletions) anom.push('删除隔离' + c.syncSummary.quarantinedDeletions);
+            if (c.syncSummary?.rejected) anom.push('拒绝' + c.syncSummary.rejected);
+            if (c.syncSummary?.recoveryPending) anom.push('待核验' + c.syncSummary.recoveryPending);
+            return node('div', { class: 'sync-client-row' },
+                node('span', {}, tabTxt + ' · ' + roomTxt + ' · ' + verText + (anom.length ? ' · ' + anom.join('/') : '')),
+                node('span', { class: 'version-badge ' + (mismatch ? 'warn' : 'ok') }, (mismatch ? '建议更新 · ' : '') + ageSec + '秒前心跳')
+            );
+        })));
+    }
+    host.replaceChildren(...listNodes);
+}
+
+async function refreshVersionStatus() {
+    if (!state.local || state.preview) return;
+    const data = await api('/api/version-status');
+    state.buildInfo = {
+        version: data.version,
+        serverCommit: data.serverCommit,
+        desktopCommit: data.desktopCommit,
+        buildTime: data.buildTime,
+        protocolVersion: data.protocolVersion,
+        userscriptUpdateUrl: data.userscriptUpdateUrl
+    };
+    state.scriptClients = data.scriptClients || [];
+    state.localUserscriptUrl = data.localInstallUrl || state.localUserscriptUrl;
+    renderDesktopPrefs();
 }
 
 async function bootstrap() {
@@ -518,10 +625,37 @@ function saveCollapsedGroups(set) {
 let activeRoomGroupFilter = '__all__';
 let draggedRoomId = '';
 
-function focusMonitoredRoom(room) {
+function resolveCanonicalRoom(room) {
     const target = String(room || '').trim();
+    if (!target) return '';
+    if (state.roomAliases && state.roomAliases[target]) return String(state.roomAliases[target]);
+    const matched = (state.rooms || []).find(r => r.room === target || r.entered === target);
+    if (matched) return matched.room;
+    return target;
+}
+
+async function resolveCanonicalRoomAsync(room) {
+    const local = resolveCanonicalRoom(room);
+    const raw = String(room || '').trim();
+    if (!raw) return '';
+    if (local !== raw || (state.rooms || []).some(r => r.room === local) || (state.archiveRooms || []).includes(local)) {
+        return local;
+    }
+    if (!/^[1-9]\d{0,17}$/.test(raw)) return local;
+    try {
+        const res = await api(url('/api/resolve-room', { room: raw }));
+        if (res?.canonical) {
+            if (res.aliased) state.roomAliases = { ...(state.roomAliases || {}), [raw]: res.canonical };
+            return res.canonical;
+        }
+    } catch {}
+    return local;
+}
+
+function focusMonitoredRoom(room) {
+    const target = resolveCanonicalRoom(room);
     if (!target) return false;
-    const found = (state.rooms || []).find(r => r.room === target);
+    const found = (state.rooms || []).find(r => r.room === target || r.entered === String(room || '').trim());
     if (!found) return false;
     state.room = found.room;
     state.paused = false;
@@ -634,39 +768,60 @@ function emptyGuide(title,desc,actions=[]){
 function handleDeepLink(payload){
     if(!payload||typeof payload!=='object')return false;
     const kind=String(payload.kind||'room').toLowerCase();
+    const rawRoom=String(payload.room||'').trim();
+    const canonical=rawRoom?resolveCanonicalRoom(rawRoom):'';
     if(kind==='room'){
-        if(focusMonitoredRoom(payload.room))return true;
-        if(payload.room&&(state.archiveRooms||[]).includes(String(payload.room))){
-            locateScene(String(payload.room),'');
+        if(focusMonitoredRoom(canonical))return true;
+        if(canonical&&(state.archiveRooms||[]).includes(canonical)){
+            locateScene(canonical,'');
             return true;
         }
-        if(payload.room)notice('未在监测列表中找到房间'+payload.room+'，可先在左侧添加监测');
+        if(rawRoom&&/^[1-9]\d{0,17}$/.test(rawRoom)){
+            void resolveCanonicalRoomAsync(rawRoom).then(resolved=>{
+                if(resolved&&resolved!==canonical){
+                    if(focusMonitoredRoom(resolved))return;
+                    if((state.archiveRooms||[]).includes(resolved)){locateScene(resolved,'');return;}
+                }
+                notice('未在监测列表或历史归档中找到房间'+rawRoom+'，可先在左侧添加监测');
+            });
+            return true;
+        }
+        if(rawRoom)notice('未在监测列表中找到房间'+rawRoom+'，可先在左侧添加监测');
         return false;
     }
     if(kind==='viewer'&&payload.uid){
-        void openViewerProfile({uid:String(payload.uid),room:String(payload.room||''),scope:payload.scope==='room'?'room':'all'}).catch(fail);
+        void (rawRoom?resolveCanonicalRoomAsync(rawRoom):Promise.resolve('')).then(r=>
+            openViewerProfile({uid:String(payload.uid),room:r||canonical,scope:payload.scope==='room'?'room':'all'})
+        ).catch(fail);
         return true;
     }
-    if(kind==='scene'&&payload.room&&payload.sceneId){
-        void locateSceneAt(String(payload.room),String(payload.sceneId),Number(payload.at)||0).catch(fail);
+    if(kind==='scene'&&rawRoom&&payload.sceneId){
+        void resolveCanonicalRoomAsync(rawRoom).then(r=>{
+            const targetRoom=r||canonical;
+            const rawSid=String(payload.sceneId);
+            const targetSid=rawSid.startsWith(rawRoom+':')?targetRoom+rawSid.slice(rawRoom.length):rawSid;
+            return locateSceneAt(targetRoom,targetSid,Number(payload.at)||0);
+        }).catch(fail);
         return true;
     }
     if(kind==='search'&&payload.q){
-        resetRank();resetRollup();
-        const r=String(payload.room||'');
-        state.historyRoom=r;state.scene='';
-        if($('history-room'))$('history-room').value=r;
-        if($('history-q'))$('history-q').value=String(payload.q);
-        if($('history-kind'))$('history-kind').value='chats';
-        if($('history-window'))$('history-window').value='all';
-        if($('history-dates'))$('history-dates').hidden=true;
-        chooseTab('history',{crossRoom:!r});
+        void (rawRoom?resolveCanonicalRoomAsync(rawRoom):Promise.resolve('')).then(r=>{
+            resetRank();resetRollup();
+            const targetRoom=r||canonical;
+            state.historyRoom=targetRoom;state.scene='';
+            if($('history-room'))$('history-room').value=targetRoom;
+            if($('history-q'))$('history-q').value=String(payload.q);
+            if($('history-kind'))$('history-kind').value='chats';
+            if($('history-window'))$('history-window').value='all';
+            if($('history-dates'))$('history-dates').hidden=true;
+            chooseTab('history',{crossRoom:!targetRoom});
+        }).catch(fail);
         return true;
     }
     return false;
 }
 if (typeof window !== 'undefined') {
-    window.__bltFocusRoom = focusMonitoredRoom;
+    window.__bltFocusRoom = room => handleDeepLink({ kind: 'room', room });
     window.__bltDeepLink = handleDeepLink;
 }
 
@@ -674,11 +829,14 @@ async function checkInitialRoomFocus() {
     try {
         const params = new URLSearchParams(window.location?.search || '');
         const fromUrl = params.get('room');
-        if (fromUrl && focusMonitoredRoom(fromUrl)) {
-            params.delete('room');
-            const next = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
-            window.history?.replaceState?.(null, '', next);
-            return;
+        if (fromUrl) {
+            const resolved = await resolveCanonicalRoomAsync(fromUrl);
+            if (handleDeepLink({ kind: 'room', room: resolved || fromUrl })) {
+                params.delete('room');
+                const next = window.location.pathname + (params.toString() ? '?' + params.toString() : '');
+                window.history?.replaceState?.(null, '', next);
+                return;
+            }
         }
         if (state.local) {
             const res = await api('/api/ui-focus');
@@ -1121,30 +1279,38 @@ function syncReplayModeButtons(){
     }
 }
 let replayZoom=null,replayOverlayTerms=[],replayOverlayData=null,replayOverlayEpoch=0;
-let binContextTimer=null,binContextEpoch=0;
+let binContextTimer=null,binContextEpoch=0,binContextFullController=null,binContextProgressTimer=null,binContextActiveBin=null,binContextFullLoading=false,binContextProgressText='';
 const binContextCache=new Map();
 const REPLAY_TERM_COLORS=['var(--chart-1, #ee5982)','var(--chart-3, #08a68a)','var(--chart-4, #a376de)'];
-function renderBinContext(ctx){
+function cancelBinContextFull(){
+    clearInterval(binContextProgressTimer);binContextProgressTimer=null;
+    if(binContextFullController){try{binContextFullController.abort();}catch{}binContextFullController=null;}
+    binContextFullLoading=false;binContextProgressText='';
+}
+function renderBinContext(ctx,binRef=binContextActiveBin){
     const box=$('bin-context');
     if(!box)return;
-    if(!ctx||(!ctx.words?.length&&!ctx.emotes?.length&&!ctx.scs?.length&&!ctx.events?.length)){
+    if(!ctx&&!binContextFullLoading){
+        box.hidden=true;box.replaceChildren();return;
+    }
+    if(ctx&&!ctx.words?.length&&!ctx.emotes?.length&&!ctx.scs?.length&&!ctx.events?.length&&!ctx.truncated&&!binContextFullLoading){
         box.hidden=true;box.replaceChildren();return;
     }
     const rows=[];
     const topLine=[];
-    if(ctx.words?.length){
+    if(ctx?.words?.length){
         topLine.push(node('div',{class:'bin-ctx-group is-words'},
-            node('span',{class:'bin-ctx-label'},'热词'),
+            node('span',{class:'bin-ctx-label'},'热词',typeof metricTip==='function'?metricTip('热词采样'):null),
             ...ctx.words.slice(0,4).map(w=>node('span',{class:'bin-ctx-pill is-word'},node('span',{},w.word),node('b',{},formatter.format(w.count))))
         ));
     }
-    if(ctx.emotes?.length){
+    if(ctx?.emotes?.length){
         topLine.push(node('div',{class:'bin-ctx-group is-emotes'},
             node('span',{class:'bin-ctx-label'},'表情'),
             ...ctx.emotes.slice(0,3).map(e=>node('span',{class:'bin-ctx-pill is-emote'},e.image?image(e,'bin-ctx-emoji'):null,node('span',{},e.name||'表情'),node('b',{},formatter.format(e.count))))
         ));
     }
-    if(ctx.events?.length){
+    if(ctx?.events?.length){
         const ev=ctx.events[0];
         topLine.push(node('div',{class:'bin-ctx-group is-events'},
             node('span',{class:'bin-ctx-label'},'事件'),
@@ -1152,7 +1318,7 @@ function renderBinContext(ctx){
         ));
     }
     if(topLine.length)rows.push(node('div',{class:'bin-ctx-row'},...topLine));
-    if(ctx.scs?.length){
+    if(ctx?.scs?.length){
         rows.push(node('div',{class:'bin-ctx-events'},...ctx.scs.slice(0,2).map(sc=>{
             const isSc=sc.kind==='sc';
             const tag=isSc?'SC':'大航海';
@@ -1164,15 +1330,76 @@ function renderBinContext(ctx){
             );
         })));
     }
+    if(ctx&&(ctx.totalChats>0||binContextFullLoading)){
+        const total=Number(ctx.totalChats??ctx.scanned)||0;
+        const scanned=Number(ctx.scanned)||0;
+        const statusText=binContextFullLoading
+            ?(binContextProgressText||'正在后台完整分析本时段全部弹幕…')
+            :ctx.truncated
+                ?`快速预览：已分析${formatter.format(scanned)}/${formatter.format(total)}条弹幕（上限4,000条）`
+                :ctx.mode==='full'
+                    ?`完整分析：已扫描全部${formatter.format(total)}条弹幕`
+                    :`已分析本时段全部${formatter.format(total)}条弹幕`;
+        const actions=[];
+        if(binContextFullLoading){
+            actions.push(node('button',{type:'button',class:'danger-outline',onClick:()=>{cancelBinContextFull();renderBinContext(ctx,binRef);notice('已取消后台完整分析');}},'取消'));
+        }else if(ctx.truncated&&binRef){
+            actions.push(node('button',{type:'button',class:'subtle',onClick:()=>void runBinContextFull(binRef,ctx).catch(fail)},'完整分析本时段'));
+        }
+        rows.push(node('div',{class:'bin-ctx-meta'},
+            node('span',{},statusText,typeof metricTip==='function'?metricTip('热词采样'):null),
+            actions.length?node('div',{class:'bin-ctx-actions'},...actions):null
+        ));
+    }
     box.replaceChildren(...rows);
     box.hidden=false;
 }
+async function runBinContextFull(b,previewCtx){
+    if(!b||!state.historyRoom||!state.scene||state.scene==='unassigned')return;
+    const room=state.historyRoom,scene=state.scene,fullKey=`${room}:${scene}:${b.at}:${b.to}:full`;
+    if(binContextCache.has(fullKey)){renderBinContext(binContextCache.get(fullKey),b);return;}
+    cancelBinContextFull();
+    const jobId='bin-'+Date.now()+'-'+Math.random().toString(16).slice(2,8);
+    const controller=binContextFullController=new AbortController();
+    binContextFullLoading=true;
+    binContextProgressText='正在后台完整分析（0/'+formatter.format(previewCtx?.totalChats||0)+'）…';
+    renderBinContext(previewCtx,b);
+    binContextProgressTimer=setInterval(async()=>{
+        if(!binContextFullLoading||binContextFullController!==controller)return;
+        try{
+            const p=await api(url('/api/analysis-progress',{jobId}));
+            if(binContextFullLoading&&binContextFullController===controller&&p&&(p.scanned>0||p.total>0)){
+                binContextProgressText=`正在后台完整分析：已扫描${formatter.format(p.scanned)}/${formatter.format(p.total||previewCtx?.totalChats||0)}条…`;
+                renderBinContext(previewCtx,b);
+            }
+        }catch{}
+    },450);
+    try{
+        const fullCtx=await api(url('/api/replay-bin-context',{room,scene,from:b.at,to:b.to,full:'1',jobId}),{signal:controller.signal});
+        if(controller.signal.aborted)return;
+        if(binContextCache.size>=80)binContextCache.delete(binContextCache.keys().next().value);
+        binContextCache.set(fullKey,fullCtx);
+        binContextFullLoading=false;binContextProgressText='';
+        if(state.focusAt===b.at&&state.scene===scene)renderBinContext(fullCtx,b);
+    }catch(err){
+        if(controller.signal.aborted||err?.name==='AbortError')return;
+        throw err;
+    }finally{
+        if(binContextFullController===controller){
+            clearInterval(binContextProgressTimer);binContextProgressTimer=null;
+            binContextFullController=null;binContextFullLoading=false;binContextProgressText='';
+        }
+    }
+}
 function requestBinContext(b,immediate=false){
     clearTimeout(binContextTimer);
+    cancelBinContextFull();
+    binContextActiveBin=b||null;
     const box=$('bin-context');
     if(!box||!b||!state.historyRoom||!state.scene||state.scene==='unassigned'){if(box){box.hidden=true;box.replaceChildren();}return;}
-    const room=state.historyRoom,scene=state.scene,key=`${room}:${scene}:${b.at}:${b.to}`;
-    if(binContextCache.has(key)){renderBinContext(binContextCache.get(key));return;}
+    const room=state.historyRoom,scene=state.scene,fullKey=`${room}:${scene}:${b.at}:${b.to}:full`,key=`${room}:${scene}:${b.at}:${b.to}:preview`;
+    if(binContextCache.has(fullKey)){renderBinContext(binContextCache.get(fullKey),b);return;}
+    if(binContextCache.has(key)){renderBinContext(binContextCache.get(key),b);return;}
     if(!b.chats&&!b.records){box.hidden=true;box.replaceChildren();return;}
     const run=async()=>{
         const epoch=++binContextEpoch;
@@ -1180,7 +1407,7 @@ function requestBinContext(b,immediate=false){
             const ctx=await api(url('/api/replay-bin-context',{room,scene,from:b.at,to:b.to}));
             if(binContextCache.size>=80)binContextCache.delete(binContextCache.keys().next().value);
             binContextCache.set(key,ctx);
-            if(epoch===binContextEpoch&&state.focusAt===b.at&&state.scene===scene)renderBinContext(ctx);
+            if(epoch===binContextEpoch&&state.focusAt===b.at&&state.scene===scene)renderBinContext(ctx,b);
         }catch{}
     };
     if(immediate)void run();
@@ -1672,9 +1899,56 @@ function renderReplayChart(d){
     bindReplayBrush(svg,indices,d.bins);
     setCurveIdx(focusIdx);
 }
+function renderIntegrityCard(d){
+    const host=$('integrity-card');
+    if(!host)return;
+    const ig=d?.integrity;
+    if(!ig){host.hidden=true;host.replaceChildren();return;}
+    const covVal=ig.endUncertain
+        ?('未知'+(ig.observedCoverageRatio!=null?'（停采前'+percent(ig.observedCoverageRatio)+'）':''))
+        :(ig.coverageRatio!=null?percent(ig.coverageRatio):'—');
+    const covCls=ig.endUncertain?'is-warn':(ig.coverageRatio!=null&&ig.coverageRatio>=0.98?'is-ok':(ig.coverageRatio!=null&&ig.coverageRatio<0.9?'is-warn':''));
+    const wsDiscVal=ig.wsTelemetryRecorded?(ig.wsDisconnectCount+'次'):'未记录（历史场次）';
+    const wsReconnVal=ig.wsTelemetryRecorded
+        ?(ig.wsReconnectCount>0?(ig.wsReconnectCount+'次 · 均值'+Math.max(1,Math.round((ig.wsReconnectAvgMs||0)/1000))+'秒'):'0次')
+        :'未记录（历史场次）';
+    const matchingClients=(state.scriptClients||[]).filter(c=>!c.roomId||c.roomId===state.historyRoom);
+    const totalSyncAnom=matchingClients.reduce((sum,c)=>sum+(c.syncSummary?.rejected||0)+(c.syncSummary?.quarantinedDeletions||0)+(c.syncSummary?.recoveryPending||0),0);
+    const syncText=!matchingClients.length
+        ?'未上报'
+        :(totalSyncAnom>0?('异常'+totalSyncAnom+'项'):'正常（'+matchingClients.length+'个标签页）');
+    const cells=[
+        ['直播时长',durationLabel(ig.durationMs)+(ig.endUncertain?'（未确认下播）':''),ig.endUncertain?'is-warn':'',''],
+        ['有效采集时长',durationLabel(ig.coveredMs),ig.gapMs>0?'is-warn':'is-ok',''],
+        ['采集覆盖率',covVal,covCls,'采集覆盖率'],
+        ['采集空档',ig.gapCount+'次 · '+durationLabel(ig.gapMs),ig.gapCount>0?'is-warn':'is-ok','采集空档'],
+        ['WS真实断线',wsDiscVal,ig.wsDisconnectCount>0?'is-warn':(ig.wsTelemetryRecorded?'is-ok':''),'WS断线'],
+        ['WS重连恢复',wsReconnVal,'',''],
+        ['脚本同步状态',syncText,totalSyncAnom>0?'is-warn':(matchingClients.length?'is-ok':''),'']
+    ];
+    const items=[
+        node('div',{class:'integrity-head'},
+            node('strong',{},'数据采集完整性诊断',typeof metricTip==='function'?metricTip('采集覆盖率'):null),
+            node('small',{class:'muted'},ig.offlineCount>0?('含确认停播'+ig.offlineCount+'次 · '+durationLabel(ig.offlineMs)):'本场无停播中断记录')
+        ),
+        node('div',{class:'integrity-grid'},...cells.map(([label,val,cls,tipKey])=>
+            node('div',{class:'integrity-cell'+(cls?' '+cls:'')},
+                node('small',{},label,tipKey&&typeof metricTip==='function'?metricTip(tipKey):null),
+                node('b',{},val)
+            )
+        ))
+    ];
+    if(ig.endUncertain){
+        const reasons={'desktop-shutdown':'停采时程序退出推测下播，尚未确认真实下播时间','desktop-init-poll':'开机校验时已下播，真实下播时间未知','desktop-next-scene':'检测到已开下一场，上一场结束时间未知'};
+        items.push(node('div',{class:'integrity-banner'},'未确认下播时间：'+(reasons[ig.unconfirmedEndReason]||'可在顶部点击「补录下播时间」完善本场覆盖率。')));
+    }
+    host.replaceChildren(...items);
+    host.hidden=false;
+}
 async function loadReplay(keepZoom=false){
     const room=state.historyRoom,scene=state.scene,epoch=++replayEpoch;
     const enabled=room&&scene&&scene!=='unassigned';
+    cancelBinContextFull();
     if(!keepZoom||state.focusScene!==scene){
         if(state.focusScene!==scene){
             replayZoom=null;
@@ -1689,6 +1963,7 @@ async function loadReplay(keepZoom=false){
     $('replay-panel').hidden=!enabled;
     for(const id of ['bin-focus','highlights','recap-events','replay-strip','recap-meta','pulse-line'])$(id).replaceChildren();
     renderBinContext(null);
+    renderIntegrityCard(null);
     $('bookmark-add').disabled=$('cue-open').disabled=true;
     if($('scene-export-btn'))$('scene-export-btn').disabled=true;
     if(!enabled){cancelHistory('replay');return;}
@@ -1701,6 +1976,7 @@ async function loadReplay(keepZoom=false){
     if(signal.aborted||epoch!==replayEpoch||state.scene!==scene||room!==state.historyRoom)return;
     const desc=b=>beijing(b.at)+' — '+beijing(b.to)+' · '+b.chats+'条弹幕 · 发言'+b.speakers+'人（含昵称估算） · '+money.format(b.yuan)+(b.gapMs?' · 采集空档'+(b.gapMs/1000)+'秒':'');
     state.replay=d;
+    renderIntegrityCard(d);
     $('bookmark-add').disabled=$('cue-open').disabled=false;
     if($('scene-export-btn'))$('scene-export-btn').disabled=false;
     if(state.focusScene!==scene){state.focusScene=scene;state.focusAt=d.from}
@@ -1717,7 +1993,7 @@ async function loadReplay(keepZoom=false){
         for(const ev of ['mouseenter','focus'])btn.addEventListener(ev,()=>{state.focusAt=b.at;requestBinContext(b,true);});
         return btn;
     }));
-    const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',MANUAL_END:'补录下播',MANUAL_END_CLEARED:'撤销补录下播',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实'};
+    const types={SCENE_CREATED:'新场次',REOPENED:'恢复',END_OBSERVED:'观测下播',INFERRED_END:'推断结束',MANUAL_END:'补录下播',MANUAL_END_CLEARED:'撤销补录下播',REVIVAL_BLOCKED:'未通过恢复验证',EVIDENCE_QUARANTINED:'证据待核实',WS_CONNECT:'建立连接',WS_DISCONNECT:'采集断线',WS_RECONNECT:'重连成功'};
     const stateReasons={'desktop-shutdown':'停采推测下播（待开机校验）','desktop-init-poll':'开机校验已下播（下播时间未知）','desktop-next-scene':'校验发现已开下一场','shutdown_reconciled':'开机校验仍在播，已撤销停采推测','manual':'手动补录真实下播时间','manual-cleared':'已恢复为下播未知'};
     const intervals=(name,list)=>analysisCard(name+' · '+list.length,
         ...(list.length?list.map(([a,b])=>analysisLine(beijing(a)+' — '+beijing(b),durationLabel(b-a), (b-a)/(d.stop-d.from))):[blank('无记录')]));
@@ -1765,21 +2041,57 @@ $('replay-term-form')?.addEventListener('submit',e=>{
     for(const part of raw.split(/[,，]/).map(x=>x.trim()).filter(Boolean))addReplayOverlayTerm(part,part);
     $('replay-term-input').value='';
 });
+let sceneExportController=null,sceneExportProgressTimer=null;
+action('scene-export-cancel',()=>{
+    clearInterval(sceneExportProgressTimer);sceneExportProgressTimer=null;
+    if(sceneExportController){try{sceneExportController.abort();}catch{}sceneExportController=null;}
+    if($('scene-export-cancel'))$('scene-export-cancel').hidden=true;
+    notice('已取消单场战报后台分析');
+});
 action('scene-export-btn',async()=>{
     if(!state.historyRoom||!state.scene||state.scene==='unassigned')throw Error('请先选择具体单场');
-    const btn=$('scene-export-btn');
+    const btn=$('scene-export-btn'),cancelBtn=$('scene-export-cancel');
+    const full=Boolean($('scene-export-full')?.checked);
     btn.disabled=true;
+    const jobId=full?('sr-'+Date.now()+'-'+Math.random().toString(16).slice(2,8)):'';
+    const controller=sceneExportController=new AbortController();
+    if(full&&cancelBtn)cancelBtn.hidden=false;
+    if(full){
+        historyProgress.set('scene-report','正在后台完整分析本场全部弹幕与热词…',null,'',jobId);
+        sceneExportProgressTimer=setInterval(async()=>{
+            if(sceneExportController!==controller)return;
+            try{
+                const p=await api(url('/api/analysis-progress',{jobId}));
+                if(p&&(p.scanned>0||p.total>0)){
+                    const pct=p.total>0?Math.min(99,Math.round((p.scanned/p.total)*100)):null;
+                    historyProgress.set('scene-report','正在后台完整分析本场战报…',pct,`已扫描${formatter.format(p.scanned)}/${formatter.format(p.total||0)}条`,jobId);
+                }
+            }catch{}
+        },450);
+    }
     try{
         const mins=$('recap-step')?.value||'5';
-        const reportData=await api(url('/api/scene-report',{room:state.historyRoom,scene:state.scene,minutes:mins}));
+        const reportData=await api(url('/api/scene-report',{room:state.historyRoom,scene:state.scene,minutes:mins,...(full?{full:'1',jobId}:{})}),{signal:controller.signal});
+        if(controller.signal.aborted)return;
         const fmt=$('scene-export-format')?.value||'png';
         const privacy=getExportPrivacy();
+        const hideFreeText=getExportHideText();
         const {model,png,markdown}=await import('./export.mjs');
-        const m=model('scene',state.historyRoom,reportData,{privacy});
+        const m=model('scene',state.historyRoom,reportData,{privacy,hideFreeText});
         const tag=privacy==='full'?'脱敏':state.historyRoom;
         const fname='B站-单场战报-'+tag+'-'+reportStamp(reportData.startedAt)+'.'+fmt;
         await saveBlob(()=>fmt==='png'?png(m):new Blob([fmt==='md'?markdown(m):JSON.stringify(m,null,2)],{type:fmt==='md'?'text/markdown;charset=utf-8':'application/json'}),fname,fmt);
-    }finally{btn.disabled=!(state.historyRoom&&state.scene&&state.scene!=='unassigned');}
+        if(reportData.wordSampled)notice(`战报已导出（热词采样最近${formatter.format(reportData.chatSampleSize)}/${formatter.format(reportData.chatTotal)}条，勾选「全量热词」可完整分析）`);
+    }catch(err){
+        if(controller.signal.aborted||err?.name==='AbortError')return;
+        throw err;
+    }finally{
+        clearInterval(sceneExportProgressTimer);sceneExportProgressTimer=null;
+        if(sceneExportController===controller)sceneExportController=null;
+        if(full)historyProgress.clear('scene-report',jobId);
+        if(cancelBtn)cancelBtn.hidden=true;
+        btn.disabled=!(state.historyRoom&&state.scene&&state.scene!=='unassigned');
+    }
 });
 action('replay-type-bar',()=>{replayChartType='bar';replayStorageSet('toolbox.replayChartType','bar');if(state.replay)renderReplayChart(state.replay);});
 action('replay-type-line',()=>{replayChartType='line';replayStorageSet('toolbox.replayChartType','line');if(state.replay)renderReplayChart(state.replay);});
@@ -1861,7 +2173,7 @@ function renderRevenue(target,data,history=false){
         ['SC营收',yuan(r.scYuan),n(r.sc)+'条SC'],
         ['总营收',yuan(r.totalYuan),n((r.gifts||0)+(r.guards||0)+(r.sc||0))+'条营收记录']
     ];
-    $(target).replaceChildren(...cards.map(([label,value,sub],i)=>node('article',{class:'glass kpi'+(i===4?' total-kpi':'')},node('small',{},label),node('b',{},value),node('small',{class:'kpi-sub'},sub))));
+    $(target).replaceChildren(...cards.map(([label,value,sub],i)=>node('article',{class:'glass kpi'+(i===4?' total-kpi':'')},node('small',{},label,typeof metricTip==='function'?metricTip(label):null),node('b',{},value),node('small',{class:'kpi-sub'},sub))));
 }
 function renderStats(data, scopeKey) {
     renderRevenue('kpis',data,true);
@@ -2035,12 +2347,23 @@ function getExportPrivacy(){
     try{const v=localStorage.getItem('toolbox.exportPrivacy');return v==='audience'||v==='full'?v:'off';}
     catch{return 'off';}
 }
+function getExportHideText(){
+    try{return localStorage.getItem('toolbox.exportHideText')==='1';}
+    catch{return false;}
+}
+function setExportHideText(flag){
+    const on=Boolean(flag);
+    try{localStorage.setItem('toolbox.exportHideText',on?'1':'0');}catch{}
+    const cb=$('export-privacy-hide-text');if(cb)cb.checked=on;
+    if($('cue-dialog')?.open)cues();
+}
 function setExportPrivacy(mode){
     const v=mode==='audience'||mode==='full'?mode:'off';
     try{localStorage.setItem('toolbox.exportPrivacy',v);}catch{}
     for(const id of ['privacy-mode-history','privacy-mode-reports','export-privacy-default']){
         const el=$(id);if(el)el.value=v;
     }
+    const cb=$('export-privacy-hide-text');if(cb)cb.checked=getExportHideText();
     if($('cue-dialog')?.open)cues();
 }
 function maskClientName(raw){
@@ -2050,13 +2373,40 @@ function maskClientName(raw){
     if(chars.length===2)return chars[0]+'*';
     return chars[0]+'***'+chars[chars.length-1];
 }
+function maskClientEventDetail(ev,privacy){
+    const p=privacy==='full'||privacy==='audience'?privacy:'off';
+    if(!ev||p==='off')return String(ev?.detail||'');
+    const grp=String(ev.group||'').toLowerCase(),type=String(ev.type||'').toUpperCase();
+    const s=ev.structured&&typeof ev.structured==='object'?ev.structured:null;
+    if(grp==='block'||type==='ROOM_BLOCK_MSG'){
+        const cnt=Number(s?.count);
+        return Number.isInteger(cnt)&&cnt>0?`禁言${cnt}人`:'禁言事件已脱敏';
+    }
+    if(grp==='lot'||type.startsWith('ANCHOR_LOT_')){
+        const isAward=type==='ANCHOR_LOT_AWARD'||String(ev.title||'').includes('开奖');
+        const cnt=Number(s?.winnerCount||s?.awardNum);
+        if(isAward)return s&&Number.isInteger(cnt)&&cnt>0?`天选开奖${cnt}人`:'天选开奖事件已脱敏';
+        return p==='full'?'天选事件已脱敏':(s?.giftName?`${s.giftName}${cnt>0?` · 共${cnt}份`:''}`:'天选开始事件已脱敏');
+    }
+    if(grp==='pk'||type.startsWith('PK_')){
+        if(p==='full'){
+            const suffix=s?[s.outcome,s.scoreDiff!=null?`分差${s.scoreDiff}`:''].filter(Boolean).join(' · '):'';
+            return suffix?`PK对手已脱敏 · ${suffix}`:'PK对手已脱敏';
+        }
+        return String(ev.detail||'');
+    }
+    if(p==='full'&&(grp==='title'||type==='TITLE'))return '标题已脱敏';
+    return String(ev.detail||'');
+}
 for(const id of ['privacy-mode-history','privacy-mode-reports','export-privacy-default']){
     $(id)?.addEventListener('change',e=>setExportPrivacy(e.target.value));
 }
+$('export-privacy-hide-text')?.addEventListener('change',e=>setExportHideText(e.target.checked));
 async function download(type) {
     const params = archiveFilters(type === 'chats' ? 'chats' : null);
     const privacy = getExportPrivacy();
     if (privacy !== 'off') params.privacy = privacy;
+    if (privacy === 'full' && getExportHideText()) params.hideText = '1';
     if (type === 'chats') { delete params.min; delete params.max; }
     if (params.kind === 'chats' || params.kind === 'records') delete params.kind;
     const roomTag = privacy === 'full' ? '脱敏' : (params.room || '全部房间');
@@ -2462,7 +2812,7 @@ function analysisCard(title,...items){
 }
 function analysisKpis(rows,accent=-1){
     return node('div',{class:'kpis analysis-kpis'},...rows.map(([label,value,sub],i)=>node('article',
-        {class:'glass kpi'+(i===accent?' total-kpi':'')},node('small',{class:'kpi-label'},label),node('b',{},value),
+        {class:'glass kpi'+(i===accent?' total-kpi':'')},node('small',{class:'kpi-label'},label,typeof metricTip==='function'?metricTip(label):null),node('b',{},value),
         sub?node('small',{class:'kpi-sub'},sub):null)));
 }
 function deltaBadge(prevText,delta,rate,format=metric){
@@ -2790,12 +3140,15 @@ function stopReports(){
 function loading(id,text='正在查询…',pct=null,meta=''){
     $(id).replaceChildren(progressCard(text,pct,meta));
 }
-async function panelRequest(id,route,draw,label='正在查询分析数据…'){
+async function panelRequest(id,route,draw,label='正在查询分析数据…',onSuccess=null){
     const signal=beginPanel(id);loading(id,label);
     reportsProgress.set(id,label,null,'',signal);
     try{
         const result=await api(route,{signal});
-        if(!signal.aborted){$(id).replaceChildren(...draw(result));if(id==='viewer-result')state.viewerExport=result}
+        if(!signal.aborted){
+            $(id).replaceChildren(...draw(result));
+            onSuccess?.(result);
+        }
     }catch(e){if(!signal.aborted)t(id,e.message)}
     finally{reportsProgress.clear(id,signal);}
 }
@@ -3181,7 +3534,7 @@ function queryViewer(){
             return item;
         }))];
         return d.people.map(x=>viewerCard(x,d.matchedOnly,bounds));
-    },scope==='all'?'正在检索跨房间观众画像与足迹…':'正在检索观众画像、发言时段与消费记录…');
+    },scope==='all'?'正在检索跨房间观众画像与足迹…':'正在检索观众画像、发言时段与消费记录…',d=>{if(Array.isArray(d?.people))state.viewerExport=d;});
 }
 action('viewer-go',queryViewer);
 action('viewer-scope',()=>{
@@ -3431,6 +3784,7 @@ function chooseTab(tab, opts = {}) {
     if(tab==='settings'&&state.local){
         void indexStatus().catch(fail);void health().catch(fail);void archivePanel();void storagePanel().catch(fail);
         if(!state.preview){
+            void refreshVersionStatus().catch(fail);
             void api('/api/export-prefs').then(p=>{state.exportPrefs=p;renderExportSettings();}).catch(fail);
             void api('/api/splash').then(s=>{state.splash=s;renderSplashSettings();}).catch(fail);
             void api('/api/notifications').then(n=>{state.notifications=n;renderNotifySettings();}).catch(fail);
@@ -3493,22 +3847,27 @@ async function connectEvents() {
             if (message.type === 'rooms' || message.type === 'archive') void refreshRooms().catch(fail);
             if (message.type === 'archive') {
                 t('sync-state', '本地服务 · 归档已更新');
+                if (messageMatchesScope(message, state.historyRoom, state.scene)) {
+                    binContextCache.clear();
+                }
                 if (state.tab === 'history' && messageMatchesScope(message, state.historyRoom, state.scene)) {
                     const directEndedHit = historyViewingEnded() && Array.isArray(message.scenes) && message.scenes.includes(state.scene);
                     scheduleRefresh(directEndedHit ? 1200 : 5000, directEndedHit);
                 }
             }
-            if(message.type==='deletions'){livePages.clear();void refreshDeletionViews().catch(fail);}
+            if(message.type==='deletions'){livePages.clear();binContextCache.clear();void refreshDeletionViews().catch(fail);}
             if(message.type==='autostart'&&state.local)void refreshAutostart().catch(fail);
             if(message.type==='account'&&state.local)void api('/api/account').then(value=>{state.account=value;showAccount();}).catch(fail);
             if (message.type === 'events') {
                 if (state.tab === 'live' && messageMatchesScope(message, state.room)) scheduleRefresh();
                 else if (state.tab === 'history' && messageMatchesScope(message, state.historyRoom, state.scene)) {
+                    binContextCache.clear();
                     const directEndedHit = historyViewingEnded() && Array.isArray(message.scenes) && message.scenes.includes(state.scene);
                     scheduleRefresh(directEndedHit ? 1200 : 5000, directEndedHit);
                 }
             }
             if (message.type === 'config') {
+                binContextCache.clear();
                 void api('/api/bootstrap').then(({ settings, dictionary }) => {
                     const settingsChanged = JSON.stringify(state.settings) !== JSON.stringify(settings);
                     Object.assign(state, { settings, dictionary });
@@ -3549,8 +3908,9 @@ action('export-report',async()=>{
  const data=reportTab==='period'?state.periodExport:reportTab==='viewer'?state.viewerExport:compareData;
  const scopeOk=reportTab==='viewer'&&data?.scope==='all'?true:(!data?.room||data.room===reportScope());
  if(!data||!scopeOk||!$(reportTab==='period'?'report-result':reportTab+'-result').children.length||reportTab==='period'&&(!data.retention||!data.wordRank||data.partial))throw Error('请先完成查询，数据发生变化时请重新生成');
- const kind=reportTab,room=data.scope==='all'?'跨房':reportScope(),fmt=$('export-format').value,privacy=getExportPrivacy();
- const {model,png,markdown}=await import('./export.mjs'),m=model(kind,room,data,{privacy});
+ if(reportTab==='viewer'&&!Array.isArray(data.people))throw Error('当前为搜索候选列表，请先选择具体观众后再导出画像');
+ const kind=reportTab,room=data.scope==='all'?'跨房':reportScope(),fmt=$('export-format').value,privacy=getExportPrivacy(),hideFreeText=getExportHideText();
+ const {model,png,markdown}=await import('./export.mjs'),m=model(kind,room,data,{privacy,hideFreeText});
  const tag=privacy==='full'?'脱敏':room;
  await saveBlob(()=>fmt==='png'?png(m):new Blob([fmt==='md'?markdown(m):JSON.stringify(m,null,2)],{type:fmt==='md'?'text/markdown;charset=utf-8':'application/json'}),'B站-'+kind+'-'+tag+(privacy!=='off'?'-脱敏':'')+'.'+fmt,fmt);
 });
@@ -3750,11 +4110,11 @@ function cueTime(d,at,skip){
  return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,'0')).join(':');
 }
 function cues(){
- const d=state.replay,on=i=>$('cue-'+i).checked,fmt=$('cue-format').value,privacy=getExportPrivacy();
- const rows=[...d.events.filter(x=>x.group==='title'?on(0):x.group&&on(3)).map(x=>[x.at,x.title+' '+x.detail]),
- ...(on(1)?d.bookmarks.map(x=>[x.at,x.label+' '+x.note]):[]),
+ const d=state.replay,on=i=>$('cue-'+i).checked,fmt=$('cue-format').value,privacy=getExportPrivacy(),hideText=privacy==='full'&&getExportHideText();
+ const rows=[...d.events.filter(x=>x.group==='title'?on(0):(x.group&&x.group!=='conn'&&x.group!=='state'&&on(3))).map(x=>[x.at,x.title+' '+maskClientEventDetail(x,privacy)]),
+ ...(on(1)&&privacy!=='full'?d.bookmarks.map(x=>[x.at,x.label+' '+x.note]):[]),
  ...(on(2)?d.peaks.map(x=>[d.bins[x.i].at,x.metric==='yuan'?'营收峰值':'弹幕峰值']):[]),
- ...(on(4)?d.scs.filter(x=>x.price>=+$('cue-price').value).map(x=>[x.at,'SC ¥'+x.price+' '+(privacy!=='off'?maskClientName(x.user):x.user)+' '+x.text]):[])];
+ ...(on(4)?d.scs.filter(x=>x.price>=+$('cue-price').value).map(x=>[x.at,'SC ¥'+x.price+' '+(privacy!=='off'?maskClientName(x.user):x.user)+' '+(hideText?'（正文已隐藏）':x.text)]):[])];
  $('cue-text').value=(fmt==='csv'?'Timecode,Name\r\n':fmt==='md'?'# 场次纪要\n\n':'')+rows.sort((a,b)=>a[0]-b[0]).map(([at,label])=>{
  const ts=cueTime(d,at,on(5)),s=label.replace(/\s+/g,' ').trim();
  return fmt==='csv'?ts+':00,"'+s.replace(/^[=+@-]/,c=>"'"+c).replaceAll('"','""')+'"':(fmt==='md'?'- ':'')+ts+' '+s;
@@ -3883,6 +4243,8 @@ action('check-update-btn',async()=>{
  if(link)link.hidden=true;
  try{
   const res=await api('/api/check-update');
+  state.lastReleaseInfo=res;
+  renderVersionConsistency();
   if(res.hasUpdate){
    if(statusEl)statusEl.textContent='发现新版本v'+res.latestVersion+'（当前v'+res.currentVersion+'）'+(res.summary?' · '+res.summary.slice(0,60):'');
    if(link){link.href=res.releaseUrl;link.hidden=false;}
@@ -3897,6 +4259,23 @@ action('check-update-btn',async()=>{
   if(statusEl)statusEl.textContent=err.message||'检查更新失败';
   fail(err);
  }finally{btn.disabled=false;}
+});
+if($('version-refresh-btn'))action('version-refresh-btn',async()=>{await refreshVersionStatus();notice('已刷新组件与浏览器脚本版本状态');});
+if($('script-local-open-btn'))action('script-local-open-btn',async()=>{
+ await refreshVersionStatus();
+ const href=state.localUserscriptUrl||('http://127.0.0.1:'+(state.network?.port||18765)+'/local/bilibili-live-toolbox.user.js?token='+token);
+ window.open(href,'_blank','noopener');
+ notice('已打开本地配套脚本链接，脚本管理器将弹出安装/更新提示');
+});
+if($('script-local-download-btn'))action('script-local-download-btn',async()=>{
+ const blob=await api('/api/userscript',{binary:true});
+ const saved=await saveBlob(blob,'bilibili-live-toolbox-v'+(state.version||'2.3.0')+'.user.js','js');
+ if(!saved?.cancelled)notice('本地配套脚本已保存，拖入脚本管理器即可安装或更新');
+});
+if($('script-copy-url-btn'))action('script-copy-url-btn',async()=>{
+ const u=state.buildInfo?.userscriptUpdateUrl||'https://github.com/Madeline931/BilibiliLiveToolbox/releases/latest/download/bilibili-live-toolbox.user.js';
+ try{await navigator.clipboard.writeText(u);notice('已复制GitHub脚本更新地址');}
+ catch{notice('更新地址：'+u);}
 });
 
 /* Global Command Palette (Ctrl+K) */

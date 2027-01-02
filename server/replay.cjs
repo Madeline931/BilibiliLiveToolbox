@@ -50,13 +50,27 @@ function replay(a,p){
  const room=roomFor(a,p),id=p.get('scene');
  const {sc,from,stop,end,step,binCount,events,samples,coverage}=sceneBounds(a,room,id,p.get('minutes'));
  const bins=Array.from({length:binCount},(_,i)=>({at:from+i*step,to:Math.min(end,from+(i+1)*step-1),chats:0,speakers:0,yuan:0,records:0}));
- let likes=null;
+ let likes=null,dipLast=null;
  for(const m of samples){
    const b=bins[Math.floor((m.bucketAt-from)/step)];if(!b)continue;
    for(const k of ['online','onlineRank','watched'])if(m[k]!=null)b[k]=Math.max(b[k]||0,m[k]);
    if(m.likeCount!=null){
-     if(likes!=null)b.likes=(b.likes||0)+Math.max(0,m.likeCount-likes);
-     likes=m.likeCount;
+     if(likes==null){
+       likes=m.likeCount;
+       dipLast=null;
+     }else if(m.likeCount>=likes){
+       b.likes=(b.likes||0)+(m.likeCount-likes);
+       likes=m.likeCount;
+       dipLast=null;
+     }else if(dipLast!=null&&m.likeCount>dipLast){
+       // Confirmed counter reset followed by genuine upward ticks.
+       b.likes=(b.likes||0)+(m.likeCount-dipLast);
+       likes=m.likeCount;
+       dipLast=null;
+     }else{
+       // Single drop or stale/out-of-order sample: hold high-water mark to prevent double-counting on bounce-back.
+       dipLast=m.likeCount;
+     }
    }
  }
  const gaps=[];let cursor=from;
@@ -92,18 +106,62 @@ function replay(a,p){
  }
  const bookmarks=a.rows('SELECT * FROM scene_bookmarks WHERE room=? AND sceneId=? ORDER BY at',room,id);
  const scs=a.rows("SELECT time at,user,text,price FROM records WHERE room=? AND sceneId=? AND kind='sc' ORDER BY time",room,id);
- return {bookmarks,scs,from,stop,end,early,step,bins,gaps,offline,peaks,events};
+ const st=SE.deriveSceneState(sc);
+ const nextStart=a.one('SELECT startedAt FROM scenes WHERE room=? AND startedAt>? ORDER BY startedAt ASC LIMIT 1',room,sc.startedAt)?.startedAt||0;
+ const durationMs=Math.max(0,stop-from);
+ const offlineMs=offline.reduce((sum,[l,r])=>sum+Math.max(0,r-l),0);
+ const effectiveDurationMs=Math.max(0,durationMs-offlineMs);
+ const gapMs=gaps.reduce((sum,[l,r])=>sum+Math.max(0,r-l),0);
+ const coveredMs=Math.max(0,durationMs-gapMs);
+ const connEvents=events.filter(e=>e.group==='conn'||['WS_CONNECT','WS_DISCONNECT','WS_RECONNECT'].includes(e.type));
+ const wsDisconnects=connEvents.filter(e=>e.type==='WS_DISCONNECT');
+ const wsReconnects=connEvents.filter(e=>e.type==='WS_RECONNECT');
+ const wsReconnectTotalMs=wsReconnects.reduce((sum,e)=>sum+Math.max(0,Number(e.durationMs)||0),0);
+ const endUncertain=st==='INFERRED_ENDED'||(!sc.endedAt&&st!=='LIVE');
+ const observedRatio=durationMs>0?coveredMs/durationMs:null;
+ const integrity={
+   sceneState:st,
+   startedAt:from,
+   stopAt:stop,
+   endedAt:sc.endedAt||0,
+   endUncertain,
+   unconfirmedEndReason:endUncertain?(sc.inferredSource||''):'',
+   nextSceneStartedAt:nextStart||0,
+   durationMs,
+   effectiveDurationMs,
+   coveredMs,
+   coverageRatio:endUncertain?null:observedRatio,
+   observedCoverageRatio:observedRatio,
+   gapCount:gaps.length,
+   gapMs,
+   offlineCount:offline.length,
+   offlineMs,
+   wsTelemetryRecorded:connEvents.length>0,
+   wsDisconnectCount:connEvents.length>0?wsDisconnects.length:null,
+   wsReconnectCount:connEvents.length>0?wsReconnects.length:null,
+   wsReconnectTotalMs:connEvents.length>0?wsReconnectTotalMs:null,
+   wsReconnectAvgMs:wsReconnects.length>0?Math.round(wsReconnectTotalMs/wsReconnects.length):null,
+ };
+ return {bookmarks,scs,from,stop,end,early,step,bins,gaps,offline,peaks,events,integrity};
 }
-function replayBinContext(q,p){
+function replayBinContext(q,p,hooks={}){
  const a=q.archive,room=roomFor(a,p),id=p.get('scene');
  const from=Number(p.get('from')),to=Number(p.get('to'));
  if(!room||!id||!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||from>to||to-from>7200000)throw badInput('时间桶参数无效');
+ const full=p.get('full')==='1'||p.get('mode')==='full';
+ const PREVIEW_LIMIT=4000;
  q.dictionary();
+ const totalChats=a.one('SELECT count(*) n FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<=?',room,id,from,to)?.n||0;
  const wordMap=new Map(),emoteMap=new Map();
  let scanned=0;
- for(const raw of a.sql('SELECT payload FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<=? ORDER BY time ASC LIMIT 4000').iterate(room,id,from,to)){
+ const sql='SELECT payload FROM chats WHERE room=? AND sceneId=? AND time>=? AND time<=? ORDER BY time ASC'+(full?'':' LIMIT '+PREVIEW_LIMIT);
+ for(const raw of a.sql(sql).iterate(room,id,from,to)){
    const row=dataOf(raw);
    scanned++;
+   if(full&&(scanned&2047)===0){
+     if(hooks.isCancelled?.())throw Object.assign(Error('查询已取消'),{status:499,code:'ABORT_ERR'});
+     hooks.onProgress?.({scanned,total:totalChats,stage:'bin-context'});
+   }
    for(const w of q.tokens(row))wordMap.set(w,(wordMap.get(w)||0)+1);
    if(Array.isArray(row.emojis)&&row.emojis.length){
      const seen=new Set();
@@ -118,15 +176,17 @@ function replayBinContext(q,p){
      }
    }
  }
+ if(full)hooks.onProgress?.({scanned,total:totalChats,stage:'bin-context'});
  const words=[...wordMap].map(([word,count])=>({word,count})).sort((x,y)=>y.count-x.count||x.word.localeCompare(y.word)).slice(0,5);
  const emotes=[...emoteMap.values()].sort((x,y)=>y.count-x.count||String(x.name).localeCompare(String(y.name))).slice(0,3);
  const scs=a.rows("SELECT time,kind,user,uid,text,price FROM records WHERE room=? AND sceneId=? AND time>=? AND time<=? AND kind IN ('sc','guard') ORDER BY price DESC,time ASC LIMIT 3",room,id,from,to);
  const events=a.sceneEvents(room,id)
    .map(e=>({...JSON.parse(e.details||'{}'),type:e.type,at:e.occurredAt||e.observedAt}))
-   .filter(e=>e.at>=from&&e.at<=to)
+   .filter(e=>e.at>=from&&e.at<=to&&e.group!=='conn')
    .slice(0,3)
-   .map(e=>({type:e.type,title:e.title||e.type,detail:e.detail||'',at:e.at}));
- return {room,scene:id,from,to,scanned,words,emotes,scs,events};
+   .map(e=>({type:e.type,group:e.group||'',title:e.title||e.type,detail:e.detail||'',structured:e.structured||null,at:e.at}));
+ const truncated=!full&&totalChats>scanned;
+ return {room,scene:id,from,to,scanned,totalChats,truncated,mode:full?'full':'preview',sampleLimit:full?null:PREVIEW_LIMIT,words,emotes,scs,events};
 }
 function replayTerms(q,p){
  const a=q.archive,room=roomFor(a,p),id=p.get('scene');
@@ -173,8 +233,9 @@ function replayTerms(q,p){
  }
  return {room,scene:id,from,end,step,binCount,series:specs.map(({raw,mode,label,total,counts})=>({term:raw,mode,label,total,counts}))};
 }
-function sceneReport(q,p){
+function sceneReport(q,p,hooks={}){
  const a=q.archive,room=roomFor(a,p),id=p.get('scene');
+ const full=p.get('full')==='1'||p.get('mode')==='full';
  const rp=replay(a,new URLSearchParams({room,scene:id,minutes:p.get('minutes')||'5'}));
  const raw=a.one('SELECT payload FROM scenes WHERE room=? AND id=?',room,id);
  const sc=JSON.parse(raw.payload);
@@ -183,21 +244,35 @@ function sceneReport(q,p){
  const cov=q.coverage(sc,rp.stop,nextStart);
  const base=totals();
  const speakers=new Map(),payers=new Map(),gifts=new Map();
+ const latestNickByWho=new Map();
+ const trackNick=(who,nick,at)=>{
+   const cleanNick=String(nick||'').trim();
+   if(!who||!cleanNick)return;
+   const prev=latestNickByWho.get(who);
+   if(!prev||at>prev.at||(at===prev.at&&!prev.user))latestNickByWho.set(who,{user:cleanNick,at});
+ };
  const scHighlights=[];
  q.dictionary();
  const wordMap=new Map(),emoteMap=new Map();
  let chatSample=0;
  const SAMPLE_LIMIT=200000;
+ const totalChatHint=full?(a.one('SELECT count(*) n FROM chats WHERE room=? AND sceneId=?',room,id)?.n||0):0;
  for(const rawRow of a.sql('SELECT uid,user,time,guardLevel,text,payload FROM chats WHERE room=? AND sceneId=? ORDER BY time DESC,key DESC').iterate(room,id)){
    base.chats++;
+   if(full&&(base.chats&4095)===0){
+     if(hooks.isCancelled?.())throw Object.assign(Error('查询已取消'),{status:499,code:'ABORT_ERR'});
+     hooks.onProgress?.({scanned:base.chats,total:totalChatHint,stage:'scene-report'});
+   }
    const who=identity({room,uid:rawRow.uid,user:rawRow.user});
    if(who){
-     const s=speakers.get(who)||{key:who,uid:rawRow.uid||'',user:rawRow.user||'',count:0};
+     const nick=String(rawRow.user||'').trim();
+     trackNick(who,nick,rawRow.time);
+     const s=speakers.get(who)||{key:who,uid:rawRow.uid||'',user:nick,lastAt:rawRow.time,count:0};
      s.count++;
-     if(rawRow.user)s.user=rawRow.user;
+     if(nick&&(rawRow.time>s.lastAt||(rawRow.time===s.lastAt&&!s.user))){s.user=nick;s.lastAt=rawRow.time;}
      speakers.set(who,s);
    }
-   if(chatSample<SAMPLE_LIMIT){
+   if(full||chatSample<SAMPLE_LIMIT){
      chatSample++;
      const row=dataOf(rawRow);
      for(const w of q.tokens(row))wordMap.set(w,(wordMap.get(w)||0)+1);
@@ -215,15 +290,20 @@ function sceneReport(q,p){
      }
    }
  }
+ if(full)hooks.onProgress?.({scanned:base.chats,total:totalChatHint||base.chats,stage:'scene-report'});
  for(const rawRow of a.sql('SELECT uid,user,time,kind,price,guardLevel,text,payload FROM records WHERE room=? AND sceneId=? ORDER BY time ASC,key ASC').iterate(room,id)){
    const row=dataOf(rawRow);
    record(rawRow,base);
    const who=identity({room,uid:rawRow.uid,user:rawRow.user});
-   if(who&&(rawRow.price||0)>0){
-     const pay=payers.get(who)||{key:who,uid:rawRow.uid||'',user:rawRow.user||'',yuan:0,orders:0};
-     pay.yuan+=rawRow.price||0;pay.orders++;
-     if(rawRow.user)pay.user=rawRow.user;
-     payers.set(who,pay);
+   if(who){
+     const nick=String(rawRow.user||'').trim();
+     trackNick(who,nick,rawRow.time);
+     if((rawRow.price||0)>0){
+       const pay=payers.get(who)||{key:who,uid:rawRow.uid||'',user:nick,lastAt:rawRow.time,yuan:0,orders:0};
+       pay.yuan+=rawRow.price||0;pay.orders++;
+       if(nick&&(rawRow.time>pay.lastAt||(rawRow.time===pay.lastAt&&!pay.user))){pay.user=nick;pay.lastAt=rawRow.time;}
+       payers.set(who,pay);
+     }
    }
    if(rawRow.kind==='gift'){
      const gName=String(rawRow.text||row.giftName||row.giftId||'礼物').trim()||'礼物';
@@ -234,6 +314,17 @@ function sceneReport(q,p){
    }else if(rawRow.kind==='sc'){
      scHighlights.push({time:rawRow.time,user:rawRow.user||'',uid:rawRow.uid||'',text:rawRow.text||'',price:rawRow.price||0});
    }
+ }
+ // Align scene ranks to each viewer's latest valid nickname within this scene; keep event-time nickname on scHighlights.
+ for(const [who,s] of speakers){
+   const latest=latestNickByWho.get(who);
+   if(latest?.user)s.user=latest.user;
+   delete s.lastAt;
+ }
+ for(const [who,pay] of payers){
+   const latest=latestNickByWho.get(who);
+   if(latest?.user)pay.user=latest.user;
+   delete pay.lastAt;
  }
  scHighlights.sort((x,y)=>y.price-x.price||x.time-y.time);
  let peakOnline=null,peakRank=null,peakWatched=null,totalLikes=0;
@@ -278,6 +369,12 @@ function sceneReport(q,p){
    coverageRatio:cov.ratio,
    coverageUncertain:Boolean(cov.endUncertain),
    observedCoverageRatio:cov.observedRatio,
+   integrity:rp.integrity,
+   analysisMode:full?'full':'preview',
+   chatSampleSize:chatSample,
+   chatTotal:base.chats,
+   wordSampled:!full&&base.chats>SAMPLE_LIMIT,
+   sampleLimit:full?null:SAMPLE_LIMIT,
    chats:base.chats,
    speakers:speakerCount,
    yuan:rounded(base.yuan),
@@ -295,7 +392,7 @@ function sceneReport(q,p){
    trend,
    peaks:peakList,
    bookmarks:rp.bookmarks.map(m=>({at:m.at,label:m.label,category:m.category,note:m.note})),
-   events:rp.events.filter(e=>e.group&&e.group!=='state').slice(0,25).map(e=>({at:e.at,group:e.group,title:e.title||e.type,detail:e.detail||''})),
+   events:rp.events.filter(e=>e.group&&e.group!=='state'&&e.group!=='conn').slice(0,25).map(e=>({at:e.at,type:e.type,group:e.group,title:e.title||e.type,detail:e.detail||'',structured:e.structured||null})),
    wordRank:top([...wordMap].map(([word,count])=>({word,count}))),
    emojiRank:top([...emoteMap.values()]),
    speakerRank:top([...speakers.values()],'count',10),

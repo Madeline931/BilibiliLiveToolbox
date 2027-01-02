@@ -285,6 +285,34 @@ class Archive {
         return this.one('SELECT room FROM room_aliases WHERE alias=?', room)?.room || room;
     }
 
+    roomAliases() {
+        const map = {};
+        for (const row of this.rows('SELECT alias,room FROM room_aliases')) {
+            if (row.alias && row.room) map[row.alias] = row.room;
+        }
+        for (const row of this.rows("SELECT entered,room FROM monitored_rooms WHERE entered!='' AND entered!=room")) {
+            if (row.entered && row.room && !map[row.entered]) map[row.entered] = row.room;
+        }
+        return map;
+    }
+
+    resolveRoom(raw) {
+        const entered = roomId(raw);
+        if (!entered) return { entered: '', canonical: '', aliased: false, monitored: false, archived: false };
+        let canonical = this.canonical(entered);
+        if (canonical === entered) {
+            const byEntered = this.one('SELECT room FROM monitored_rooms WHERE entered=?', entered);
+            if (byEntered?.room) canonical = byEntered.room;
+        }
+        const monitored = Boolean(this.one('SELECT 1 FROM monitored_rooms WHERE room=?', canonical));
+        const archived = Boolean(
+            this.one('SELECT 1 FROM scenes WHERE room=? LIMIT 1', canonical)
+            || this.one('SELECT 1 FROM chats WHERE room=? LIMIT 1', canonical)
+            || this.one('SELECT 1 FROM records WHERE room=? LIMIT 1', canonical)
+        );
+        return { entered, canonical, aliased: canonical !== entered, monitored, archived };
+    }
+
     remember(meta) {
         const room = roomId(meta?.room);
         const uid = roomId(meta?.uid);
@@ -469,11 +497,11 @@ class Archive {
           for(const {sceneId} of this.rows('SELECT DISTINCT sceneId FROM '+table+' WHERE room=?',alias)){
             const target=swap(sceneId);
             if(table==='scene_metrics'){
-                    // Preserve non-overlapping signals when both room ids sampled the same minute.
-                    const fields=['watched','online','onlineRank','likeCount'];
-                    const updates=fields.map(k=>k+'=CASE WHEN excluded.updatedAt>=updatedAt THEN coalesce(excluded.'+k+','+k+') ELSE coalesce('+k+',excluded.'+k+') END');
+                    // Preserve minute peaks (MAX with NULL safety) for online/onlineRank/watched; latest valid for likeCount.
+                    const peakUpdates=['watched','online','onlineRank'].map(k=>k+'=CASE WHEN '+k+' IS NULL THEN excluded.'+k+' WHEN excluded.'+k+' IS NULL THEN '+k+' ELSE max('+k+',excluded.'+k+') END');
+                    const likeUpdate='likeCount=CASE WHEN excluded.updatedAt>=updatedAt THEN coalesce(excluded.likeCount,likeCount) ELSE coalesce(likeCount,excluded.likeCount) END';
                     this.run('INSERT INTO scene_metrics SELECT ?,?,bucketAt,watched,online,onlineRank,likeCount,updatedAt FROM scene_metrics WHERE room=? AND sceneId=? '+
-                        'ON CONFLICT(room,sceneId,bucketAt) DO UPDATE SET '+updates.join(',')+',updatedAt=max(updatedAt,excluded.updatedAt)',room,target,alias,sceneId);
+                        'ON CONFLICT(room,sceneId,bucketAt) DO UPDATE SET '+[...peakUpdates,likeUpdate].join(',')+',updatedAt=max(updatedAt,excluded.updatedAt)',room,target,alias,sceneId);
                     this.run('DELETE FROM scene_metrics WHERE room=? AND sceneId=?',alias,sceneId);
                     continue;
                 }

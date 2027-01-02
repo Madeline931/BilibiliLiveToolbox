@@ -57,13 +57,17 @@ function efficiency(out,ms){
 function addViewer(map,row,n=1){
  const id=identity(row);
  if(!id)return;
+ const nick=String(row.user||'').trim();
  let person=map.get(id);
  if(!person){
-   person={uid:id.startsWith('uid:')?row.uid:'',user:row.user.trim(),last:row.time,count:0};
+   person={uid:id.startsWith('uid:')?row.uid:'',user:nick,last:nick?row.time:-Infinity,count:0};
    map.set(id,person);
  }
  person.count+=n;
- if(row.time>=person.last){person.last=row.time;person.user=row.user.trim()}
+ if(nick&&row.time>=person.last){
+   person.last=row.time;
+   person.user=nick;
+ }
  return person;
 }
 function top(list,key='count',limit=10){

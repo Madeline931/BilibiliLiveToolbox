@@ -833,8 +833,12 @@ fn open_hud_window(app: &tauri::AppHandle) {
                             show_window(&h);
                             if let Some(room) = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "room").and_then(|(_, v)| sanitize_room_digits(&v)) {
                                 if let Some(main_win) = h.get_webview_window("main") {
+                                    let payload = serde_json::json!({ "kind": "room", "room": room });
+                                    let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
                                     let room_json = serde_json::to_string(&room).unwrap_or_else(|_| "\"\"".to_owned());
-                                    let _ = main_win.eval(format!("window.__bltFocusRoom && window.__bltFocusRoom({room_json});"));
+                                    let _ = main_win.eval(format!(
+                                        "if(window.__bltDeepLink){{window.__bltDeepLink({json});}}else if(window.__bltFocusRoom){{window.__bltFocusRoom({room_json});}}"
+                                    ));
                                 }
                             }
                         }
@@ -1308,6 +1312,7 @@ fn spawn_backend(backend: Backend, backend_ready: Arc<AtomicBool>,
             command.args(["--parent-pid",&std::process::id().to_string(),"--parent-stdin","--storage-progress"])
                 .env("TOOLBOX_PORT",port().to_string())
                 .env("TOOLBOX_APP_EXE",std::env::current_exe()?)
+                .env("TOOLBOX_DESKTOP_COMMIT", option_env!("BLT_GIT_COMMIT").unwrap_or("dev"))
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
             // Serialise spawn/registration with shutdown. Never hold this

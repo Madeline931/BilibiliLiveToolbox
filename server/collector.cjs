@@ -127,6 +127,11 @@ class RoomWorker {
         this.authenticatedAt = 0;
         this.lastBusinessFrameAt = 0;
         this.interrupted = false;
+        this.wsDisconnectedAt = 0;
+        this.wsDisconnectedSceneId = '';
+        this.wsDisconnectReason = '';
+        this.wsStopping = false;
+        this.wsConnectedScenes = new Set();
         this.verifying = null;
         this.verifyingCoverage = [];
         this.liveConfirmedSceneId = '';
@@ -172,6 +177,7 @@ class RoomWorker {
             startedAt:this.scene?.startedAt,
             metrics:this.live&&this.pulse&&this.pulse.sceneId===this.scene?.id?this.pulse.values:{},
             room: this.room,
+            entered: this.entry.entered || this.room,
             uid: this.entry.uid || '',
             enabled: true,
             watched: true,
@@ -297,6 +303,7 @@ class RoomWorker {
             }
             this.live = false; this.phase = '未开播'; this.lastError = '';
             this.owner.clearTimeout(this.retryTimer); this.retryTimer = null; this.fastReconnect = false;
+            this.wsDisconnectedAt = 0; this.wsDisconnectedSceneId = ''; this.wsDisconnectReason = '';
             this.socket?.terminate();
             if (prevLive === true) {
                 this.owner.onLiveTransition?.({
@@ -564,8 +571,33 @@ class RoomWorker {
         } catch {} finally { this.catalogLoading = false; }
     }
 
+    _recordConnEvent(type, reason, details, at = this.owner?.now?.() ?? Date.now()) {
+        const s = this.scene;
+        if (!s || !s.id || this.verifying) return;
+        const a = this.owner?.archive;
+        if (!a || typeof a.recordSceneEvent !== 'function') return;
+        try {
+            if (!a.one('SELECT 1 FROM scenes WHERE room=? AND id=?', this.room, s.id)) return;
+            const salt = type === 'WS_CONNECT' ? 'connect' : `${at}:${reason || ''}:${details?.disconnectedAt || 0}`;
+            const eventId = createHash('sha256')
+                .update(JSON.stringify([this.room, s.id, type, salt]))
+                .digest('hex');
+            a.recordSceneEvent({
+                eventId,
+                room: this.room,
+                sceneId: s.id,
+                type,
+                reason: String(reason || '').slice(0, 60),
+                source: 'desktop-ws',
+                observedAt: at,
+                details: { group: 'conn', ...details }
+            });
+        } catch {}
+    }
+
     async connect() {
         if (this.connecting || this.socket || this.retryTimer || !this.live || this.controller.signal.aborted) return;
+        this.wsStopping = false;
         this.connecting = true;
         this.phase = this.verifying ? '核实恢复中' : '正在认证';
         const signal = this.controller.signal;
@@ -596,18 +628,43 @@ class RoomWorker {
                 catch (error) { this.report(error); }
             });
             socket.on('pong', () => this.receivePong(socket));
-            socket.on('error', error => this.report(error));
+            socket.on('error', error => {
+                this.wsDisconnectReason = 'socket_error';
+                this.report(error);
+            });
             socket.on('close', () => {
                 if (this.socket !== socket) return;
                 clearTimeout(this.authTimer);
                 if (this.heartbeat != null) this.owner.clearInterval(this.heartbeat); this.heartbeat = null;
-                if (this.authenticated) {
+                const wasAuth = this.authenticated;
+                const now = this.owner?.now?.() ?? Date.now();
+                if (wasAuth) {
                     if (this.verifying && this.coveredFrom > 0 && this.lastBusinessFrameAt >= this.coveredFrom) {
                         this.verifyingCoverage.push([Math.max(this.verifying.startedAt, this.coveredFrom), this.lastBusinessFrameAt]);
                     }
                     try { this.saveScene(this.lastFrame); } catch (error) { this.report(error); }
                 }
                 if (this.live) this.interrupted = true;
+                if (wasAuth && this.live && !this.wsStopping && !this.controller.signal.aborted && this.scene && !this.scene.endedAt && !this.verifying) {
+                    const reason = this.wsDisconnectReason || 'socket_close';
+                    const reasonLabels = {
+                        silence_timeout: '静默超时断线',
+                        pong_timeout: '心跳超时断线',
+                        clock_gap: '系统休眠或时钟跳变',
+                        socket_error: '连接错误断开',
+                        heartbeat_error: '心跳发送失败',
+                        socket_close: '连接异常关闭'
+                    };
+                    if (!this.wsDisconnectedAt || this.wsDisconnectedSceneId !== this.scene.id) {
+                        this.wsDisconnectedAt = now;
+                        this.wsDisconnectedSceneId = this.scene.id;
+                    }
+                    this._recordConnEvent('WS_DISCONNECT', reason, {
+                        title: '采集断线',
+                        detail: reasonLabels[reason] || '连接异常断开'
+                    }, now);
+                }
+                this.wsDisconnectReason = '';
                 this.authenticated = false;
                 this.authenticatedAt = 0;
                 this.coveredFrom = 0;
@@ -632,7 +689,7 @@ class RoomWorker {
         if (socket.readyState !== WebSocket.OPEN) return;
         this.lastHeartbeat = now; this.lastPing = now; this.pingAnswered = false;
         try { socket.send(encodePacket(2, '[object Object]')); socket.ping(); }
-        catch (error) { this.report(error); socket.terminate(); }
+        catch (error) { this.wsDisconnectReason = 'heartbeat_error'; this.report(error); socket.terminate(); }
     }
 
     clockGap(socket, now) {
@@ -642,6 +699,7 @@ class RoomWorker {
         this._resetVerifying();
         this.liveConfirmedSceneId = '';
         this.fastReconnect = true; this.retries = 0;
+        this.wsDisconnectReason = 'clock_gap';
         socket.terminate();
         void this.owner.poll();
         return true;
@@ -659,6 +717,7 @@ class RoomWorker {
         this.lastTick = now;
         if (now - this.lastFrame >= SILENCE_TIMEOUT ||
             (this.lastPing > 0 && !this.pingAnswered && now - this.lastPing >= PONG_TIMEOUT)) {
+            this.wsDisconnectReason = now - this.lastFrame >= SILENCE_TIMEOUT ? 'silence_timeout' : 'pong_timeout';
             socket.terminate(); return;
         }
         if (now - this.lastHeartbeat >= HEARTBEAT_INTERVAL) this.sendHeartbeat(socket, now);
@@ -684,6 +743,24 @@ class RoomWorker {
             // Transport silence anchor only; lastBusinessFrameAt advances strictly on op=3 or op=5.
             this.lastFrame = now;
             if (!this.verifying) this.saveScene(now);
+            if (!this.verifying && this.scene && !this.scene.endedAt) {
+                if (!this.wsConnectedScenes.has(this.scene.id)) {
+                    this.wsConnectedScenes.add(this.scene.id);
+                    if (this.wsConnectedScenes.size > 32) this.wsConnectedScenes.delete(this.wsConnectedScenes.values().next().value);
+                    this._recordConnEvent('WS_CONNECT', 'connected', { title: '建立采集连接', detail: 'WebSocket认证成功' }, now);
+                }
+                if (this.wsDisconnectedAt > 0 && this.wsDisconnectedSceneId === this.scene.id) {
+                    const durationMs = Math.max(0, now - this.wsDisconnectedAt);
+                    this._recordConnEvent('WS_RECONNECT', 'reconnected', {
+                        title: '重连成功',
+                        disconnectedAt: this.wsDisconnectedAt,
+                        durationMs,
+                        detail: '耗时' + Math.max(1, Math.round(durationMs / 1000)) + '秒'
+                    }, now);
+                    this.wsDisconnectedAt = 0;
+                    this.wsDisconnectedSceneId = '';
+                }
+            }
             this.owner.change('rooms', this.room);
             this.lastTick = now; this.lastPong = 0; this.lastPing = 0; this.pingAnswered = false;
             if (this.heartbeat != null) this.owner.clearInterval(this.heartbeat);
@@ -914,6 +991,9 @@ class RoomWorker {
     }
 
     stop({ markShutdown = false } = {}) {
+        this.wsStopping = true;
+        this.wsDisconnectedAt = 0;
+        this.wsDisconnectedSceneId = '';
         this.controller.abort();
         clearInterval(this.writer);
         if (this.heartbeat != null) this.owner.clearInterval(this.heartbeat); this.heartbeat = null;

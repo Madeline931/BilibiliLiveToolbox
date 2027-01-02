@@ -169,8 +169,8 @@ test('v2.2.0 SQLite migration upgrades pre-v2.2.0 monitored_rooms and HTTP route
             status: 200,
             async json() {
                 return {
-                    tag_name: 'v2.3.0',
-                    html_url: 'https://github.com/Madeline931/BilibiliLiveToolbox/releases/tag/v2.3.0',
+                    tag_name: 'v9.9.0',
+                    html_url: 'https://github.com/Madeline931/BilibiliLiveToolbox/releases/tag/v9.9.0',
                     published_at: '2027-02-01T00:00:00Z',
                     body: '新增测试更新说明'
                 };
@@ -255,7 +255,7 @@ test('v2.2.0 SQLite migration upgrades pre-v2.2.0 monitored_rooms and HTTP route
     const upd = await req('/api/check-update');
     assert.equal(upd.status, 200);
     assert.equal(upd.data.hasUpdate, true);
-    assert.equal(upd.data.latestVersion, '2.3.0');
+    assert.equal(upd.data.latestVersion, '9.9.0');
     assert.match(upd.data.releaseUrl, /^https:\/\/github\.com\/Madeline931\/BilibiliLiveToolbox\//);
 });
 

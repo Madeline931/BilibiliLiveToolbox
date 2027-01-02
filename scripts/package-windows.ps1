@@ -17,11 +17,15 @@ try {
     [void](New-Item -ItemType Directory $stage)
     try {
       $esbuild = Join-Path $project 'node_modules/@esbuild/win32-x64/esbuild.exe'
-      & $esbuild server/main.cjs --bundle --platform=node --target=node24 --format=cjs --external:bufferutil --external:utf-8-validate "--outfile=$stage/server.cjs"
+      $gitCommit = try { (git rev-parse --short HEAD 2>$null).Trim() } catch { 'dev' }
+      if (-not $gitCommit) { $gitCommit = 'dev' }
+      $buildTime = (Get-Date).ToUniversalTime().ToString('o')
+      & $esbuild server/main.cjs --bundle --platform=node --target=node24 --format=cjs --external:bufferutil --external:utf-8-validate "--define:BLT_GIT_COMMIT=`"$gitCommit`"" "--define:BLT_BUILD_TIME=`"$buildTime`"" "--outfile=$stage/server.cjs"
       if ($LASTEXITCODE) { throw 'esbuild failed' }
       $assets = @{}
       foreach ($file in @('index.html','app.mjs','export.mjs','style.css','words.mjs','original-tiers.css','hud.html','hud.mjs','hud.css')) { $assets[$file] = Join-Path $project "web/$file" }
       $assets['schema.sql'] = Join-Path $project 'server/schema.sql'
+      $assets['bilibili-live-toolbox.user.js'] = Join-Path $project 'bilibili-live-toolbox.user.js'
       [IO.File]::WriteAllText("$stage/sea.json",(@{main="$stage/server.cjs";output="$stage/sea.blob";assets=$assets;disableExperimentalSEAWarning=$true} | ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
       node --experimental-sea-config "$stage/sea.json"
       if ($LASTEXITCODE) { throw 'SEA blob failed' }

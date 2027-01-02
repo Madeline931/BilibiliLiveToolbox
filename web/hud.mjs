@@ -10,15 +10,23 @@ let hudTab = 'chat';
 let opacityPct = 95;
 let lastAvatarKey = '';
 let lastOrbKey = '';
+let feedAbort = null;
+let pollAbort = null;
+let feedSeq = 0;
+let pollSeq = 0;
+let feedDebounceTimer = null;
+let renderedFeedRoom = '';
+let renderedFeedScene = '';
 
 function hudCmd(path) {
     try { window.open('/__hud/' + path, '_blank'); } catch {}
 }
 
-async function api(path) {
+async function api(path, signal) {
     const res = await fetch(path, {
         headers: { 'X-Toolbox-Token': token },
-        cache: 'no-store'
+        cache: 'no-store',
+        signal
     });
     if (!res.ok) throw Error('HTTP ' + res.status);
     return res.json();
@@ -73,8 +81,32 @@ function applyMode(nextMode, notifyHost = true) {
     if (mode === 'bar') {
         setTimeout(() => {
             syncBarResponsiveLayout();
-            void refreshFeed(currentRoom());
+            scheduleFeedRefresh(currentRoom(), true);
         }, 40);
+    } else {
+        cancelFeedRequest();
+    }
+}
+
+function cancelFeedRequest() {
+    clearTimeout(feedDebounceTimer);
+    feedDebounceTimer = null;
+    if (feedAbort) {
+        try { feedAbort.abort(); } catch {}
+        feedAbort = null;
+    }
+}
+
+function scheduleFeedRefresh(r, immediate = false) {
+    clearTimeout(feedDebounceTimer);
+    feedDebounceTimer = null;
+    if (immediate) {
+        void refreshFeed(r);
+    } else {
+        feedDebounceTimer = setTimeout(() => {
+            feedDebounceTimer = null;
+            void refreshFeed(currentRoom());
+        }, 120);
     }
 }
 
@@ -187,27 +219,45 @@ function renderBar(r) {
 async function refreshFeed(r) {
     if (!isPanelTall()) return;
     const box = $('hud-feed');
-    if (!r || !r.live) {
+    cancelFeedRequest();
+    const seq = ++feedSeq;
+    const targetRoom = r?.room || '';
+    const targetScene = r?.sceneId || '';
+    if (renderedFeedRoom !== targetRoom || renderedFeedScene !== targetScene) {
         box.replaceChildren();
+        renderedFeedRoom = targetRoom;
+        renderedFeedScene = targetScene;
+    }
+    if (!r || !r.live) {
         const empty = document.createElement('div');
         empty.className = 'hud-empty';
         empty.textContent = r ? '当前房间未开播，开播后自动刷新实时流' : '请在主窗口添加监测房间';
-        box.append(empty);
+        box.replaceChildren(empty);
         return;
     }
+    if (!targetScene) {
+        const empty = document.createElement('div');
+        empty.className = 'hud-empty';
+        empty.textContent = '本场正在建档，稍候自动刷新实时流';
+        box.replaceChildren(empty);
+        return;
+    }
+    const controller = feedAbort = new AbortController();
+    const isChat = hudTab === 'chat';
     try {
-        const isChat = hudTab === 'chat';
         const endpoint = isChat
-            ? `/api/chats?room=${encodeURIComponent(r.room)}&limit=18&order=desc`
-            : `/api/records?room=${encodeURIComponent(r.room)}&limit=18&order=desc&min=10`;
-        const data = await api(endpoint);
+            ? `/api/chats?room=${encodeURIComponent(targetRoom)}&scene=${encodeURIComponent(targetScene)}&liveWindow=1&limit=18&order=desc`
+            : `/api/records?room=${encodeURIComponent(targetRoom)}&scene=${encodeURIComponent(targetScene)}&liveWindow=1&limit=18&order=desc&min=10`;
+        const data = await api(endpoint, controller.signal);
+        if (controller.signal.aborted || seq !== feedSeq || selectedRoom !== targetRoom || hudTab !== (isChat ? 'chat' : 'hv')) return;
+        const latestRoomObj = rooms.find(x => x.room === targetRoom);
+        if (!latestRoomObj || !latestRoomObj.live || (latestRoomObj.sceneId || '') !== targetScene) return;
         const items = (data.items || []).slice(0, 14).reverse();
         if (!items.length) {
-            box.replaceChildren();
             const empty = document.createElement('div');
             empty.className = 'hud-empty';
             empty.textContent = isChat ? '本场暂无弹幕' : '本场暂无≥¥10的高价值礼物或SC';
-            box.append(empty);
+            box.replaceChildren(empty);
             return;
         }
         const nodes = items.map(it => {
@@ -231,20 +281,33 @@ async function refreshFeed(r) {
         });
         box.replaceChildren(...nodes);
         box.scrollTop = box.scrollHeight;
-    } catch {}
+    } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+    } finally {
+        if (feedAbort === controller) feedAbort = null;
+    }
 }
 
 async function poll() {
     applyThemeHint();
+    if (pollAbort) {
+        try { pollAbort.abort(); } catch {}
+    }
+    const controller = pollAbort = new AbortController();
+    const seq = ++pollSeq;
     try {
-        const data = await api('/api/live-wall');
+        const data = await api('/api/live-wall', controller.signal);
+        if (controller.signal.aborted || seq !== pollSeq) return;
         rooms = (data.rooms || []).sort((a, b) => Number(!!b.live) - Number(!!a.live) || Number(!!b.pinned) - Number(!!a.pinned));
         const r = currentRoom();
         renderOrb(r);
         renderBar(r);
         await refreshFeed(r);
-    } catch {
+    } catch (err) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
         $('hud-room-name').textContent = '等待本地服务…';
+    } finally {
+        if (pollAbort === controller) pollAbort = null;
     }
 }
 
@@ -302,7 +365,7 @@ $('hud-prev').addEventListener('click', () => {
     const r = currentRoom();
     renderOrb(r);
     renderBar(r);
-    void refreshFeed(r);
+    scheduleFeedRefresh(r, true);
 });
 $('hud-next').addEventListener('click', () => {
     if (!rooms.length) return;
@@ -312,12 +375,12 @@ $('hud-next').addEventListener('click', () => {
     const r = currentRoom();
     renderOrb(r);
     renderBar(r);
-    void refreshFeed(r);
+    scheduleFeedRefresh(r, true);
 });
 $('hud-height-toggle').addEventListener('click', () => {
     const nextH = isPanelTall() ? 84 : 284;
     hudCmd('height?h=' + nextH);
-    setTimeout(() => { syncBarResponsiveLayout(); void refreshFeed(currentRoom()); }, 60);
+    setTimeout(() => { syncBarResponsiveLayout(); scheduleFeedRefresh(currentRoom(), true); }, 60);
 });
 $('hud-main').addEventListener('click', () => {
     const r = currentRoom();
@@ -329,20 +392,21 @@ $('hud-tab-chat').addEventListener('click', () => {
     try { localStorage.setItem('toolbox.hudTab', hudTab); } catch {}
     $('hud-tab-chat').classList.add('active');
     $('hud-tab-hv').classList.remove('active');
-    void refreshFeed(currentRoom());
+    scheduleFeedRefresh(currentRoom(), true);
 });
 $('hud-tab-hv').addEventListener('click', () => {
     hudTab = 'hv';
     try { localStorage.setItem('toolbox.hudTab', hudTab); } catch {}
     $('hud-tab-hv').classList.add('active');
     $('hud-tab-chat').classList.remove('active');
-    void refreshFeed(currentRoom());
+    scheduleFeedRefresh(currentRoom(), true);
 });
 $('hud-opacity').addEventListener('input', e => applyOpacity(e.target.value, true));
 
 window.addEventListener('resize', () => {
     syncBarResponsiveLayout();
-    if (isPanelTall()) void refreshFeed(currentRoom());
+    if (isPanelTall()) scheduleFeedRefresh(currentRoom(), false);
+    else cancelFeedRequest();
 });
 
 applyThemeHint();

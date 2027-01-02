@@ -104,6 +104,10 @@ function stream(a,room,from,to,kind,cutoff=to){
    if(row.price>0)addViewer(payers,row,row.price);
    if(row.kind==='guard'&&identity(row)?.startsWith('uid:'))guards.add(row.uid);
  }
+ for(const [id,p] of payers){
+   const sp=people.get(id);
+   if(sp?.user&&sp.last>=p.last){p.user=sp.user;p.last=sp.last;}
+ }
  for(const b of [...hours,...weekdays])b.yuan=rounded(b.yuan);
  const uids=[...people.values()].filter(x=>x.uid).map(x=>x.uid);
  const summary=efficiency({...out,...timing,room,from,to,hours,weekdays,activeScenes:seen.size,anonymousChats,

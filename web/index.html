@@ -136,8 +136,10 @@
     <label>粒度 <select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每5分钟</option><option value="15">每15分钟</option><option value="30">每30分钟</option></select></label>
     <div id="replay-view-mode" class="segmented-mini" role="group" aria-label="时间轴显示模式"><button id="replay-mode-fit" type="button" class="active">一屏概览</button><button id="replay-mode-scroll" type="button">展开细节</button></div>
     <div class="scene-export-group">
+      <label class="scene-full-toggle" title="默认热词与表情采样分析最近20万条弹幕；勾选后在后台完整分析本场全部弹幕（支持随时取消）"><input id="scene-export-full" type="checkbox" autocomplete="off"><span>全量热词</span></label>
       <select id="scene-export-format" aria-label="单场战报导出格式"><option value="png">战报PNG</option><option value="md">战报MD</option><option value="json">战报JSON</option></select>
       <button id="scene-export-btn" type="button" class="subtle" disabled>导出战报</button>
+      <button id="scene-export-cancel" type="button" class="danger-outline" hidden>取消分析</button>
     </div>
   </div>
 </div>
@@ -170,10 +172,11 @@
   <div id="bin-context" class="bin-context-box" aria-live="polite" hidden></div>
 </div>
 <div id="highlights" class="toolbar peaks-bar"></div>
+<div id="integrity-card" class="integrity-card" hidden></div>
 <details id="notebook" class="sub-details"><summary>场次标签、笔记与书签</summary>
 <div class="toolbar notebook-bar"><input id="tags" autocomplete="off" placeholder="标签，以逗号分隔" aria-label="场次标签"><div class="combo-wrap"><input id="tag-pick" autocomplete="off" placeholder="选择已有标签" aria-label="添加标签" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="tag-options"><div id="tag-options" class="combo-menu" role="listbox" hidden></div></div><button id="meta-save" type="button" class="primary">保存笔记与标签</button></div>
 <textarea id="scene-note" maxlength="50000" aria-label="场次笔记" placeholder="记录这场直播…"></textarea><div id="marks" class="marks-list"></div></details>
-<details class="sub-details"><summary>采集空档、停播区间和场次事件</summary><div class="toolbar compact"><label>事件类型 <select id="moment-filter"><option value="">全部</option><option value="state">场次状态</option><option value="title">标题变更</option><option value="lot">天选</option><option value="pk">PK</option><option value="block">禁言</option></select></label></div><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
+<details class="sub-details"><summary>采集空档、停播区间和场次事件</summary><div class="toolbar compact"><label>事件类型 <select id="moment-filter"><option value="">全部</option><option value="state">场次状态</option><option value="conn">连接与断线</option><option value="title">标题变更</option><option value="lot">天选</option><option value="pk">PK</option><option value="block">禁言</option></select></label></div><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
       <section id="kpis" class="kpis" aria-label="弹幕指标"></section>
       <article class="glass chart-card"><div class="section-head chart-head"><h2>近10分钟弹幕</h2><div id="chart-meta" class="chart-meta-chips"></div></div><div class="mini-bar-chart"><div id="trend-yaxis" class="mini-yaxis" aria-hidden="true"></div><div class="mini-bar-col"><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div><div class="mini-xaxis-label" aria-hidden="true">北京时间（每分钟）</div></div></div></article>
       <div class="streams ranks">
@@ -364,8 +367,16 @@
             <select id="export-privacy-default" class="privacy-select" aria-label="默认导出隐私脱敏">
               <option value="off">关闭（保留完整昵称、UID与房间号）</option>
               <option value="audience">仅脱敏观众（保留主播与房间号，观众昵称与UID打码）</option>
-              <option value="full">全脱敏（连房间号、主播名与观众信息全部打码）</option>
+              <option value="full">全脱敏（连房间号、主播名、场次ID与PK对手全部打码，默认隐藏书签与备注）</option>
             </select>
+            <small class="muted">提示：仅脱敏结构化身份字段；弹幕正文、SC正文、手动书签等自由输入内容可能包含个人信息。</small>
+          </label>
+          <label class="toggle-tile" for="export-privacy-hide-text">
+            <span class="toggle-copy">
+              <strong>全脱敏时同步隐藏弹幕与SC正文</strong>
+              <small class="muted">仅在「脱敏：全部」模式下生效，导出CSV/战报/空降目录时将自由正文替换为（正文已隐藏）。</small>
+            </span>
+            <input id="export-privacy-hide-text" type="checkbox" autocomplete="off">
           </label>
           <div class="mono-box export-dir-box" id="export-dir-display">未设置默认导出目录（每次询问或使用系统下载目录）</div>
           <div class="card-actions">
@@ -396,13 +407,25 @@
           </label>
           <div class="splash-setting-row" id="update-check-row">
             <div class="splash-setting-info">
-              <strong>当前版本 <span id="app-version-tag">v2.2.0</span></strong>
+              <strong>当前版本 <span id="app-version-tag">v2.3.0</span> <small id="app-build-tag" class="muted"></small></strong>
               <small id="update-status" class="muted">手动检查GitHub最新Release，不进行后台联网上报。</small>
             </div>
             <div class="card-actions">
               <button id="check-update-btn" type="button" class="subtle">检查更新</button>
               <a id="update-download-link" class="button primary" href="https://github.com/Madeline931/BilibiliLiveToolbox/releases" target="_blank" rel="noopener" hidden>前往下载</a>
             </div>
+          </div>
+          <div class="version-consistency-box" id="version-consistency-box">
+            <div class="version-box-head">
+              <strong>组件与脚本版本一致性</strong>
+              <div class="card-actions">
+                <button id="version-refresh-btn" type="button" class="subtle">刷新状态</button>
+                <button id="script-local-open-btn" type="button" class="subtle">打开本地配套脚本</button>
+                <button id="script-local-download-btn" type="button" class="subtle">下载本地脚本</button>
+                <button id="script-copy-url-btn" type="button" class="subtle">复制更新地址</button>
+              </div>
+            </div>
+            <div id="version-consistency-body" class="version-consistency-body"></div>
           </div>
         </article>
 

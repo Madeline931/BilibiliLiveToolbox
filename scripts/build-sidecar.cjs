@@ -46,13 +46,21 @@ async function main() {
     const blob = path.join(stage, 'sea.blob');
     if (!injectOnly) {
     const esbuild = require('esbuild');
+    let gitCommit = 'dev';
+    try { gitCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: project, encoding: 'utf8' }).trim() || 'dev'; } catch {}
+    const buildTime = new Date().toISOString();
+    const buildDefines = {
+        BLT_PREVIEW: String(preview),
+        BLT_GIT_COMMIT: JSON.stringify(gitCommit),
+        BLT_BUILD_TIME: JSON.stringify(buildTime)
+    };
     // Node 26 has a native SEA builder. Resolve modules from each importer
     // so bundling works even when Windows restricts listing parent folders.
     const nativeSea = process.platform==='win32' && Number(process.versions.node.split('.')[0])>=26;
     if (nativeSea) {
         const {createRequire,isBuiltin}=require('node:module');
         const load=createRequire(path.join(project,'package.json'));
-        const result=await esbuild.build({define:{BLT_PREVIEW:String(preview)},
+        const result=await esbuild.build({define:buildDefines,
             entryPoints:[frozen?'./scripts/frozen-entry.cjs':'./server/main.cjs'],write:false,bundle:true,platform:'node',target:'node24',format:'cjs',
             plugins:[{name:'node-resolver',setup(build){
                 build.onResolve({filter:/.*/},args=>{
@@ -69,11 +77,14 @@ async function main() {
         });
         fs.writeFileSync(bundled,result.outputFiles[0].contents);
     } else await esbuild.build({ entryPoints: [path.join(project, 'server', 'main.cjs')], outfile: bundled,
-        define:{BLT_PREVIEW:String(preview)}, bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
+        define:buildDefines, bundle: true, platform: 'node', target: 'node24', format: 'cjs', external: ['bufferutil', 'utf-8-validate'] });
     const files = frozen?[]:['index.html', 'app.mjs', 'export.mjs', 'style.css', 'words.mjs', 'original-tiers.css', 'hud.html', 'hud.mjs', 'hud.css'];
     const config = path.join(stage, 'sea.json');
     const assets = Object.fromEntries(files.map(file => [file, path.join(project, 'web', file)]));
     assets['schema.sql'] = path.join(project, 'server', 'schema.sql');
+    if (!frozen && fs.existsSync(path.join(project, 'bilibili-live-toolbox.user.js'))) {
+        assets['bilibili-live-toolbox.user.js'] = path.join(project, 'bilibili-live-toolbox.user.js');
+    }
     if (nativeSea) {
         const candidate=path.join(stage,'toolbox-server.exe');
         fs.writeFileSync(config, JSON.stringify({main:'server.cjs',output:candidate,assets,disableExperimentalSEAWarning:true}));
