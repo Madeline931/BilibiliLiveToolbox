@@ -261,11 +261,14 @@ test('v2.2.0 SQLite migration upgrades pre-v2.2.0 monitored_rooms and HTTP route
 
 test('v2.2.0 UI, Rust shell, and GitHub Actions workflow contracts stay intact', () => {
     const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+    const appJs = fs.readFileSync(path.join(root, 'web/app.mjs'), 'utf8');
     const rust = fs.readFileSync(path.join(root, 'src-tauri/src/main.rs'), 'utf8');
     const ci = fs.readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
     const rel = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
 
     assert.doesNotMatch(html, /<progress\b|\sstyle=|<script(?![^>]*\bsrc=)/i);
+    assert.ok(!appJs.includes('setUiSkin('), 'app.mjs should not call undefined setUiSkin');
+    assert.ok(!appJs.includes("section:'切换UI皮肤'"), 'Ctrl+K palette should not include removed UI skin section');
     assert.equal((html.match(/role="tab"/g) || []).length, 3);
     for (const id of ['cmd-dialog', 'cmd-open', 'notify-settings', 'desktop-close-action', 'check-update-btn', 'room-org-dialog', 'room-group-dialog', 'wall-group']) {
         assert.ok(html.includes(`id="${id}"`), `index.html contains #${id}`);

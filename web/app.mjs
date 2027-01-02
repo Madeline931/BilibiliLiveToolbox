@@ -3316,23 +3316,11 @@ function buildCommandItems(query){
  }
  if(state.local&&!state.preview){
   const quickActions=[
-   ['选择UI皮肤弹窗','可视化预览并切换8+1套护眼主题','皮肤',()=>{renderSkinPicker();if(!$('skin-dialog').open)$('skin-dialog').showModal();}],
    [state.notifications?.enabled?'暂停全部Windows开播提醒':'恢复Windows开播提醒','一键切换系统通知总开关','提醒',()=>void saveNotifyPatch({enabled:!state.notifications?.enabled},state.notifications?.enabled?'已暂停Windows系统通知':'已恢复Windows系统通知').catch(fail)],
    ['检查GitHub新版本','手动查询最新Release安装包','更新',()=>{chooseTab('settings');setTimeout(()=>$('check-update-btn')?.click(),80);}]
   ];
   for(const [title,sub,tag,run] of quickActions){
    if(match(title,sub,tag))items.push({section:'快捷操作',title,sub,tag,run});
-  }
- }
- for(const skin of UI_SKINS){
-  if(match(skin.name,skin.id,skin.desc,'皮肤','主题',skin.tag)){
-   items.push({
-    section:'切换UI皮肤',
-    title:'切换皮肤：'+skin.name,
-    sub:skin.desc,
-    tag:skin.tag,
-    run:()=>{setUiSkin(skin.id);notice('已切换UI皮肤：'+skin.name);}
-   });
   }
  }
  return items.slice(0,24);

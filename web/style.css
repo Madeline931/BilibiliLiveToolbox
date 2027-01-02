@@ -2311,6 +2311,7 @@ dialog .section-head,#account-status,#qr-content,#account-dialog .toolbar{margin
   flex:1;min-width:0;border:none;background:transparent;padding:4px 0;font-size:.96rem;color:var(--text);
   outline:none;box-shadow:none;
 }
+.cmd-search-bar input:focus{outline:none;box-shadow:none;border-color:transparent}
 .cmd-list{max-height:min(420px,58vh);overflow:auto;padding:8px;display:grid;gap:4px}
 .cmd-section{font-size:.73rem;font-weight:700;color:var(--muted);padding:6px 10px 2px;letter-spacing:.03em}
 .cmd-item{
