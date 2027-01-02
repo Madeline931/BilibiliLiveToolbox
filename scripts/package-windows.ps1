@@ -20,7 +20,7 @@ try {
       & $esbuild server/main.cjs --bundle --platform=node --target=node24 --format=cjs --external:bufferutil --external:utf-8-validate "--outfile=$stage/server.cjs"
       if ($LASTEXITCODE) { throw 'esbuild failed' }
       $assets = @{}
-      foreach ($file in @('index.html','app.mjs','export.mjs','style.css','words.mjs','original-tiers.css')) { $assets[$file] = Join-Path $project "web/$file" }
+      foreach ($file in @('index.html','app.mjs','export.mjs','style.css','words.mjs','original-tiers.css','hud.html','hud.mjs','hud.css')) { $assets[$file] = Join-Path $project "web/$file" }
       $assets['schema.sql'] = Join-Path $project 'server/schema.sql'
       [IO.File]::WriteAllText("$stage/sea.json",(@{main="$stage/server.cjs";output="$stage/sea.blob";assets=$assets;disableExperimentalSEAWarning=$true} | ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
       node --experimental-sea-config "$stage/sea.json"
