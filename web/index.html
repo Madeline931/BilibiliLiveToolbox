@@ -105,29 +105,49 @@
           <label>结束 <input id="history-to" type="datetime-local" autocomplete="off"></label>
         </div>
         <details id="rollup"><summary>全房间跨场合计</summary><button type="button" id="calculate-rollup">统计所选房间全部场次</button><div id="rollup-result" class="analysis-region" aria-live="polite"></div></details>
-        <p id="coverage" class="muted">选择单场直播可查看采集覆盖率与标题历史。</p>
-        <details id="scene-details" hidden><summary>标题记录与采集时段</summary><h3>标题记录</h3><ul id="title-history"></ul><h3>采集时段</h3><ul id="coverage-gaps"></ul></details>
+        <p id="coverage" class="muted coverage-banner">选择单场直播可查看采集覆盖率与标题历史。</p>
+        <details id="scene-details" class="sub-details" hidden><summary>标题记录与采集时段</summary><div class="scene-details-body"><h3>标题记录</h3><ul id="title-history" class="title-history-list"></ul><h3>采集时段</h3><ul id="coverage-gaps" class="coverage-gap-list"></ul></div></details>
       </section>
       <div id="history-progress" class="view-progress" role="status" aria-live="polite" hidden></div>
       <article id="recap" class="glass report" hidden>
 <div class="section-head"><h2>直播日历</h2><input type="month" id="recap-month" autocomplete="off" aria-label="北京时间月份"></div>
-<p class="muted">北京时间 · 色深表示当天已归场弹幕量，点日期选择直播。</p>
-<div id="heatmap" class="heatmap"></div><div id="day-scenes" class="toolbar"></div>
+<p class="muted">北京时间 · 色深表示当天已归场弹幕量，点击日期选择场次。</p>
+<div id="heatmap" class="heatmap"></div><div id="day-scenes" class="toolbar day-scenes-bar"></div>
 <div id="replay-panel" hidden>
-<div class="section-head"><h2>全场时间轴</h2><select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每5分钟</option><option value="15">每15分钟</option><option value="30">每30分钟</option></select></div>
-<div class="toolbar"><label>曲线 <select id="pulse-axis"><option value="">弹幕与营收</option><option value="chats">弹幕</option><option value="yuan">营收</option><option value="online">在线</option><option value="onlineRank">高能榜</option><option value="watched">看过</option><option value="likes">点赞增量</option></select></label><span id="pulse-value"></span></div>
-<p class="muted" id="recap-meta"></p>
-<div id="pulse-line"></div>
-<div class="replay-chart-box"><div id="replay-yaxis" class="replay-yaxis" aria-hidden="true"></div><div class="replay-scroll-col"><div class="replay-strip" id="replay-strip"></div><div id="replay-xaxis" class="replay-xaxis" aria-hidden="true"></div></div></div>
-<p id="bin-focus" class="analysis-text" aria-live="polite"></p>
-<div class="toolbar"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
+<div class="section-head replay-head">
+  <div class="replay-head-title">
+    <h2>全场时间轴</h2>
+    <span id="pulse-value" class="muted"></span>
+  </div>
+  <div class="toolbar compact replay-controls">
+    <div id="replay-chart-type" class="segmented-mini" role="group" aria-label="图表样式"><button id="replay-type-bar" type="button" class="active">柱状图</button><button id="replay-type-line" type="button">曲线图</button></div>
+    <label>粒度 <select id="recap-step" aria-label="分桶时长"><option value="1">每分钟</option><option value="5">每5分钟</option><option value="15">每15分钟</option><option value="30">每30分钟</option></select></label>
+    <div id="replay-view-mode" class="segmented-mini" role="group" aria-label="时间轴显示模式"><button id="replay-mode-fit" type="button" class="active">一屏概览</button><button id="replay-mode-scroll" type="button">展开细节</button></div>
+  </div>
+</div>
+<div class="replay-legend-bar" id="recap-meta" role="group" aria-label="时间轴指标显示开关"></div>
+<div class="replay-chart-box" id="replay-chart-box">
+  <div id="replay-yaxis" class="replay-yaxis" aria-hidden="true"></div>
+  <div class="replay-scroll-col" id="replay-scroll-col">
+    <div class="replay-scroll-track" id="replay-scroll-track">
+      <div class="replay-strip" id="replay-strip"></div>
+      <div id="pulse-line" class="replay-curve" hidden></div>
+      <div id="replay-xaxis" class="replay-xaxis" aria-hidden="true"></div>
+    </div>
+  </div>
+  <div id="replay-yaxis-right" class="replay-yaxis replay-yaxis-right" aria-hidden="true" hidden></div>
+</div>
+<div class="replay-focus-bar">
+  <div id="bin-focus" class="analysis-text bin-focus-box" aria-live="polite"></div>
+  <div class="toolbar compact replay-focus-actions"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
+</div>
+<div id="highlights" class="toolbar peaks-bar"></div>
 <details id="notebook" class="sub-details"><summary>场次标签、笔记与书签</summary>
 <div class="toolbar notebook-bar"><input id="tags" autocomplete="off" placeholder="标签，以逗号分隔" aria-label="场次标签"><div class="combo-wrap"><input id="tag-pick" autocomplete="off" placeholder="选择已有标签" aria-label="添加标签" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="tag-options"><div id="tag-options" class="combo-menu" role="listbox" hidden></div></div><button id="meta-save" type="button" class="primary">保存笔记与标签</button></div>
 <textarea id="scene-note" maxlength="50000" aria-label="场次笔记" placeholder="记录这场直播…"></textarea><div id="marks" class="marks-list"></div></details>
-<div id="highlights" class="toolbar"></div>
 <details class="sub-details"><summary>采集空档、停播区间和场次事件</summary><div class="toolbar compact"><label>事件类型 <select id="moment-filter"><option value="">全部</option><option value="state">场次状态</option><option value="title">标题变更</option><option value="lot">天选</option><option value="pk">PK</option><option value="block">禁言</option></select></label></div><div id="recap-events" class="analysis-region" aria-live="polite"></div></details></div></article>
       <section id="kpis" class="kpis" aria-label="弹幕指标"></section>
-      <article class="glass chart-card"><div class="section-head chart-head"><h2>近10分钟弹幕</h2><div id="chart-meta" class="chart-meta-chips"></div></div><div class="mini-bar-chart"><div id="trend-yaxis" class="mini-yaxis" aria-hidden="true"></div><div class="mini-bar-col"><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div><div class="mini-xaxis-label" aria-hidden="true">横轴：时间(北京时间)</div></div></div></article>
+      <article class="glass chart-card"><div class="section-head chart-head"><h2>近10分钟弹幕</h2><div id="chart-meta" class="chart-meta-chips"></div></div><div class="mini-bar-chart"><div id="trend-yaxis" class="mini-yaxis" aria-hidden="true"></div><div class="mini-bar-col"><div id="trend" role="img" aria-label="最近十分钟弹幕数量"></div><div class="mini-xaxis-label" aria-hidden="true">北京时间（每分钟）</div></div></div></article>
       <div class="streams ranks">
         <article class="glass"><h2>高频词Top10</h2><div id="word-rank"></div></article>
         <article class="glass"><h2>热门表情Top10</h2><div id="emoji-rank"></div></article>
@@ -155,7 +175,7 @@
         <details class="adv-filter"><summary class="adv-summary"><span class="adv-title">高级筛选</span><span class="adv-hint" title="空格表示同时匹配，|或OR表示任选，-表示排除，双引号保留精确短语">语法：空格同时 · |或OR任选 · -排除 · "短语"</span><span id="engine" class="engine-badge"></span></summary>
 <div class="adv-body"><div class="toolbar adv-row"><input id="medal" autocomplete="off" aria-label="粉丝牌" placeholder="粉丝牌名称"><label class="adv-num"><span>最低等级</span><input id="level" autocomplete="off" type="number" min="0" max="999" placeholder="不限"></label>
 <select id="history-guard" aria-label="大航海等级"><option value="">全部等级</option><option value="any">大航海</option><option value="1">总督</option><option value="2">提督</option><option value="3">舰长</option></select></div>
-<div class="toolbar adv-toggles"><label class="switch-right" title="忽略大小写，每页至多1000条候选，每字段前1024字符，100 ms超时，仅分页查看"><span>正则模式(限时)</span><input id="regex" autocomplete="off" type="checkbox"></label><label class="switch-right"><span>仅含表情</span><input id="emoji-only" autocomplete="off" type="checkbox"></label><label class="switch-right"><span>折叠复读</span><input id="collapse-repeat" autocomplete="off" type="checkbox"></label></div></div></details>
+<div class="toolbar adv-toggles"><label class="switch-right" title="忽略大小写，每页至多1000条候选，每字段前1024字符，100 ms超时，仅分页查看"><span>正则模式（限时）</span><input id="regex" autocomplete="off" type="checkbox"></label><label class="switch-right"><span>仅含表情</span><input id="emoji-only" autocomplete="off" type="checkbox"></label><label class="switch-right"><span>折叠复读</span><input id="collapse-repeat" autocomplete="off" type="checkbox"></label></div></div></details>
 <div id="archive-feed" class="feed"></div>
         <div class="toolbar compact feed-pager"><button id="archive-more" type="button" hidden>加载更早</button><button id="archive-newer" type="button" hidden>加载更晚</button><button id="archive-order" type="button">正序 ↓</button></div>
       </article>
@@ -182,10 +202,10 @@
       </header>
       <div id="reports-progress" class="view-progress" role="status" aria-live="polite" hidden></div>
       <section id="trend-panel" role="tabpanel" aria-labelledby="tab-trend" hidden><article class="glass report"><div class="toolbar trend-bar">
-<select id="terms-type" aria-label="类型"><option value="word">热词(分词)</option><option value="text">任意文本</option><option value="emoji">表情</option></select>
+<select id="terms-type" aria-label="类型"><option value="word">热词（分词）</option><option value="text">任意文本</option><option value="emoji">表情</option></select>
 <div class="combo-wrap term-combo"><input id="terms" autocomplete="off" aria-label="对比词" placeholder="1至5个词，以逗号分隔" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-controls="term-options"><div id="term-options" class="combo-menu" role="listbox" hidden></div></div>
 <select id="terms-unit" aria-label="分组"><option value="scene">按场</option><option value="day">按日</option><option value="week">按周</option><option value="month">按月</option></select>
-<select id="terms-mode" aria-label="指标"><option value="count">出现次数</option><option value="perMille">弹幕占比‰</option></select>
+<select id="terms-mode" aria-label="指标"><option value="count">出现次数</option><option value="perMille">弹幕占比（‰）</option></select>
 <button id="terms-go" type="button" class="primary">查看趋势</button></div><div class="toolbar compact"><label>开始日期 <input id="terms-from" type="date" autocomplete="off"></label><label>结束日期 <input id="terms-to" type="date" autocomplete="off"></label></div><div id="terms-result"></div></article></section>
 <section id="period-panel" role="tabpanel" aria-labelledby="tab-period">
         <div id="report-result" aria-live="polite"></div>
@@ -261,13 +281,55 @@
     </section>
 
     <section id="settings" class="view" hidden>
+      <div class="settings-section-head">
+        <div>
+          <span class="settings-scope-badge local">桌面端本地设置</span>
+          <p class="muted">仅保存在本机桌面端，用于个性化外观、导出保存路径、自启与归档备份，不同步至浏览器脚本。</p>
+        </div>
+      </div>
+
       <div class="settings-top-grid">
-        <article class="glass">
+        <article id="desktop-appearance" class="glass">
           <div class="card-head">
-            <div><h2>脚本猫配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴Token。</p></div>
+            <div><h2>界面皮肤与配色</h2><p class="muted">支持8套浅/深护眼配色与经典粉蓝跟随系统，导出长图自动同步皮肤风格。</p></div>
           </div>
-          <div class="mono-box" id="pair-address"></div>
-          <div class="card-actions"><button id="pair-copy" type="button" class="primary">复制配对Token</button></div>
+          <div id="skin-current-preview" class="skin-current-pill">
+            <span id="skin-current-swatches" class="skin-swatches" aria-hidden="true"><i></i><i></i><i></i></span>
+            <div class="skin-current-copy">
+              <strong id="skin-current-name">经典粉蓝 · 跟随系统</strong>
+              <small id="skin-current-desc" class="muted">跟随系统明暗自动切换</small>
+            </div>
+          </div>
+          <div class="card-actions"><button id="skin-open" type="button" class="primary">切换UI皮肤</button></div>
+          <div id="splash-settings" class="splash-setting-row" hidden>
+            <div class="splash-setting-info">
+              <strong>启动页背景大图</strong>
+              <small id="splash-status" class="muted">当前使用默认宣传图（下次启动生效）</small>
+            </div>
+            <div class="toolbar compact">
+              <button id="splash-pick" type="button" class="subtle">选择启动图</button>
+              <button id="splash-reset" type="button" class="subtle" hidden>恢复默认</button>
+            </div>
+          </div>
+        </article>
+
+        <article id="export-settings" class="glass" hidden>
+          <div class="card-head">
+            <div><h2>导出路径设置</h2><p class="muted">统一控制CSV、分析报告、空降目录与备份副本的保存位置。</p></div>
+          </div>
+          <label class="field-stack">
+            <span>导出保存方式</span>
+            <select id="export-mode" aria-label="导出保存方式">
+              <option value="ask">每次导出弹出“另存为”窗口选择路径</option>
+              <option value="fixed">直接保存到默认导出文件夹</option>
+            </select>
+          </label>
+          <div class="mono-box export-dir-box" id="export-dir-display">未设置默认导出目录（每次询问或使用系统下载目录）</div>
+          <div class="card-actions">
+            <button id="export-pick-dir" type="button" class="subtle">选择导出文件夹</button>
+            <button id="export-open-dir" type="button" class="subtle">打开目录</button>
+            <button id="export-clear-dir" type="button" class="subtle" hidden>恢复默认</button>
+          </div>
         </article>
 
         <article id="desktop-behavior" class="glass" hidden>
@@ -300,8 +362,11 @@
 
       <article class="glass archive-tools" id="archive-tools" hidden>
         <div class="card-head">
-          <div><h2>归档备份与检查</h2><p class="muted">可在采集时备份。检查和演练只读取选中的备份，迁移在临时副本上完成。</p></div>
-          <button type="button" class="primary" id="archive-backup">立即备份</button>
+          <div><h2>归档备份与检查</h2><p class="muted">可在采集时备份。检查和演练只读取选中的备份，迁移在临时副本上完成；也支持将备份副本另存到自定义位置。</p></div>
+          <div class="toolbar compact">
+            <button type="button" class="subtle" id="archive-export">另存备份副本</button>
+            <button type="button" class="primary" id="archive-backup">立即备份</button>
+          </div>
         </div>
         <div class="archive-controls">
           <label for="archive-file">本机备份</label>
@@ -333,6 +398,21 @@
 <div id="db-state" class="analysis-region" aria-live="polite"></div><div id="audit-output" class="analysis-region" aria-live="polite"></div></details>
 <small class="muted" id="archive-location"></small>
         <small class="muted">备份含弹幕和消费记录，不含登录凭据、配对令牌及尚未入库的消息。演练需额外预留约一份数据库的空间。</small>
+      </article>
+
+      <div class="settings-section-head settings-section-sync">
+        <div>
+          <span class="settings-scope-badge sync">脚本猫联动与同步设置</span>
+          <p class="muted">以下配对令牌与网页行为开关会与浏览器ScriptCat联动脚本双向同步，与上方桌面端本地设置相互独立。</p>
+        </div>
+      </div>
+
+      <article class="glass scriptcat-pair-card">
+        <div class="card-head">
+          <div><h2>脚本猫配对</h2><p class="muted">在浏览器控制面板打开「本地桌面端同步」并粘贴Token。</p></div>
+          <button id="pair-copy" type="button" class="primary">复制配对Token</button>
+        </div>
+        <div class="mono-box" id="pair-address"></div>
       </article>
 
       <form id="settings-form" class="glass" autocomplete="off">
@@ -405,7 +485,15 @@
   <div class="toolbar cue-options"><label class="switch-right"><span>标题变更</span><input id="cue-0" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>手动书签</span><input id="cue-1" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>高能峰值</span><input id="cue-2" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>大事件</span><input id="cue-3" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>大额SC</span><input id="cue-4" autocomplete="off" type="checkbox" checked></label><label class="switch-right"><span>扣除停播</span><input id="cue-5" autocomplete="off" type="checkbox" checked></label></div>
   <div class="toolbar compact"><label>SC最低金额 <input id="cue-price" type="number" autocomplete="off" value="30" min="0"></label><select id="cue-format" aria-label="打轴格式"><option value="txt">B站简介</option><option value="md">Markdown</option><option value="csv">剪辑CSV</option></select></div>
   <textarea readonly id="cue-text" aria-label="目录预览"></textarea>
-  <div class="dialog-actions"><button id="cue-copy" type="button" class="subtle">复制</button><button id="cue-save" type="button" class="primary">下载</button></div>
+  <div class="dialog-actions"><button id="cue-copy" type="button" class="subtle">复制</button><button id="cue-save" type="button" class="primary">导出保存</button></div>
+</dialog>
+<dialog id="skin-dialog" class="skin-dialog" aria-labelledby="skin-dialog-title">
+  <div class="section-head">
+    <div><h2 id="skin-dialog-title">选择桌面端UI皮肤</h2><p class="muted">点击任意皮肤即可实时预览并生效，配置仅保存于本机桌面端。</p></div>
+    <button type="button" class="icon-btn" data-close="skin-dialog" aria-label="关闭">×</button>
+  </div>
+  <div id="skin-picker-body" class="skin-picker-body"></div>
+  <div class="dialog-actions"><button type="button" class="primary" data-close="skin-dialog">完成</button></div>
 </dialog>
 </body>
 </html>

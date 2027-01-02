@@ -110,6 +110,115 @@ mod single {
         signaled
     }
 }
+#[cfg(windows)]
+mod titlebar {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+    type Hwnd = *mut c_void;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const c_void, size: u32) -> i32;
+    }
+    fn hex_to_colorref(hex: &str) -> Option<u32> {
+        let s = hex.trim().strip_prefix('#')?;
+        if s.len() != 6 { return None; }
+        let r = u32::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u32::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u32::from_str_radix(&s[4..6], 16).ok()?;
+        Some((b << 16) | (g << 8) | r)
+    }
+    pub fn apply(window: &tauri::WebviewWindow, dark: bool, bg_hex: &str, text_hex: &str, border_hex: &str) {
+        let Ok(raw) = window.hwnd() else { return; };
+        let hwnd = raw.0 as Hwnd;
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_val as *const _ as *const c_void, 4);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &dark_val as *const _ as *const c_void, 4);
+            if let Some(c) = hex_to_colorref(bg_hex) {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &c as *const _ as *const c_void, 4);
+            }
+            if let Some(c) = hex_to_colorref(text_hex) {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &c as *const _ as *const c_void, 4);
+            }
+            if let Some(c) = hex_to_colorref(border_hex) {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &c as *const _ as *const c_void, 4);
+            }
+        }
+    }
+    pub fn apply_splash(window: &tauri::WebviewWindow) {
+        apply(window, true, "#0b0e16", "#f1f4fa", "#1e2638");
+    }
+    fn theme_file() -> Option<PathBuf> {
+        let root = std::env::var_os("TOOLBOX_DATA_DIR").map(PathBuf::from).or_else(|| {
+            std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("USERPROFILE")).map(|p| PathBuf::from(p).join("BilibiliLiveToolbox"))
+        })?;
+        Some(root.join("ui-theme.json"))
+    }
+    fn b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+    pub fn custom_splash_script() -> Option<String> {
+        let root = theme_file()?.parent()?.to_path_buf();
+        let meta_raw = std::fs::read_to_string(root.join("custom-splash.json")).ok()?;
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).ok()?;
+        let mime = meta.get("mime").and_then(|v| v.as_str())?;
+        if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") { return None; }
+        let bytes = std::fs::read(root.join("custom-splash.bin")).ok()?;
+        if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 { return None; }
+        let data_url = format!("data:{};base64,{}", mime, b64_encode(&bytes));
+        let json_url = serde_json::to_string(&data_url).ok()?;
+        Some(format!(
+            "(() => {{ if (location.protocol === 'tauri:' || location.hostname === 'tauri.localhost') {{ const u = {json_url}; const set = () => {{ const img = document.getElementById('splash-art'); if (img) img.src = u; }}; if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', set, {{ once: true }}); else set(); }} }})();"
+        ))
+    }
+    pub fn apply_saved(window: &tauri::WebviewWindow) {
+        let Some(path) = theme_file() else { return; };
+        let Ok(raw) = std::fs::read_to_string(&path) else { return; };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
+        let dark = val.get("dark").and_then(|v| v.as_bool()).unwrap_or(true);
+        let bg = val.get("bg").and_then(|v| v.as_str()).unwrap_or(if dark { "#0b0e16" } else { "#f4f6fb" });
+        let text = val.get("text").and_then(|v| v.as_str()).unwrap_or(if dark { "#f1f4fa" } else { "#171a24" });
+        let border = val.get("border").and_then(|v| v.as_str()).unwrap_or(if dark { "#1e2638" } else { "#d8e0ee" });
+        apply(window, dark, bg, text, border);
+    }
+    pub fn watch(window: tauri::WebviewWindow) {
+        let Some(path) = theme_file() else { return; };
+        std::thread::spawn(move || {
+            let mut last_mtime: Option<SystemTime> = None;
+            let mut last_raw = String::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if mtime.is_none() || mtime == last_mtime { continue; }
+                last_mtime = mtime;
+                let Ok(raw) = std::fs::read_to_string(&path) else { continue; };
+                if raw == last_raw { continue; }
+                last_raw = raw;
+                let w = window.clone();
+                let w2 = window.clone();
+                if w.run_on_main_thread(move || apply_saved(&w2)).is_err() { break; }
+            }
+        });
+    }
+}
 #[derive(Default)]
 struct Sidecar {
     child: Option<Child>,
@@ -308,6 +417,10 @@ fn main() {
             if let Some(directory) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER") {
                 builder = builder.data_directory(directory.into());
             }
+            #[cfg(windows)]
+            if let Some(script) = titlebar::custom_splash_script() {
+                builder = builder.initialization_script(&script);
+            }
             #[cfg(feature="isolated-preview")]
             let timer=preview::window_deadline();
             let outcome=builder.build();
@@ -316,7 +429,11 @@ fn main() {
                 if timer.send(()).is_err() || outcome.is_err() { std::process::exit(73); }
             }
             let window = match outcome {
-                Ok(window) => Some(window),
+                Ok(window) => {
+                    #[cfg(windows)]
+                    titlebar::apply_splash(&window);
+                    Some(window)
+                }
                 Err(error) => {
                     eprintln!("WebView2 window unavailable; use the browser dashboard: {error}");
                     None
@@ -339,7 +456,14 @@ fn main() {
                             let _=w.eval(include_str!("storage-status.js").replace("__STORAGE_TEXT__",&label));
                         },
                         Notice::Ready => {
-                            if let Some(w)=&window { let _=w.navigate(url().parse().unwrap()); }
+                            if let Some(w)=&window {
+                                #[cfg(windows)]
+                                {
+                                    titlebar::apply_saved(w);
+                                    titlebar::watch(w.clone());
+                                }
+                                let _=w.navigate(url().parse().unwrap());
+                            }
                             break;
                         }
                         Notice::Failed(reason) => {

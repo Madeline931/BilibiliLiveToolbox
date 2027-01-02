@@ -127,9 +127,9 @@ function shortAxisLabel(raw, period) {
   return s;
 }
 function axisUnitText(x, period) {
-  if (!x.trend) return '横轴：小时(北京时间) · 纵轴：弹幕数(条)';
-  const xUnit = period === 'day' ? '时段(小时)' : period === 'year' ? '月份' : '日期';
-  return '横轴：' + xUnit + ' · 纵轴：弹幕数(条)';
+  if (!x.trend) return '横轴：北京时间（小时） · 纵轴：弹幕数（条）';
+  const xUnit = period === 'day' ? '时段（小时）' : period === 'year' ? '月份' : '日期';
+  return '横轴：' + xUnit + ' · 纵轴：弹幕数（条）';
 }
 function compactTick(v) {
   if (v >= 10000) return (v / 10000).toFixed(v % 10000 === 0 ? 0 : 1) + '万';
@@ -243,7 +243,7 @@ export async function png(m) {
         ctx.fillStyle = muted;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
-        ctx.fillText('弹幕(条)', 48, top + 12);
+        ctx.fillText('弹幕（条）', 48, top + 12);
 
         // Compute coordinates
         const coords = series.map((v, i) => [

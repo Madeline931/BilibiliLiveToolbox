@@ -1,15 +1,17 @@
 'use strict';
 
 const http = require('node:http');
-const { existsSync, mkdirSync, readFileSync, writeFileSync, createReadStream, lstatSync } = require('node:fs');
+const { once } = require('node:events');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, createReadStream, createWriteStream, lstatSync, renameSync, rmSync, statSync } = require('node:fs');
 const { homedir, networkInterfaces } = require('node:os');
-const { join } = require('node:path');
-const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { join, dirname } = require('node:path');
+const { randomBytes, randomUUID, timingSafeEqual } = require('node:crypto');
 const { isSea, getAsset } = require('node:sea');
 const { spawn } = require('node:child_process');
 const { WebSocketServer, WebSocket } = require('ws');
 const { maintenance, workerMain } = require('./archive-jobs.cjs');
 const { Archive, roomId, millis } = require('./db.cjs');
+const { createExportManager, createSplashManager } = require('./export-prefs.cjs');
 
 const SE = require('./scene-evidence.cjs');
 const { Bilibili } = require('./bilibili.cjs');
@@ -94,6 +96,8 @@ function createApp(options = {}) {
         }
     };
     const rooms = new RoomManager(archive, bilibili, change, { spillDir: join(dataDir, 'spill') });
+    const exporter = createExportManager(dataDir, { dialogs: options.dialogs });
+    const splasher = createSplashManager(dataDir, { dialogs: options.dialogs });
     const autostart=options.autostart||new Autostart();
     const autostartStatus=async()=>{
         try{return await autostart.status();}
@@ -237,7 +241,7 @@ function createApp(options = {}) {
             return;
         }
         if (!local && path==='/api/autostart')throw errorOf('开机自启仅限本机',403);
-        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('删除与备份仅限本机',403);
+        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('删除与备份仅限本机',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
@@ -370,9 +374,152 @@ if(path==='/api/storage'){
                 change('autostart');return reply(res,result);
             }
         }
+        if (path === '/api/splash') {
+            if (!local) throw errorOf('仅限本机', 403);
+            if (method === 'GET') return reply(res, splasher.status());
+            if (method === 'DELETE') return reply(res, splasher.reset());
+            throw errorOf('方法不支持', 405);
+        }
+        if (path === '/api/splash/pick' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            try { return reply(res, await splasher.pickAndSave()); }
+            catch (e) { throw errorOf(e.message, 400); }
+        }
+        if (path === '/api/ui-theme' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            const input = await body(req);
+            const hex = v => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v.trim()) ? v.trim().toLowerCase() : '';
+            const bg = hex(input.bg), text = hex(input.text), border = hex(input.border);
+            if (!bg || !text) throw errorOf('无效的主题色参数');
+            const themePath = join(dataDir, 'ui-theme.json');
+            const stage = themePath + '.' + randomUUID();
+            writeFileSync(stage, JSON.stringify({ dark: Boolean(input.dark), bg, text, ...(border ? { border } : {}) }), { flag: 'wx', mode: 0o600 });
+            try { renameSync(stage, themePath); } catch (e) { try { rmSync(stage, { force: true }); } catch {} throw e; }
+            return reply(res, { ok: true });
+        }
+        if (path === '/api/export-prefs') {
+            if (!local) throw errorOf('仅限本机', 403);
+            if (method === 'GET') return reply(res, exporter.status());
+            if (method === 'POST') {
+                try { return reply(res, exporter.update(await body(req))); }
+                catch (e) { throw errorOf(e.message, 400); }
+            }
+            throw errorOf('方法不支持', 405);
+        }
+        if (path === '/api/export/pick-dir' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            const input = await body(req);
+            try {
+                const picked = await exporter.pickDirectory(typeof input.title === 'string' ? input.title : undefined);
+                if (!picked.cancelled && input.save === true) {
+                    return reply(res, { ...picked, prefs: exporter.update({ defaultDir: picked.dir }) });
+                }
+                return reply(res, picked);
+            } catch (e) { throw errorOf(e.message, 400); }
+        }
+        if (path === '/api/export/open-folder' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            const input = await body(req);
+            try { return reply(res, exporter.openFolder(input.path, [join(dbDir, 'archive-backups'), join(dataDir, 'backups')])); }
+            catch (e) { throw errorOf(e.message, 400); }
+        }
+        if (path === '/api/export/prepare' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            const input = await body(req);
+            try {
+                return reply(res, await exporter.prepareWrite({
+                    suggestedName: input.suggestedName,
+                    ext: input.ext,
+                    title: input.title,
+                    forceAsk: Boolean(input.forceAsk)
+                }));
+            } catch (e) { throw errorOf(e.message, 400); }
+        }
+        if (path === '/api/export/write' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            const writeToken = url.searchParams.get('token') || '';
+            const targetPath = exporter.consumeWrite(writeToken);
+            if (!targetPath) throw errorOf('导出会话已过期或无效，请重新导出', 409);
+            const maxBytes = 64 * 1024 * 1024;
+            const declared = Number(req.headers['content-length']);
+            if (Number.isFinite(declared) && declared > maxBytes) throw errorOf('导出文件超出64MiB上限', 413);
+            const parent = dirname(targetPath);
+            if (Number.isFinite(declared) && declared > 0) exporter.checkFreeSpace(parent, declared);
+            const stage = join(parent, '.blt-export-' + randomUUID() + '.part');
+            const out = createWriteStream(stage, { flags: 'wx', mode: 0o600 });
+            let total = 0;
+            try {
+                for await (const chunk of req) {
+                    total += chunk.length;
+                    if (total > maxBytes) throw errorOf('导出文件超出64MiB上限', 413);
+                    if (!out.write(chunk)) await once(out, 'drain');
+                }
+                out.end();
+                await once(out, 'close');
+                renameSync(stage, targetPath);
+                const saved = exporter.markSaved(targetPath);
+                return reply(res, { ...saved, bytes: total });
+            } catch (e) {
+                out.destroy();
+                try { rmSync(stage, { force: true }); } catch {}
+                throw e;
+            }
+        }
+        if (path === '/api/export/save-history-backup' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            const input = await body(req);
+            const name = String(input.file || '');
+            if (!/^delete-backup-[1-9]\d{0,17}-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-f0-9]{8}\.json$/.test(name)) throw errorOf('无效备份文件名');
+            const src = join(dataDir, 'backups', name);
+            let info; try { info = lstatSync(src); } catch { throw errorOf('备份不存在', 404); }
+            if (!info.isFile() || info.isSymbolicLink()) throw errorOf('备份不存在', 404);
+            const resolved = await exporter.resolveTarget({ suggestedName: name, ext: 'json', title: '选择删除备份保存位置', forceAsk: Boolean(input.forceAsk) });
+            if (resolved.cancelled) return reply(res, { cancelled: true });
+            const bytes = exporter.copyFileAtomic(src, resolved.path);
+            return reply(res, { ...exporter.markSaved(resolved.path), bytes });
+        }
+        if (path === '/api/export/save-archive-backup' && method === 'POST') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            const input = await body(req);
+            const archiveTools = require('./archive-tools.cjs');
+            const backupDir = join(dbDir, 'archive-backups');
+            const selectedName = typeof input.file === 'string' && input.file.trim() && !input.fresh ? input.file.trim() : '';
+            if (selectedName) {
+                let src;
+                try { src = archiveTools.select(backupDir, selectedName); }
+                catch (e) { throw errorOf(e.message, 400); }
+                const resolved = await exporter.resolveTarget({ suggestedName: selectedName, ext: 'sqlite', title: '另存归档备份副本', forceAsk: Boolean(input.forceAsk) });
+                if (resolved.cancelled) return reply(res, { cancelled: true });
+                const bytes = exporter.copyFileAtomic(src, resolved.path);
+                return reply(res, { ...exporter.markSaved(resolved.path), bytes, mode: 'copy' });
+            }
+            const now = new Date();
+            const stamp = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+            const suggested = 'archive-backup-' + stamp + '.sqlite';
+            const resolved = await exporter.resolveTarget({ suggestedName: suggested, ext: 'sqlite', title: '创建并另存归档备份', forceAsk: Boolean(input.forceAsk) });
+            if (resolved.cancelled) return reply(res, { cancelled: true });
+            const targetDir = dirname(resolved.path);
+            const snap = await archiveTools.snapshot(filename, targetDir, () => {}, false);
+            const generated = join(targetDir, snap.file);
+            try {
+                if (generated !== resolved.path) renameSync(generated, resolved.path);
+            } catch (e) {
+                try { rmSync(generated, { force: true }); } catch {}
+                throw e;
+            }
+            return reply(res, { ...exporter.markSaved(resolved.path), bytes: statSync(resolved.path).size, mode: 'snapshot' });
+        }
         if (method === 'GET' && path === '/api/bootstrap') return reply(res, {
             rooms: rooms.statuses(), archiveRooms: archive.rooms(), anchorHistory:archive.history(), settings: archive.settings(), dictionary: queries.dictionary(),
             lastSync, local, preview:!!options.preview, configRevision: archive.change, network: network(), account: local ? bilibili.status() : null,
+            exportPrefs: local ? exporter.status() : null,
+            splash: local ? splasher.status() : null,
             ...(local?{autostart:await autostartStatus()}: {})
         });
         if (method === 'GET' && path === '/api/network') return reply(res, network());
@@ -449,6 +596,48 @@ if (method === 'GET' && path === '/api/scenes') return reply(res, { scenes: room
         if (method === 'GET' && path === '/api/timeline') {
             if (!params.get('uid') && !params.get('name')) throw errorOf('请选择要查询的观众');
             return reply(res, await runRead('timeline',params));
+        }
+        if (method === 'POST' && path === '/api/export/save-csv') {
+            if (!local) throw errorOf('仅限本机', 403);
+            req.setTimeout(0); res.setTimeout(0);
+            const input = await body(req);
+            const csvParams = new URLSearchParams();
+            for (const [k, v] of Object.entries(input.params || {})) {
+                if (v !== '' && v != null) csvParams.set(k, String(v));
+            }
+            const rId = roomId(csvParams.get('room'));
+            if (rId) csvParams.set('room', archive.canonical(rId));
+            const table = input.type === 'chats' ? 'chats' : 'records';
+            if (csvParams.get('regex') === '1') throw errorOf('正则模式仅支持分页查看，请关闭后导出');
+            if (csvParams.get('advanced') === '1' && csvParams.get('q')?.trim()) {
+                const search = require('./search.cjs'), q = csvParams.get('q');
+                if (table === 'chats' && csvParams.get('literal') === '1') search.messageLiteral(q, false);
+                else search.parse(q);
+            }
+            const fallbackName = 'B站-' + (table === 'chats' ? '弹幕' : '礼物与SC') + '-' + (csvParams.get('room') || '全部房间') + '.csv';
+            const resolved = await exporter.resolveTarget({
+                suggestedName: input.suggestedName || fallbackName,
+                ext: 'csv',
+                title: '选择CSV导出保存位置',
+                forceAsk: Boolean(input.forceAsk)
+            });
+            if (resolved.cancelled) return reply(res, { cancelled: true });
+            const parent = dirname(resolved.path);
+            const stage = join(parent, '.blt-export-' + randomUUID() + '.part');
+            const out = createWriteStream(stage, { flags: 'wx', mode: 0o600 });
+            const closed = once(out, 'close');
+            const errored = new Promise((_, reject) => out.once('error', reject));
+            try {
+                await Promise.race([require('./query.cjs').exportPages(reader, table, csvParams, out), errored]);
+                await Promise.race([closed, errored]);
+                renameSync(stage, resolved.path);
+                const bytes = statSync(resolved.path).size;
+                return reply(res, { ...exporter.markSaved(resolved.path), bytes });
+            } catch (e) {
+                out.destroy();
+                try { rmSync(stage, { force: true }); } catch {}
+                throw e;
+            }
         }
         if (method === 'GET' && path === '/api/export') {
             const table = params.get('type') === 'chats' ? 'chats' : 'records';
