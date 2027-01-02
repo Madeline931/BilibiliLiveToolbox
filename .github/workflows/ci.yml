@@ -48,4 +48,9 @@ jobs:
           workspaces: src-tauri
 
       - name: Cargo check (desktop shell)
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          $stub = 'src-tauri/binaries/toolbox-server-x86_64-pc-windows-msvc.exe'
+          if (-not (Test-Path $stub)) { New-Item -ItemType File -Force -Path $stub | Out-Null }
+          cargo check --manifest-path src-tauri/Cargo.toml

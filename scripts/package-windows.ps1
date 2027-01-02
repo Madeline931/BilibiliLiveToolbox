@@ -46,6 +46,18 @@ try {
     if ($LASTEXITCODE) { throw 'Cargo build failed' }
     $runtime = if ($hostTriple -eq $target) { (Resolve-Path target/release).Path } else { (Resolve-Path "target/$target/release").Path }
     Copy-Item -LiteralPath "binaries/toolbox-server-$target.exe" -Destination (Join-Path $runtime 'toolbox-server.exe') -Force
+    $wvArch = if ($target.StartsWith('aarch64')) { 'arm64' } else { 'x64' }
+    $wvDest = Join-Path $runtime 'WebView2Loader.dll'
+    if (-not (Test-Path -LiteralPath $wvDest)) {
+      $wvSrc = Get-ChildItem -Path (Join-Path $runtime 'build') -Recurse -Filter 'WebView2Loader.dll' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "[\\/]$wvArch[\\/]WebView2Loader\.dll$" } |
+        Select-Object -First 1
+      if ($wvSrc) {
+        Copy-Item -LiteralPath $wvSrc.FullName -Destination $wvDest -Force
+      } else {
+        throw "WebView2Loader.dll ($wvArch) not found in $runtime\build"
+      }
+    }
   } finally { Pop-Location }
   $nsis = if ($env:NSIS_EXE) { $env:NSIS_EXE } else { 'makensis.exe' }
   $arch = if ($target.StartsWith('aarch64')) { 'arm64' } else { 'x64' }
