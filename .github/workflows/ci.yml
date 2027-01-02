@@ -34,9 +34,7 @@ jobs:
           node --check bilibili-live-toolbox.user.js
           $tmp = Join-Path $env:RUNNER_TEMP 'userscript-check.js'
           node scripts/patch-userscript.cjs original-v1.5.3.user.js $tmp
-          $h1 = (Get-FileHash bilibili-live-toolbox.user.js -Algorithm SHA256).Hash
-          $h2 = (Get-FileHash $tmp -Algorithm SHA256).Hash
-          if ($h1 -ne $h2) { throw "bilibili-live-toolbox.user.js is out of sync with patch-userscript.cjs" }
+          node -e "const fs=require('fs'),norm=p=>fs.readFileSync(p,'utf8').replace(/\r\n/g,'\n'); if(norm('bilibili-live-toolbox.user.js')!==norm(process.argv[1])) throw Error('bilibili-live-toolbox.user.js is out of sync with patch-userscript.cjs');" $tmp
 
       - name: Run full test suite
         run: npm test
