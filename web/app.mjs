@@ -577,6 +577,15 @@ async function openLiveSummaryPopover(){
     }
     const items=rows.map(r=>{
         const m=r.metrics||{};
+        const name=r.anchorName||r.room;
+        const coverBox=node('div',{class:'live-pop-cover'});
+        const fallback=node('span',{class:'live-pop-cover-fb'},name.slice(0,4));
+        if(r.cover){
+            const img=node('img',{src:r.cover,alt:name+'直播间封面',loading:'lazy',referrerPolicy:'no-referrer'});
+            img.addEventListener('error',()=>img.replaceWith(fallback));
+            coverBox.append(img);
+        }else coverBox.append(fallback);
+        coverBox.append(node('span',{class:'live-pop-live-dot',title:'直播中'}));
         const sub=[
             r.startedAt?'已播'+durationLabel(Date.now()-r.startedAt):'',
             m.online!=null?'在线'+formatter.format(m.online):'',
@@ -587,9 +596,12 @@ async function openLiveSummaryPopover(){
                 pop.hidden=true;btn.setAttribute('aria-expanded','false');
                 focusMonitoredRoom(r.room);
             }},
-                node('div',{class:'live-pop-head'},node('span',{class:'dot ok'}),node('strong',{},r.anchorName||r.room),node('small',{class:'muted'},r.room)),
-                node('div',{class:'live-pop-title'},r.title||'暂无标题'),
-                sub?node('div',{class:'live-pop-meta muted'},sub):null
+                coverBox,
+                node('div',{class:'live-pop-info'},
+                    node('div',{class:'live-pop-head'},r.pinned?node('span',{class:'room-pin-mark',title:'已置顶'},'⭐'):null,node('strong',{},name),node('span',{class:'live-pop-room-id'},r.room)),
+                    node('div',{class:'live-pop-title'},r.title||'暂无标题'),
+                    sub?node('div',{class:'live-pop-meta muted'},sub):null
+                )
             ),
             node('a',{class:'live-pop-ext',href:'https://live.bilibili.com/'+encodeURIComponent(r.room),target:'_blank',rel:'noopener',title:'在浏览器打开B站直播间'},'↗')
         );
@@ -829,7 +841,7 @@ function renderRooms() {
             } else chooseTab('live');
         } },
             node('span', { class: 'dot' + cls }),
-            item.pinned ? node('span', { class: 'room-pin-mark', title: '已置顶' }, '★') : null,
+            item.pinned ? node('span', { class: 'room-pin-mark', title: '已置顶' }, '⭐') : null,
             item.anchorName || item.room,
             item.notifyMuted ? node('span', { class: 'room-mute-mark', title: '已静音开播提醒' }, '🔕') : null
         );
@@ -1118,22 +1130,41 @@ function renderBinContext(ctx){
     if(!ctx||(!ctx.words?.length&&!ctx.emotes?.length&&!ctx.scs?.length&&!ctx.events?.length)){
         box.hidden=true;box.replaceChildren();return;
     }
-    const parts=[];
+    const rows=[];
+    const topLine=[];
     if(ctx.words?.length){
-        parts.push(node('span',{class:'bin-ctx-group'},node('strong',{},'热词 '),...ctx.words.slice(0,3).map(w=>node('span',{class:'bin-ctx-chip'},w.word+'('+w.count+')'))));
+        topLine.push(node('div',{class:'bin-ctx-group is-words'},
+            node('span',{class:'bin-ctx-label'},'热词'),
+            ...ctx.words.slice(0,4).map(w=>node('span',{class:'bin-ctx-pill is-word'},node('span',{},w.word),node('b',{},formatter.format(w.count))))
+        ));
     }
     if(ctx.emotes?.length){
-        parts.push(node('span',{class:'bin-ctx-group'},node('strong',{},'表情 '),...ctx.emotes.slice(0,2).map(e=>node('span',{class:'bin-ctx-chip'},(e.name||'表情')+'('+e.count+')'))));
-    }
-    if(ctx.scs?.length){
-        const topSc=ctx.scs[0];
-        parts.push(node('span',{class:'bin-ctx-group is-sc'},node('strong',{},topSc.kind==='sc'?'SC':'大航海'),node('span',{class:'bin-ctx-chip'},money.format(topSc.price)+' '+(topSc.user||'')+(topSc.text?'「'+String(topSc.text).slice(0,24)+'」':''))));
+        topLine.push(node('div',{class:'bin-ctx-group is-emotes'},
+            node('span',{class:'bin-ctx-label'},'表情'),
+            ...ctx.emotes.slice(0,3).map(e=>node('span',{class:'bin-ctx-pill is-emote'},e.image?image(e,'bin-ctx-emoji'):null,node('span',{},e.name||'表情'),node('b',{},formatter.format(e.count))))
+        ));
     }
     if(ctx.events?.length){
         const ev=ctx.events[0];
-        parts.push(node('span',{class:'bin-ctx-group'},node('strong',{},'事件 '),node('span',{class:'bin-ctx-chip'},ev.title+(ev.detail?'：'+String(ev.detail).slice(0,20):''))));
+        topLine.push(node('div',{class:'bin-ctx-group is-events'},
+            node('span',{class:'bin-ctx-label'},'事件'),
+            node('span',{class:'bin-ctx-pill is-event'},ev.title+(ev.detail?' · '+String(ev.detail).slice(0,22):''))
+        ));
     }
-    box.replaceChildren(...parts);
+    if(topLine.length)rows.push(node('div',{class:'bin-ctx-row'},...topLine));
+    if(ctx.scs?.length){
+        rows.push(node('div',{class:'bin-ctx-events'},...ctx.scs.slice(0,2).map(sc=>{
+            const isSc=sc.kind==='sc';
+            const tag=isSc?'SC':'大航海';
+            const desc=(sc.user||'匿名')+(sc.text?'：'+String(sc.text).slice(0,44):'');
+            return node('div',{class:'bin-ctx-event '+(isSc?'is-sc':'is-guard'),title:desc+'（'+money.format(sc.price)+'）'},
+                node('span',{class:'bin-ctx-event-tag'},tag),
+                node('span',{class:'bin-ctx-event-text'},desc),
+                node('b',{class:'bin-ctx-event-price'},money.format(sc.price))
+            );
+        })));
+    }
+    box.replaceChildren(...rows);
     box.hidden=false;
 }
 function requestBinContext(b,immediate=false){
@@ -2691,13 +2722,40 @@ function viewerCard(x,matched,range=null){
                 analysisLine('最近粉丝勋章',x.medal?x.medal.name+' Lv.'+x.medal.level:'未记录'),
                 analysisLine('最高荣耀等级',x.wealthLevel?'Lv.'+x.wealthLevel:'未记录')),
             node('details',{},node('summary',{},'昵称记录 · '+names.length),...names)),
-        x.footprints.length?analysisCard('跨房间足迹',reportTable(['房间','弹幕','消费','大航海笔数','弹幕占比'],x.footprints.map(r=>[
-            node('button',{type:'button',class:'user',title:'点击查看该房间单房画像',onClick:()=>{
-                if($('report-room')&&[...$('report-room').options].some(o=>o.value===r.room))$('report-room').value=r.room;
-                $('viewer-scope').value='room';
-                if(x.uid){$('viewer-mode').value='uid';$('viewer-key').value=x.uid;}
-                void queryViewer().catch(fail);
-            }},roomLabel(r.room)),r.chats,money.format(r.yuan),r.orders,percent(r.share)]))):null,
+        x.footprints.length?(()=>{
+            const host=node('div',{class:'footprints-table-host'});
+            let fpSort='chats',fpAsc=false;
+            const cols=[['弹幕','chats',metric],['消费','yuan',money.format],['大航海笔数','orders',metric],['弹幕占比','share',percent]];
+            const drawFootprints=()=>{
+                const rows=[...x.footprints].sort((a,b)=>(fpAsc?1:-1)*((Number(a[fpSort])||0)-(Number(b[fpSort])||0)));
+                const headers=cols.map(([label,k])=>node('button',{type:'button',class:'sort-column',onClick:()=>{
+                    fpAsc=k===fpSort?!fpAsc:false;fpSort=k;drawFootprints();
+                }},label+(k===fpSort?(fpAsc?' ↑':' ↓'):'')));
+                const table=reportTable(['房间',...headers],rows.map(r=>{
+                    const meta=state.rooms.find(rm=>rm.room===r.room);
+                    const anchor=meta?.anchorName||state.anchorHistory?.find(h=>h.room===r.room)?.anchorName||'';
+                    const roomBtn=node('button',{type:'button',class:'footprint-room-btn',title:'点击查看该房间单房画像',onClick:()=>{
+                        if($('report-room')&&[...$('report-room').options].some(o=>o.value===r.room))$('report-room').value=r.room;
+                        $('viewer-scope').value='room';
+                        if(x.uid){$('viewer-mode').value='uid';$('viewer-key').value=x.uid;}
+                        void queryViewer().catch(fail);
+                    }},
+                        meta?.pinned?node('span',{class:'room-pin-mark',title:'已置顶'},'⭐'):null,
+                        node('span',{class:'footprint-room-name'},anchor||('房间'+r.room)),
+                        anchor?node('span',{class:'footprint-room-id'},r.room):null
+                    );
+                    return [roomBtn,...cols.map(([,k,fmt])=>{
+                        const max=Math.max(0,...rows.map(v=>Number(v[k])||0));
+                        const v=Number(r[k])||0;
+                        const isBest=max>0&&v===max;
+                        return node('span',{class:'compare-value'+(isBest?' column-best':'')},fmt(r[k]),analysisMeter(max?v/max:0));
+                    })];
+                }));
+                host.replaceChildren(table,node('small',{class:'muted footprint-hint'},'点击列标题可排序，点击房间名切换该房单房画像，高光框标注各项最高值。'));
+            };
+            drawFootprints();
+            return analysisCard('跨房间足迹 · 共'+x.footprints.length+'个房间',host);
+        })():null,
         analysisGrid(distribution('发言时段 · 北京时间',x.hours.map(chats=>({chats})),hourLabels),rankCard('常送礼物 · Top 5',x.giftRank)),
         node('div',{class:'analysis-meta-bar'},node('small',{class:'muted'},note)),
         analysisGrid(rankCard('个人热词 · Top 10',x.wordRank),rankCard('常用表情 · Top 10',x.emojiRank,'emoji')),
@@ -3527,7 +3585,7 @@ async function refreshWall(){
     coverBox.append(node('span',{class:'wall-status-pill'+(r.live?' live':'')},r.live?'● 直播中':'○ '+(r.phase||'未开播')));
     const showRank=m.onlineRank!=null&&m.onlineRank!==m.online;
     const body=node('div',{class:'wall-body'},
-     node('div',{class:'wall-head'},r.pinned?node('span',{class:'room-pin-mark',title:'已置顶'},'★'):null,node('strong',{class:'wall-anchor'},name),r.groupName?node('span',{class:'wall-group-tag'},r.groupName):null,node('span',{class:'wall-room-id'},r.room)),
+     node('div',{class:'wall-head'},r.pinned?node('span',{class:'room-pin-mark',title:'已置顶'},'⭐'):null,node('strong',{class:'wall-anchor'},name),r.groupName?node('span',{class:'wall-group-tag'},r.groupName):null,node('span',{class:'wall-room-id'},r.room)),
      node('div',{class:'wall-title'},r.title||'暂无直播标题'),
      r.live?node('div',{class:'wall-chips'},
       node('span',{class:'wall-chip'},'已播'+durationLabel(Date.now()-r.startedAt)),
@@ -4475,6 +4533,8 @@ action('history-room', () => {
     state.historyRoom = $('history-room').value;
     resetRollup();
     state.scene = '';
+    $('history-window').value = 'all';
+    $('history-dates').hidden = true;
     resetRank();
     return loadScenes(Boolean(state.historyRoom));
 }, 'change');

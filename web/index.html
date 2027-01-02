@@ -163,11 +163,11 @@
   <div id="replay-yaxis-right" class="replay-yaxis replay-yaxis-right" aria-hidden="true" hidden></div>
 </div>
 <div class="replay-focus-bar">
-  <div class="replay-focus-stack">
+  <div class="replay-focus-main">
     <div id="bin-focus" class="analysis-text bin-focus-box" aria-live="polite"></div>
-    <div id="bin-context" class="bin-context-box muted" aria-live="polite" hidden></div>
+    <div class="toolbar compact replay-focus-actions"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
   </div>
-  <div class="toolbar compact replay-focus-actions"><button id="bookmark-add" type="button" class="subtle">添加当前时间点书签</button><button id="cue-open" type="button" class="subtle">导出空降目录 / 打轴</button></div>
+  <div id="bin-context" class="bin-context-box" aria-live="polite" hidden></div>
 </div>
 <div id="highlights" class="toolbar peaks-bar"></div>
 <details id="notebook" class="sub-details"><summary>场次标签、笔记与书签</summary>

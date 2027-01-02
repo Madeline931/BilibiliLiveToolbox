@@ -9,9 +9,17 @@
   <script type="module" src="/hud.mjs"></script>
 </head>
 <body>
-  <div id="hud-shell" class="hud-shell">
+  <div id="hud-orb" class="hud-orb" role="button" tabindex="0" aria-label="点击展开悬浮窗，按住拖动位置" hidden>
+    <div id="hud-orb-ring" class="hud-orb-ring">
+      <div id="hud-orb-media" class="hud-orb-media"></div>
+    </div>
+    <span id="hud-orb-badge" class="hud-orb-badge" hidden></span>
+  </div>
+
+  <div id="hud-shell" class="hud-shell" hidden>
     <div id="hud-bar" class="hud-bar">
-      <div id="hud-drag" class="hud-drag" title="按住拖动悬浮窗">
+      <button id="hud-orb-btn" type="button" class="hud-avatar-btn" title="点击收起为悬浮球" aria-label="收起为悬浮球"></button>
+      <div id="hud-drag" class="hud-drag" title="按住拖动悬浮窗 · 拖动窗口边缘可任意缩放">
         <span id="hud-dot" class="hud-dot"></span>
         <strong id="hud-room-name" class="hud-room-name">正在连接…</strong>
       </div>
@@ -23,7 +31,8 @@
       <div class="hud-actions">
         <button id="hud-prev" type="button" class="hud-btn" title="切换上一个房间" aria-label="切换上一个房间">‹</button>
         <button id="hud-next" type="button" class="hud-btn" title="切换下一个房间" aria-label="切换下一个房间">›</button>
-        <button id="hud-expand" type="button" class="hud-btn" title="展开 / 折叠实时弹幕与SC" aria-label="展开或折叠">▾</button>
+        <button id="hud-height-toggle" type="button" class="hud-btn" title="一键切换紧凑条 / 展开面板（也可直接拉伸边缘）" aria-label="切换展开或紧凑">▾</button>
+        <button id="hud-to-orb" type="button" class="hud-btn" title="收起为悬浮球" aria-label="收起为悬浮球">●</button>
         <button id="hud-main" type="button" class="hud-btn" title="打开主窗口并定位该房" aria-label="打开主窗口">↗</button>
         <button id="hud-close" type="button" class="hud-btn is-close" title="关闭悬浮窗" aria-label="关闭悬浮窗">×</button>
       </div>

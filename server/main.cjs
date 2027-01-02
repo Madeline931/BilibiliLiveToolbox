@@ -261,7 +261,7 @@ function createApp(options = {}) {
             return;
         }
         if (!local && path==='/api/autostart')throw errorOf('开机自启仅限本机',403);
-        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || path === '/api/notifications' || path.startsWith('/api/notifications/') || path === '/api/desktop-prefs' || path === '/api/ui-focus' || path === '/api/check-update' || path === '/api/tray-summary' || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('仅限本机访问',403);
+        if (!local && (path.startsWith('/api/history/delete') || path.startsWith('/api/history/backup') || path === '/api/export-prefs' || path.startsWith('/api/export/') || path === '/api/ui-theme' || path === '/api/splash' || path.startsWith('/api/splash/') || path === '/api/notifications' || path.startsWith('/api/notifications/') || path === '/api/desktop-prefs' || path === '/api/ui-focus' || path === '/api/hud-state' || path === '/api/check-update' || path === '/api/tray-summary' || (method==='DELETE'&&path==='/api/anchor-history'))) throw errorOf('仅限本机访问',403);
         if (!matchToken(req.headers['x-toolbox-token'])) throw errorOf('请输入有效的本地配对 Token', 401);
         if (!local && (path.startsWith('/api/account') || path === '/api/network' && method !== 'GET')) {
             throw errorOf('请在这台电脑的本地窗口管理账号或网络设置', 403);
@@ -562,6 +562,21 @@ if(path==='/api/storage'){
         if (path === '/api/ui-focus' && method === 'GET') {
             if (!local) throw errorOf('仅限本机', 403);
             return reply(res, { focus: consumePendingFocus(dataDir) });
+        }
+        if (path === '/api/hud-state' && method === 'GET') {
+            if (!local) throw errorOf('仅限本机', 403);
+            let saved = {};
+            try {
+                const raw = readFileSync(join(dataDir, 'hud-state.json'), 'utf8');
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') saved = parsed;
+            } catch {}
+            return reply(res, {
+                mode: saved.mode === 'bar' ? 'bar' : 'orb',
+                barWidth: Number(saved.barWidth) || 440,
+                barHeight: Number(saved.barHeight) || 84,
+                opacity: typeof saved.opacity === 'number' ? Math.max(0.45, Math.min(1, saved.opacity)) : 0.95
+            });
         }
         if (path === '/api/check-update' && method === 'GET') {
             if (!local) throw errorOf('仅限本机', 403);

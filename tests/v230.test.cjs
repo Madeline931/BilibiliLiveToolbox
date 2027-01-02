@@ -203,14 +203,21 @@ test('v2.3.0 extended bltbox:// deep link payloads, HUD assets, and cross-room H
     assert.equal(focusJson.focus.uid, '7777');
     assert.equal(consumePendingFocus(dir), null, 'pending focus is consumed once');
 
-    // HUD assets served with local token injection on /hud.html
+    // HUD assets served with local token injection on /hud.html & /api/hud-state persistence
     const hudHtmlRes = await fetch(base + '/hud.html');
     assert.equal(hudHtmlRes.status, 200);
     const hudHtml = await hudHtmlRes.text();
     assert.ok(hudHtml.includes(app.token), 'hud.html receives local token over loopback');
+    assert.ok(hudHtml.includes('id="hud-orb"') && hudHtml.includes('id="hud-orb-btn"'), 'hud.html has orb and collapse trigger');
     assert.doesNotMatch(hudHtml, /<progress\b|\sstyle=|<script(?![^>]*\bsrc=)/i);
     assert.equal((await fetch(base + '/hud.mjs')).status, 200);
     assert.equal((await fetch(base + '/hud.css')).status, 200);
+
+    const hudDef = await (await fetch(base + '/api/hud-state', { headers: hdr })).json();
+    assert.equal(hudDef.mode, 'orb');
+    fs.writeFileSync(path.join(dir, 'hud-state.json'), JSON.stringify({ mode: 'bar', barWidth: 520, barHeight: 240, opacity: 0.8 }));
+    const hudSaved = await (await fetch(base + '/api/hud-state', { headers: hdr })).json();
+    assert.deepEqual(hudSaved, { mode: 'bar', barWidth: 520, barHeight: 240, opacity: 0.8 });
 });
 
 test('v2.3.0 UI, sidecar manifest, Rust HUD/protocol, and userscript Scheme A contracts hold', () => {
@@ -227,7 +234,7 @@ test('v2.3.0 UI, sidecar manifest, Rust HUD/protocol, and userscript Scheme A co
     for (const asset of ['hud.html', 'hud.mjs', 'hud.css']) {
         assert.ok(sidecar.includes(asset), `build-sidecar.cjs embeds ${asset}`);
     }
-    for (const sym of ['parse_bltbox_url', 'extract_deep_link_from_args', 'toggle_hud_window', 'open_hud_window', 'hudstate::restore', 'hudstate::set_opacity']) {
+    for (const sym of ['parse_bltbox_url', 'extract_deep_link_from_args', 'toggle_hud_window', 'open_hud_window', 'hudstate::restore', 'hudstate::set_mode', 'hudstate::save_bar_size_now', 'hudstate::set_opacity']) {
         assert.ok(rust.includes(sym), `main.rs contains ${sym}`);
     }
     assert.ok(userjs.includes('bltbox://viewer/'), 'userscript includes viewer deep link');

@@ -565,15 +565,20 @@ mod winstate {
 
 mod hudstate {
     use super::data_dir;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    pub const COMPACT_W: f64 = 420.0;
-    pub const COMPACT_H: f64 = 72.0;
-    pub const EXPANDED_W: f64 = 420.0;
-    pub const EXPANDED_H: f64 = 276.0;
+    pub const ORB_SIZE: f64 = 72.0;
+    pub const DEFAULT_BAR_W: f64 = 440.0;
+    pub const DEFAULT_BAR_H: f64 = 84.0;
+    pub const MIN_BAR_W: f64 = 320.0;
+    pub const MIN_BAR_H: f64 = 52.0;
+    pub const MAX_BAR_W: f64 = 960.0;
+    pub const MAX_BAR_H: f64 = 760.0;
 
-    static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_POS_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SIZE_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+    static MODE_IS_ORB: AtomicBool = AtomicBool::new(true);
 
     fn now_ms() -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -588,6 +593,29 @@ mod hudstate {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|r| serde_json::from_str(&r).ok())
             .unwrap_or_else(|| serde_json::json!({}))
+    }
+
+    pub fn saved_mode_is_orb() -> bool {
+        let val = load();
+        match val.get("mode").and_then(|v| v.as_str()) {
+            Some("bar") => false,
+            Some("orb") => true,
+            _ => {
+                // Backward compat with earlier hud-state.json that only stored `expanded`
+                if val.get("expanded").is_some() { false } else { true }
+            }
+        }
+    }
+
+    pub fn saved_bar_size() -> (f64, f64) {
+        let val = load();
+        let w = val.get("barWidth").and_then(|v| v.as_f64()).unwrap_or(DEFAULT_BAR_W).clamp(MIN_BAR_W, MAX_BAR_W);
+        let h = val.get("barHeight").and_then(|v| v.as_f64()).unwrap_or(DEFAULT_BAR_H).clamp(MIN_BAR_H, MAX_BAR_H);
+        (w, h)
+    }
+
+    pub fn is_orb() -> bool {
+        MODE_IS_ORB.load(Ordering::Acquire)
     }
 
     fn write_merged(mut val: serde_json::Value) {
@@ -605,42 +633,47 @@ mod hudstate {
         }
     }
 
-    #[cfg(windows)]
-    pub fn apply_opacity(window: &tauri::WebviewWindow, opacity: f64) {
-        use std::ffi::c_void;
-        type Hwnd = *mut c_void;
-        const GWL_EXSTYLE: i32 = -20;
-        const WS_EX_LAYERED: i32 = 0x00080000;
-        const LWA_ALPHA: u32 = 0x00000002;
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetWindowLongW(hwnd: Hwnd, n_index: i32) -> i32;
-            fn SetWindowLongW(hwnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
-            fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
-        }
-        let Ok(raw) = window.hwnd() else { return; };
-        let hwnd = raw.0 as Hwnd;
-        let clamped = opacity.clamp(0.45, 1.0);
-        let alpha = (clamped * 255.0).round() as u8;
-        unsafe {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if (ex & WS_EX_LAYERED) == 0 {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-            }
-            let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    fn clamp_into_monitor(window: &tauri::WebviewWindow, logical_w: f64, logical_h: f64) {
+        let Ok(pos) = window.outer_position() else { return; };
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let pw = (logical_w * scale).round() as i32;
+        let ph = (logical_h * scale).round() as i32;
+        let Ok(mons) = window.available_monitors() else { return; };
+        let target_mon = mons.iter().find(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            pos.x >= mp.x - 40 && pos.x < mp.x + ms.width as i32 + 40
+                && pos.y >= mp.y - 40 && pos.y < mp.y + ms.height as i32 + 40
+        }).or_else(|| mons.first());
+        let Some(m) = target_mon else { return; };
+        let mp = m.position();
+        let ms = m.size();
+        let max_x = mp.x + (ms.width as i32).saturating_sub(pw).max(0);
+        let max_y = mp.y + (ms.height as i32).saturating_sub(ph).max(0);
+        let nx = pos.x.clamp(mp.x, max_x);
+        let ny = pos.y.clamp(mp.y, max_y);
+        if nx != pos.x || ny != pos.y {
+            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(nx, ny)));
         }
     }
 
-    #[cfg(not(windows))]
-    pub fn apply_opacity(_window: &tauri::WebviewWindow, _opacity: f64) {}
-
     pub fn restore(window: &tauri::WebviewWindow) {
         let val = load();
-        let expanded = val.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false);
-        let opacity = val.get("opacity").and_then(|v| v.as_f64()).unwrap_or(0.95);
-        let (w, h) = if expanded { (EXPANDED_W, EXPANDED_H) } else { (COMPACT_W, COMPACT_H) };
+        let orb = saved_mode_is_orb();
+        MODE_IS_ORB.store(orb, Ordering::Release);
+        let (w, h) = if orb {
+            let _ = window.set_resizable(false);
+            let _ = window.set_min_size::<tauri::LogicalSize<f64>>(None);
+            let _ = window.set_max_size::<tauri::LogicalSize<f64>>(None);
+            (ORB_SIZE, ORB_SIZE)
+        } else {
+            let (bw, bh) = saved_bar_size();
+            let _ = window.set_min_size(Some(tauri::LogicalSize::new(MIN_BAR_W, MIN_BAR_H)));
+            let _ = window.set_max_size(Some(tauri::LogicalSize::new(MAX_BAR_W, MAX_BAR_H)));
+            let _ = window.set_resizable(true);
+            (bw, bh)
+        };
         let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
-        apply_opacity(window, opacity);
         let x = val.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
         let y = val.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
         if let (Some(px), Some(py)) = (x, y) {
@@ -648,26 +681,84 @@ mod hudstate {
                 mons.iter().any(|m| {
                     let mp = m.position();
                     let ms = m.size();
-                    px >= mp.x - 100 && px < mp.x + ms.width as i32 - 60
-                        && py >= mp.y - 20 && py < mp.y + ms.height as i32 - 40
+                    px >= mp.x - 40 && px < mp.x + ms.width as i32 - 36
+                        && py >= mp.y - 20 && py < mp.y + ms.height as i32 - 36
                 })
             }).unwrap_or(false);
             if visible {
                 let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(px, py)));
+                clamp_into_monitor(window, w, h);
             }
         }
     }
 
-    pub fn set_expanded(window: &tauri::WebviewWindow, expanded: bool) {
-        let (w, h) = if expanded { (EXPANDED_W, EXPANDED_H) } else { (COMPACT_W, COMPACT_H) };
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
-        write_merged(serde_json::json!({ "expanded": expanded }));
+    pub fn set_mode(window: &tauri::WebviewWindow, orb: bool) {
+        if orb {
+            if !is_orb() {
+                save_bar_size_now(window);
+                save_pos_now(window);
+            }
+            MODE_IS_ORB.store(true, Ordering::Release);
+            let _ = window.set_resizable(false);
+            let _ = window.set_min_size::<tauri::LogicalSize<f64>>(None);
+            let _ = window.set_max_size::<tauri::LogicalSize<f64>>(None);
+            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(ORB_SIZE, ORB_SIZE)));
+            write_merged(serde_json::json!({ "mode": "orb" }));
+        } else {
+            MODE_IS_ORB.store(false, Ordering::Release);
+            let (bw, bh) = saved_bar_size();
+            let _ = window.set_min_size(Some(tauri::LogicalSize::new(MIN_BAR_W, MIN_BAR_H)));
+            let _ = window.set_max_size(Some(tauri::LogicalSize::new(MAX_BAR_W, MAX_BAR_H)));
+            let _ = window.set_resizable(true);
+            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(bw, bh)));
+            clamp_into_monitor(window, bw, bh);
+            write_merged(serde_json::json!({ "mode": "bar", "barWidth": bw, "barHeight": bh }));
+        }
     }
 
-    pub fn set_opacity(window: &tauri::WebviewWindow, opacity: f64) {
+    pub fn set_bar_height(window: &tauri::WebviewWindow, target_h: f64) {
+        if is_orb() { return; }
+        let (bw, _) = saved_bar_size();
+        let cur_w = window.inner_size().ok().map(|s| {
+            let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+            (s.width as f64 / scale).clamp(MIN_BAR_W, MAX_BAR_W)
+        }).unwrap_or(bw);
+        let h = target_h.clamp(MIN_BAR_H, MAX_BAR_H);
+        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(cur_w, h)));
+        clamp_into_monitor(window, cur_w, h);
+        write_merged(serde_json::json!({ "barWidth": cur_w.round(), "barHeight": h.round() }));
+    }
+
+    pub fn set_opacity(_window: &tauri::WebviewWindow, opacity: f64) {
         let clamped = opacity.clamp(0.45, 1.0);
-        apply_opacity(window, clamped);
-        write_merged(serde_json::json!({ "opacity": clamped }));
+        write_merged(serde_json::json!({ "opacity": (clamped * 100.0).round() / 100.0 }));
+    }
+
+    pub fn save_bar_size_now(window: &tauri::WebviewWindow) {
+        if is_orb() { return; }
+        let Ok(size) = window.inner_size() else { return; };
+        let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let w = (size.width as f64 / scale).round();
+        let h = (size.height as f64 / scale).round();
+        if w < MIN_BAR_W - 4.0 || h < MIN_BAR_H - 4.0 { return; }
+        write_merged(serde_json::json!({
+            "barWidth": w.clamp(MIN_BAR_W, MAX_BAR_W),
+            "barHeight": h.clamp(MIN_BAR_H, MAX_BAR_H)
+        }));
+    }
+
+    pub fn schedule_save_bar_size(window: &tauri::WebviewWindow) {
+        if is_orb() { return; }
+        let now = now_ms();
+        let prev = LAST_SIZE_SAVE_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 280 { return; }
+        if LAST_SIZE_SAVE_MS.compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed).is_err() { return; }
+        let w = window.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            let w2 = w.clone();
+            let _ = w.run_on_main_thread(move || save_bar_size_now(&w2));
+        });
     }
 
     pub fn save_pos_now(window: &tauri::WebviewWindow) {
@@ -678,9 +769,9 @@ mod hudstate {
 
     pub fn schedule_save_pos(window: &tauri::WebviewWindow) {
         let now = now_ms();
-        let prev = LAST_SAVE_MS.load(Ordering::Relaxed);
+        let prev = LAST_POS_SAVE_MS.load(Ordering::Relaxed);
         if now.saturating_sub(prev) < 350 { return; }
-        if LAST_SAVE_MS.compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed).is_err() { return; }
+        if LAST_POS_SAVE_MS.compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed).is_err() { return; }
         let w = window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
@@ -702,18 +793,18 @@ fn open_hud_window(app: &tauri::AppHandle) {
         let _ = existing.set_focus();
         return;
     }
-    let saved = hudstate::load();
-    let expanded = saved.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (w, h) = if expanded { (hudstate::EXPANDED_W, hudstate::EXPANDED_H) } else { (hudstate::COMPACT_W, hudstate::COMPACT_H) };
+    let orb = hudstate::saved_mode_is_orb();
+    let (w, h) = if orb { (hudstate::ORB_SIZE, hudstate::ORB_SIZE) } else { hudstate::saved_bar_size() };
     let app_handle = app.clone();
     let Ok(parsed_url) = hud_url().parse() else { return; };
     let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::External(parsed_url))
         .title("直播工具箱 · HUD")
+        .transparent(true)
         .decorations(false)
         .always_on_top(true)
-        .resizable(false)
+        .resizable(!orb)
         .skip_taskbar(true)
-        .shadow(true)
+        .shadow(false)
         .inner_size(w, h)
         .on_new_window(move |url, _features| {
             if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(port()) {
@@ -724,9 +815,14 @@ fn open_hud_window(app: &tauri::AppHandle) {
                     let Some(hud) = h.get_webview_window("hud") else { return; };
                     match path.as_str() {
                         "/__hud/drag" => { let _ = hud.start_dragging(); }
-                        "/__hud/expand" => {
-                            let v = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "v").map(|(_, v)| v == "1").unwrap_or(false);
-                            hudstate::set_expanded(&hud, v);
+                        "/__hud/mode" => {
+                            let m = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "m").map(|(_, v)| v).unwrap_or_default();
+                            hudstate::set_mode(&hud, m == "orb");
+                        }
+                        "/__hud/height" => {
+                            if let Some(val) = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "h").and_then(|(_, v)| v.parse::<f64>().ok()) {
+                                hudstate::set_bar_height(&hud, val);
+                            }
                         }
                         "/__hud/opacity" => {
                             if let Some(op) = parse_query_pairs(&query).into_iter().find(|(k, _)| k == "v").and_then(|(_, v)| v.parse::<f64>().ok()) {
@@ -743,6 +839,7 @@ fn open_hud_window(app: &tauri::AppHandle) {
                             }
                         }
                         "/__hud/close" => {
+                            hudstate::save_bar_size_now(&hud);
                             hudstate::save_pos_now(&hud);
                             let _ = hud.close();
                         }
@@ -762,6 +859,7 @@ fn open_hud_window(app: &tauri::AppHandle) {
 
 fn toggle_hud_window(app: &tauri::AppHandle) {
     if let Some(hud) = app.get_webview_window("hud") {
+        hudstate::save_bar_size_now(&hud);
         hudstate::save_pos_now(&hud);
         let _ = hud.close();
     } else {
@@ -1122,8 +1220,14 @@ fn main() {
                             hudstate::schedule_save_pos(&hud);
                         }
                     }
+                    WindowEvent::Resized(_) => {
+                        if let Some(hud) = window.app_handle().get_webview_window("hud") {
+                            hudstate::schedule_save_bar_size(&hud);
+                        }
+                    }
                     WindowEvent::CloseRequested { .. } => {
                         if let Some(hud) = window.app_handle().get_webview_window("hud") {
+                            hudstate::save_bar_size_now(&hud);
                             hudstate::save_pos_now(&hud);
                         }
                     }
