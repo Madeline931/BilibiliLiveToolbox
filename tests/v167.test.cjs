@@ -1605,7 +1605,7 @@ test('167-F5-F7 spill read failures propagate backoff and startup unreadable spi
 });
 
 test('167-W1-W10-D1-D3 binary WS auth/per-socket/sleep-reset and dual-end offlineIntervals persistence', async t => {
-    const source = fs.readFileSync(join(__dirname, '../bilibili-live-toolbox.user.js'), 'utf8');
+    const source = fs.readFileSync(join(__dirname, '../bilibili-live-toolbox.user.js'), 'utf8').replace(/\r\n/g, '\n');
     const arcCode = source.slice(source.indexOf('    const LocalSyncModule = (() => {'), source.indexOf('    const ChatStatsModule = (() => {'));
     const decCode = source.slice(source.indexOf('        async function decompress(bytes, version)'), source.indexOf('        function parseDomGiftRow('));
     const wsCode = source.slice(source.indexOf('        function install() {\n            if (!IS_LIVE_HOST || typeof pageWin.WebSocket'), source.indexOf('        function normalizeLegacyRecord('));
